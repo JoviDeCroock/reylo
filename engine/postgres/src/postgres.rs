@@ -4552,7 +4552,9 @@ pub fn with_distinct(mut ty: Type, distinct: bool, in_json: bool) -> Type {
 /// one value, in a column or, `in_json`, inside a document. Not an array: `'[0:1]={1,2}'` and
 /// `'{1,2}'` differ in their lower bounds, which Postgres compares and the format leaves out. Not
 /// JSON: a SQL NULL and the document `null` are two values to `DISTINCT`, and one inside a document.
-/// Not a geometry, which PostGIS compares by its bytes, so `POINT(-0 -0)`, `POINT(0 0)` and the
+/// Not a struct with two fields of one name, which `DISTINCT` compares field by field and which an
+/// object, as JSON and a row read by name both hold it, keeps the last of: `(1, 'a')` and `(2, 'a')`,
+/// both fields named `x`, are two rows and one object. Not a geometry, which PostGIS compares by its bytes, so `POINT(-0 -0)`, `POINT(0 0)` and the
 /// point under another SRID are three. Inside a document, not a type a schema defines either, whose
 /// values `to_json` writes through a cast of its own where one is defined. Nor anything holding one
 /// of those, or a type the engine does not structure. Every other type's equality finds the same
@@ -4564,7 +4566,7 @@ fn same_value_is_equal(ty: &Type, in_json: bool) -> bool {
     let each = |t: &Type| same_value_is_equal(t, in_json);
     match &ty.kind {
         TyKind::Array(_) => matches!(ty.label.as_deref(), Some("bit" | "varbit")),
-        TyKind::Struct(s) => s.fields.iter().all(|f| each(&f.ty)) && s.extra.as_ref().is_none_or(|e| each(&e.ty)),
+        TyKind::Struct(s) => s.fields.iter().enumerate().all(|(at, f)| each(&f.ty) && s.fields[..at].iter().all(|earlier| earlier.name != f.name)) && s.extra.as_ref().is_none_or(|e| each(&e.ty)),
         TyKind::Enum(e) => each(&e.ty),
         TyKind::Union(u) => u.members.iter().all(each),
         TyKind::Range(r) | TyKind::Multirange(r) => each(&r.subtype),
