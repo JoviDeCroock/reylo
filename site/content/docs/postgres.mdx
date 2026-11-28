@@ -684,6 +684,7 @@ Each column can be null unless Reylo can tell it [never is](/docs/inference#left
 - **Inherited tables.** A `NOT NULL` constraint holds in every table that inherits from its table.
 - **Whole rows.** Postgres types a subquery's whole row only as `record`. Reylo types it field by field.
 - **SQL functions.** A function in `language sql` is read as the query it is, so its body decides which columns are null. Mark it `stable` if it only reads: Postgres then plans its body into your query.
+- **Adding two paths** can return null. Postgres returns `null` for `path + path` when either path is closed.
 - **Your own operators, casts and functions** tell Reylo nothing, and neither do an extension's. Their results may be null. To say a value is never null, write `coalesce(x, …)` or `where x is not null`.
 
 ## Cardinality

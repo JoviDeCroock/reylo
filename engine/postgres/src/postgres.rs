@@ -294,6 +294,9 @@ pub const RELATION_COLUMNS_QUERY: &str = concat!(
 /// - `raise`, from a server before 18, whose cast of a JSON null to a number or a boolean raises
 ///   an error where 18 answers NULL ([`JSONB_CASTS_RAISE`]).
 /// - `deterministic`, from a database that holds no nondeterministic collation ([`DETERMINISTIC_ONLY`]).
+/// - `path cast`, from a database where a user's implicit cast, of any method, converts some type
+///   to `path`, with those types: a `+` over a path and a value of one of them can be `path +
+///   path` ([`PATHS_CAST_FROM`]).
 ///
 /// Every operator, function and type the query calls or names is spelled as `pg_catalog`'s
 /// (`OPERATOR(pg_catalog.=)`, parenthesized, since that spelling takes no operator's precedence):
@@ -435,11 +438,17 @@ pub const TRUST_QUERY: &str = "WITH RECURSIVE \
     UNION ALL SELECT 'raise', NULL, NULL, NULL, NULL \
     WHERE pg_catalog.to_number(pg_catalog.current_setting('server_version_num'::pg_catalog.text), '999999'::pg_catalog.text) OPERATOR(pg_catalog.<) '180000'::pg_catalog.numeric \
     UNION ALL SELECT 'deterministic', NULL, NULL, NULL, NULL \
-    WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_collation c WHERE NOT c.collisdeterministic)";
+    WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_collation c WHERE NOT c.collisdeterministic) \
+    UNION ALL SELECT 'path cast', NULL, ARRAY(SELECT c.castsource::pg_catalog.int8 FROM pg_catalog.pg_cast c WHERE c.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid \
+    AND c.casttarget OPERATOR(pg_catalog.=) '602'::pg_catalog.oid AND c.castcontext OPERATOR(pg_catalog.=) 'i'::pg_catalog.\"char\" ORDER BY 1), NULL, NULL \
+    WHERE EXISTS (SELECT 1 FROM pg_catalog.pg_cast c WHERE c.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid \
+    AND c.casttarget OPERATOR(pg_catalog.=) '602'::pg_catalog.oid AND c.castcontext OPERATOR(pg_catalog.=) 'i'::pg_catalog.\"char\")";
 /// The tag of [`TRUST_QUERY`]'s row that says the server is one before PostgreSQL 18.
 const JSONB_CASTS_RAISE: &str = "raise";
 /// The tag of [`TRUST_QUERY`]'s row that says the database holds no nondeterministic collation.
 const DETERMINISTIC_ONLY: &str = "deterministic";
+/// The tag of [`TRUST_QUERY`]'s row of the types a user's implicit cast converts to `path`.
+const PATHS_CAST_FROM: &str = "path cast";
 
 /// `$1` is `text[]` of relation names as the statement writes them, `$2` how many: one row per unique index of
 /// each that is a plain or a partitioned table, `(the name, the index's key columns with NULL for
@@ -674,6 +683,7 @@ pub fn trust(host: &Host) -> Lazy<Trust> {
                     }
                     Some(JSONB_CASTS_RAISE) => trust.jsonb_casts_raise = true,
                     Some(DETERMINISTIC_ONLY) => trust.deterministic_only = true,
+                    Some(PATHS_CAST_FROM) => trust.paths_cast_from = row.get(2).and_then(Value::as_array).into_iter().flatten().filter_map(as_u32).collect(),
                     _ => {}
                 }
             }
@@ -6140,6 +6150,9 @@ mod tests {
         assert!(!later.jsonb_casts_raise && later.overloads.is_some());
         // A database that holds no nondeterministic collation says so with one row.
         assert!(!later.deterministic_only && read(Ok(vec![row("deterministic", Value::Null)])).deterministic_only);
+        // One where a user's implicit cast converts some type to `path` names those types.
+        let path_cast = vec![json!("path cast"), Value::Null, json!([25]), Value::Null, Value::Null];
+        assert!(later.paths_cast_from.is_empty() && read(Ok(vec![path_cast])).paths_cast_from == [25]);
         // A server that refuses the query shadows every name, and no cast keeps its argument's
         // nullability.
         let refused = read(Err(DbError { message: "permission denied".into(), code: None, position: None }));
