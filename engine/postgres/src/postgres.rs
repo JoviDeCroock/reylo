@@ -1038,7 +1038,7 @@ impl<'a> Engine<'a> {
                     let ty = if col.whole_row { registry.render_row(col.type_oid) } else { nest(col, &registry) };
                     // A built array of arrays carries its elements' nullability at its innermost level ([`nest`]).
                     let items = if col.nested.is_some() { None } else { col.nullable_items };
-                    let ty = col.facts.apply(col.non_finite.apply(with_document(with_values(with_distinct(with_items(ty, items), col.distinct_items, false), col.values.as_deref(), registry.holds_strings(col.type_oid)), col.document.as_ref())));
+                    let ty = col.facts.apply(col.non_finite.apply(with_document(with_values(with_distinct(with_items(ty, items), col.distinct_items), col.values.as_deref(), registry.holds_strings(col.type_oid)), col.document.as_ref())));
                     // A built-in type holds a constant as the statement writes it; a user's type
                     // reads it with an input function of its own.
                     let ty = match literals.get(position).and_then(Option::as_ref) {
@@ -4536,43 +4536,14 @@ pub fn with_items(mut ty: Type, nullable_items: Option<bool>) -> Type {
 
 /// `ty` as a set where `distinct` says its elements are a `DISTINCT` aggregate's (`array_agg(DISTINCT
 /// x)`, `jsonb_agg(DISTINCT x)`), when it is an array: the aggregate keeps one of each set of
-/// elements its argument's equality finds equal, NULL among them. Only where that equality finds two
-/// values equal whenever they are the same value, as the column or, `in_json`, a document writes
-/// them ([`same_value_is_equal`]).
-pub fn with_distinct(mut ty: Type, distinct: bool, in_json: bool) -> Type {
+/// elements its argument's equality finds equal, NULL among them. The database's own equality is
+/// what `distinct` states (the format's rule 3), whatever a reader's equality finds of the values
+/// it writes, so two elements a document or a driver writes alike stay two.
+pub fn with_distinct(mut ty: Type, distinct: bool) -> Type {
     if let TyKind::Array(a) = &mut ty.kind {
-        if distinct && same_value_is_equal(&a.element.ty, in_json) {
-            a.distinct = true;
-        }
+        a.distinct |= distinct;
     }
     ty
-}
-
-/// Whether Postgres's equality on values of `ty` finds two equal whenever the format reads them as
-/// one value, in a column or, `in_json`, inside a document. Not an array: `'[0:1]={1,2}'` and
-/// `'{1,2}'` differ in their lower bounds, which Postgres compares and the format leaves out. Not
-/// JSON: a SQL NULL and the document `null` are two values to `DISTINCT`, and one inside a document.
-/// Not a struct with two fields of one name, which `DISTINCT` compares field by field and which an
-/// object, as JSON and a row read by name both hold it, keeps the last of: `(1, 'a')` and `(2, 'a')`,
-/// both fields named `x`, are two rows and one object. Not a geometry, which PostGIS compares by its bytes, so `POINT(-0 -0)`, `POINT(0 0)` and the
-/// point under another SRID are three. Inside a document, not a type a schema defines either, whose
-/// values `to_json` writes through a cast of its own where one is defined. Nor anything holding one
-/// of those, or a type the engine does not structure. Every other type's equality finds the same
-/// value equal, and often more (`1.0` and `1.00`, `'1 mon'` and `'30 days'`).
-fn same_value_is_equal(ty: &Type, in_json: bool) -> bool {
-    if in_json && ty.label.as_deref().is_some_and(|name| name.contains('.')) {
-        return false;
-    }
-    let each = |t: &Type| same_value_is_equal(t, in_json);
-    match &ty.kind {
-        TyKind::Array(_) => matches!(ty.label.as_deref(), Some("bit" | "varbit")),
-        TyKind::Struct(s) => s.fields.iter().enumerate().all(|(at, f)| each(&f.ty) && s.fields[..at].iter().all(|earlier| earlier.name != f.name)) && s.extra.as_ref().is_none_or(|e| each(&e.ty)),
-        TyKind::Enum(e) => each(&e.ty),
-        TyKind::Union(u) => u.members.iter().all(each),
-        TyKind::Range(r) | TyKind::Multirange(r) => each(&r.subtype),
-        TyKind::Json(_) | TyKind::Geometry(_) | TyKind::Opaque | TyKind::Unknown | TyKind::Tuple(_) | TyKind::Map(_) | TyKind::Table(_) | TyKind::Intersection(_) | TyKind::TaggedUnion(_) | TyKind::Xml(_) => false,
-        _ => true,
-    }
 }
 
 /// Whether a strict test that reduced an outer join on `relation` holds of NULL nowhere: every cast

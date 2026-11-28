@@ -1269,16 +1269,6 @@ pub(crate) fn repeated(elements: &[String]) -> Option<String> {
     elements.iter().find(|e| !seen.insert(e.as_str())).map(|e| format!("typed with distinct elements holds {e} twice"))
 }
 
-/// Whether a JSON value is or holds a number.
-fn holds_number(v: &Value) -> bool {
-    match v {
-        Value::Number(_) => true,
-        Value::Array(items) => items.iter().any(holds_number),
-        Value::Object(fields) => fields.values().any(holds_number),
-        _ => false,
-    }
-}
-
 /// The elements of a one-dimensional Postgres array as its text writes them, each as written, quotes
 /// and escapes included, so that one value is one text; an unquoted NULL is `NULL`. `None` for an
 /// array of more dimensions.
@@ -1390,13 +1380,10 @@ fn json_contradiction(ty: &Type, json: &Value, path: &str) -> Option<String> {
             if flat_in_json(ty) && items.iter().any(Value::is_array) {
                 return None;
             }
-            // A number is read as a double, which can make two of them one, so an element holding
-            // one is left to the database's own DISTINCT.
-            if array.distinct {
-                if let Some(why) = repeated(&items.iter().filter(|i| !holds_number(i)).map(Value::to_string).collect::<Vec<_>>()) {
-                    return Some(format!("{why} at {at}"));
-                }
-            }
+            // `distinct` states the database's own DISTINCT, which compares the values before a
+            // document writes them: two it kept apart may be written alike (a SQL NULL and JSON's
+            // null, two rows whose fields share a name, a type's own cast to JSON), so the
+            // elements as JSON holds them are not held to it.
             for (i, item) in items.iter().enumerate() {
                 if item.is_null() && !array.element.ty.schema().is_some_and(|s| reylo_engine_core::schema_type::admits(&s, item)) {
                     if !array.element.nullable {
