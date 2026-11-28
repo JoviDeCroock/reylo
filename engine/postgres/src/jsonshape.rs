@@ -1694,9 +1694,7 @@ fn may_be_json_null(ty: &Type) -> bool {
 }
 
 /// `ty` as a document holds it, at any depth: each struct with the last of each name, where the
-/// first of it stood, as JSON reads an object. Done once the whole type is resolved, so that a
-/// `DISTINCT` aggregate's elements are judged as the rows it compared, every field in its place
-/// ([`crate::postgres::with_distinct`]).
+/// first of it stood, as JSON reads an object.
 fn last_of_each_name_within(ty: &mut Type) {
     match &mut ty.kind {
         Kind::Struct(record) => {
@@ -1757,7 +1755,7 @@ impl ResolveCtx<'_> {
         let ty = if col.whole_row { self.registry.render_row(col.type_oid) } else { crate::postgres::nest(col, self.registry) };
         // A built array of arrays carries its elements' nullability at its innermost level, as a result column does.
         let items = if col.nested.is_some() { None } else { col.nullable_items };
-        col.facts.apply(col.non_finite.apply(crate::postgres::with_document(crate::postgres::with_values(crate::postgres::with_distinct(crate::postgres::with_items(ty, items), col.distinct_items, true), col.values.as_deref(), self.registry.holds_strings(col.type_oid)), col.document.as_ref())))
+        col.facts.apply(col.non_finite.apply(crate::postgres::with_document(crate::postgres::with_values(crate::postgres::with_distinct(crate::postgres::with_items(ty, items), col.distinct_items), col.values.as_deref(), self.registry.holds_strings(col.type_oid)), col.document.as_ref())))
     }
 
     /// One shape as (type, whether the value can never be null).
@@ -1775,7 +1773,7 @@ impl ResolveCtx<'_> {
             }
             Shape::Array { items, non_null, distinct } => {
                 let (of, items_non_null) = self.node(items, &join(path, "[]"), unresolved);
-                (crate::postgres::with_distinct(Type::array(Slot::new(of, !items_non_null)), *distinct, true), *non_null)
+                (crate::postgres::with_distinct(Type::array(Slot::new(of, !items_non_null)), *distinct), *non_null)
             }
             // A tuple is the JSON Schema of an array of exactly its items, each as the database
             // writes it inside a document. Where NULL items are left out and one may be NULL,
