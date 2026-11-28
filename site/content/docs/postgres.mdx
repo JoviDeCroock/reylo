@@ -709,6 +709,8 @@ Write parameters as `:name`, and pass `.run()` an object with those names. You c
 
 A colon right after a subscript's `[` starts a slice, so `tags[:n]` holds the first `n` elements. To subscript with a parameter, wrap it in parentheses: `tags[(:i)]`.
 
+A colon after a value separates, so `json_object('x':true)` and `tags[f(x):n]` take no parameter. After a name or a `)`, keep the colon against it, as in `json_object(title: body)`: in `title :body`, the name may be a keyword, so `:body` is a parameter.
+
 ### What a parameter takes
 
 A parameter accepts the same values `.run()` returns for its type. You can pass a row straight into the next query:
