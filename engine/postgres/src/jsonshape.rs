@@ -539,7 +539,7 @@ impl Builder<'_> {
                     // One inside any other subquery may be the outer query's ([`crate::levels`]),
                     // which says nothing of its rows, and the windows are the top statement's.
                     let has_a_row = match f.over.as_deref() {
-                        Some(over) => self.stack.len() == 1 && crate::infer::frame_holds_current_row(over, &self.windows),
+                        Some(over) => self.stack.len() == 1 && crate::infer::frame_holds_current_row(over, &self.windows, self.trust),
                         None => self.plain_group(),
                     };
                     let grouped = self.dialect == Dialect::Postgres && has_a_row && f.agg_filter.is_none();
@@ -788,7 +788,7 @@ impl Builder<'_> {
                 // that holds the current row, has a row, as does one of a scalar subquery that
                 // groups ([`Builder::plain_group`]); anywhere else it may be NULL.
                 let has_a_row = match inner.over.as_deref() {
-                    Some(over) => self.stack.len() == 1 && crate::infer::frame_holds_current_row(over, &self.windows),
+                    Some(over) => self.stack.len() == 1 && crate::infer::frame_holds_current_row(over, &self.windows, self.trust),
                     None => self.plain_group(),
                 };
                 let non_null = has_a_row && inner.agg_filter.is_none();

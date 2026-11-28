@@ -17,6 +17,7 @@ use crate::fresh::Tables;
 use crate::host::{as_str, Host, Lazy};
 use crate::lex::{self, Lexed, Target};
 use crate::sqlite_tree::{self as tree, From, Node, Sel, Tree};
+use reylo_engine_core::frame::{Bound, Exclude, Frame, Reach};
 use reylo_engine_core::refusal::{self, Cmp, Probe};
 use crate::types::{Cardinality, Field, FloatType, Kind, StatementKind, TextType, Type};
 
@@ -3930,10 +3931,28 @@ fn iif_values(count: usize) -> Vec<usize> {
 /// checked by the oracle on the embedded SQLite). A start `n FOLLOWING` or an end `n PRECEDING`
 /// can leave the row out, and `EXCLUDE CURRENT ROW` and `EXCLUDE GROUP` do; `EXCLUDE TIES` keeps it.
 fn holds_current_row(n: &Node) -> bool {
-    let start = matches!(n.frame_start.as_deref(), Some("unbounded" | "preceding" | "current"));
-    let end = matches!(n.frame_end.as_deref(), Some("unbounded" | "following" | "current"));
-    let exclude = matches!(n.exclude.as_deref(), Some("no" | "ties"));
-    n.over && !n.filter && start && end && exclude
+    let start = match n.frame_start.as_deref() {
+        Some("unbounded") => Bound::UnboundedPreceding,
+        Some("preceding") => Bound::Preceding(Reach::Always),
+        Some("current") => Bound::CurrentRow,
+        Some("following") => Bound::Following(Reach::Always),
+        _ => return false,
+    };
+    let end = match n.frame_end.as_deref() {
+        Some("unbounded") => Bound::UnboundedFollowing,
+        Some("following") => Bound::Following(Reach::Always),
+        Some("current") => Bound::CurrentRow,
+        Some("preceding") => Bound::Preceding(Reach::Always),
+        _ => return false,
+    };
+    let exclude = match n.exclude.as_deref() {
+        Some("no") => Exclude::NoOthers,
+        Some("ties") => Exclude::Ties,
+        Some("current") => Exclude::CurrentRow,
+        Some("group") => Exclude::Group,
+        _ => return false,
+    };
+    n.over && !n.filter && Frame { start, end, exclude }.holds_current_row()
 }
 
 /// When `total` is NULL: never over integers, but over reals a `1e999` and a `-1e999` add up to
