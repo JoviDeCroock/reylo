@@ -413,6 +413,8 @@ Reylo infers [how many rows](/docs/inference#unique-keys) a query returns. On My
   - under a collation it picks, as beside a `cast(… as char)`
   - as doubles, as beside a `float`, or a string beside a number
   - on a `TIMESTAMP`, which two instants share when clocks go back
+  - on a spatial or `JSON` column, which MySQL doesn't convert a value to
+  - after a `union`, `intersect` or `except` converts it to the other side's type or collation
   - under `WITH ROLLUP`
 - **An unnamed expression** among several columns is a type error where its text isn't an identifier, as with `count(*)`: MySQL names the column by that text, which a driver that writes values into the statement fills in. Name it with `as`.
 
