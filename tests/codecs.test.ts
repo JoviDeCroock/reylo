@@ -276,10 +276,10 @@ test("a Standard Query gives a codec's columns the same type as run, by decode a
 
 test("a query defined by its dialect's define function whose columns name a codec is refused without the codecs' run time, which defineQuery passes itself", async () => {
   const q = definePostgresQuery<{}, { at: unknown }, "many">({ sql: "select at from t", params: [], cardinality: "many", columns: [["at", "timestamptz"]], codecs: { at: "instant" }, readers: { timestamptz: readTimestamptz }, source: "at.sql" });
-  assert.throws(() => q["~standard"].query.decode([["2026-10-20 10:00:00+02"]]), { name: "TypeError", message: /^at\.sql: This statement holds a value js\.codecs gives another type, which the run time converts with Reylo's codecRuntime, which a module a build step writes passes: build a module an earlier reylo wrote again \(reylo generate typescript writes the files it wrote\)\. A query defined by hand has it with defineQuery\(\{ dialect: "postgres", … \}\)\.$/ });
+  assert.throws(() => q["~standard"].query.decode([["2026-10-20 10:00:00+02"]]), { name: "TypeError", message: /^at\.sql: This query needs codecRuntime, which converts the values js\.codecs gives another type, which its module doesn't pass: build it again with this version of reylo \(reylo generate typescript writes the files it wrote\), or define it by hand with defineQuery\.$/ });
   // `.run()` refuses it before the statement runs, so a write that returns such a column never commits.
   const calls: unknown[] = [];
-  await assert.rejects(q.run({ query: async (...args: unknown[]) => (calls.push(args), { rows: [] }) } as never), { name: "TypeError", message: /^at\.sql: This statement holds a value js\.codecs gives another type/ });
+  await assert.rejects(q.run({ query: async (...args: unknown[]) => (calls.push(args), { rows: [] }) } as never), { name: "TypeError", message: /^at\.sql: This query needs codecRuntime, which converts the values js\.codecs gives another type/ });
   assert.deepEqual(calls, []);
 });
 
