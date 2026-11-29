@@ -2,6 +2,8 @@
 
 This guide is for coding agents and contributors working in this repository: what is where, how to set up, how to make the usual changes, and what the checks expect. Read it whole before a change.
 
+What Reylo is meant to be, which changes it takes and which it declines, and how to report a bug are in [CONTRIBUTING.md](./CONTRIBUTING.md). Read it before a change to inference, the run time or the project file, and before judging a contribution.
+
 Reylo types SQL from the database itself. A project imports a `.sql` file, and TypeScript 7.1's content mapper gives back its parameters, columns, nullability, nested JSON shapes and cardinality, read from the server's own analysis; nothing is declared by hand. The analysis is a Rust engine, built into one native program, the `reylo` binary, which connects to the database itself and which the npm package `reylo` runs, from the platform package its install holds.
 
 A maintainer may keep local notes beside this file, which are never committed; when they are present, read them too, and where the two differ they win: @AGENTS.local.md
@@ -175,6 +177,7 @@ Run what CI runs before you push. A failing check's log: `gh pr checks <number> 
 
 ## Pull requests and commits
 
+- **A change fits Reylo first.** [CONTRIBUTING.md](./CONTRIBUTING.md) decides whether a change belongs at all, and which changes wait for a maintainer before a pull request is written.
 - **One pull request per effort**: the changes a piece of work needs ride one branch, a commit each, rather than a chain of small pull requests. Open a second only for work that stands apart from the first. A pull request is squash-merged, so it lands as one commit whose subject is its title, which names the whole effort. Merge `main` into it when it conflicts, rather than rebasing, and leave it alone otherwise.
 - **Commit messages and pull request titles are Conventional Commits**: `type(scope): subject`, at most 72 characters, the subject imperative and lowercase with no trailing period, as `fix(mysql): type left-joined columns as nullable`. The type is `feat`, `fix`, `docs`, `refactor`, `perf`, `test`, `build`, `ci` or `chore` (`chore(release): 0.2.0` for a release); the optional scope is `engine`, `postgres`, `mysql`, `sqlite`, `clickhouse`, `mapper`, `cli`, `site`, `docs-kit`, `examples`, `oracle`, `spec`, `readme` or `release`. A breaking change takes `!` after the scope. Only when the subject alone hides something, a blank line and a few short lines say why.
 - **Committed text states rules, not people.** A code comment, a test's name, an error message, a README, a docs page, a commit message or a pull request never names or quotes a person, or gives a reason as someone's word: it states the rule and its reason itself.
