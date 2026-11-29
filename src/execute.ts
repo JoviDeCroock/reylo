@@ -243,6 +243,8 @@ export type QueryModule<D extends Dialect = Dialect> = {
   readonly runtime: Runtime<D>;
   /** The drivers the statement runs on, which a build step passes for the ones the project installs (src/loader.ts, `moduleDrivers`), in the order they are tried. */
   readonly drivers?: readonly DriverClient<D, any>[] | undefined;
+  /** Values the statement binds beside the caller's, by name in `order`: a variant's filters, sort and page (src/variant.ts). */
+  readonly fixed?: Readonly<Record<string, unknown>> | undefined;
 };
 
 /**
@@ -570,7 +572,8 @@ function statement(query: QueryModule, params: ParamsInput, run = true) {
   if (query.codecs !== undefined && Object.keys(query.codecs).length) codecsOf(query);
   // The build step already compiled the statement; only the values need ordering.
   const compiled = compile(query);
-  const bound: Bound = { text: compiled.text, values: compiled.order.map((name) => value(params, name)), names: compiled.order, marks: compiled.marks };
+  const fixed = query.fixed;
+  const bound: Bound = { text: compiled.text, values: compiled.order.map((name) => (fixed !== undefined && name in fixed ? fixed[name] : value(params, name))), names: compiled.order, marks: compiled.marks };
   bound.names.forEach((name, i) => {
     const input = query.inputs?.[name];
     const type = input?.type;

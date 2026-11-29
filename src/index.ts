@@ -19,6 +19,9 @@ import { sqlite, sqliteDrivers } from "./decode-sqlite.ts";
 import { clickhouse } from "./decode-clickhouse.ts";
 import { listening, type QueryTrace } from "./trace.ts";
 import { buildTime, type AnalyzeInput, type StatementDescriptor } from "./build-time.ts";
+import { variantModule, type VariantOptions } from "./variant.ts";
+
+export type { VariantOperators, VariantOptions, VariantOrderBy, VariantWhere } from "./variant.ts";
 
 export type { ClickhouseClient, ClientFor, Dialect, Inputs, MysqlClient, PostgresClient, SqliteClient, SyncClientFor } from "./execute.ts";
 export type { QueryTrace } from "./trace.ts";
@@ -281,8 +284,6 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
   const dialect = runtime.dialect;
   if (def.postgresTypes) installPostgresTypes(def.postgresTypes);
   const cardinality = (def.cardinality ?? "many") as C;
-  // Reylo's own errors about the query start with its file.
-  const where = def.source ? `${def.source}: ` : "";
   // What the run time reads, kept off the query object, whose `sql` is the compiled statement.
   const module: QueryModule<D> = {
     dialect,
@@ -315,6 +316,19 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
     valueChecks: def.valueChecks,
     dimensions: def.dimensions,
   };
+  return queryOf<Params, Row, C, D>(module, def.readOnly ?? false);
+}
+
+/** Each query's module, which a variant of it is built from (src/variant.ts). */
+const modules = new WeakMap<object, QueryModule>();
+
+/** The query object of a module: `define`'s, and a variant's. */
+function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: QueryModule<D>, readOnly: boolean): Query<Params, Row, C, D> {
+  const { dialect, runtime } = module;
+  const cardinality = (module.cardinality ?? "many") as C;
+  // Reylo's own errors about the query start with its file.
+  const where = module.source ? `${module.source}: ` : "";
+  const def = { sql: module.sql, params: module.params, source: module.source, readOnly, value: module.value };
   const query: Query<Params, Row, C, D> = {
     dialect,
     sql: compile(module).text,
@@ -414,5 +428,21 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
         return (rows.length ? element(rows[0]) : null) as Materialize<Row, C>;
     }
   }
+  modules.set(query, module);
   return query;
+}
+
+/** The cardinality of a variant: a filter may leave none of the one row a statement returns. */
+export type VariantCardinality<C extends Cardinality> = C extends "many" ? "many" : "maybeOne";
+
+/**
+ * The query as written, its rows filtered, sorted and paged: `variant(getUsers, { where: { points: { gt: 7 } }, orderBy: { name: "asc" }, take: 20 })`.
+ * The statement runs as its file writes it, inside a query that filters by the columns it returns,
+ * each value bound as a parameter. A key left `undefined` is no filter. It refuses a column the
+ * statement does not return, and an operator a column's values do not take.
+ */
+export function variant<Params, Row, C extends Exclude<Cardinality, "none">, D extends Exclude<Dialect, "clickhouse">, E>(query: Query<Params, Row, C, D, E>, options: VariantOptions<Row>): Query<Params, Row, VariantCardinality<C>, D, E> {
+  const module = modules.get(query);
+  if (module === undefined) throw new TypeError("variant takes a query Reylo built, imported from a .sql file or defined with defineQuery.");
+  return queryOf(variantModule(module, options as VariantOptions<Record<string, unknown>>), query.readOnly) as unknown as Query<Params, Row, VariantCardinality<C>, D, E>;
 }
