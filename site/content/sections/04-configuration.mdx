@@ -185,9 +185,9 @@ Each family covers these types:
 | --- | --- | --- | --- |
 | `decimal` | `numeric`, `money` | `DECIMAL` | |
 | `bytes` | `bytea` | `BINARY`, `VARBINARY`, `BLOB` | `BLOB` |
-| `date` | `date` | `DATE` | a column declared `DATE` |
-| `time` | `time` | | a column declared `TIME` |
-| `datetime` | `timestamp` | `DATETIME`, `TIMESTAMP` | a column declared `DATETIME` or `TIMESTAMP` |
+| `date` | `date` | `DATE` | |
+| `time` | `time` | | |
+| `datetime` | `timestamp` | `DATETIME`, `TIMESTAMP` | |
 | `instant` | `timestamptz` | | |
 | `duration` | `interval` | `TIME` | |
 | `set` | | `SET` | |
@@ -211,7 +211,6 @@ Some codecs need more of your project:
 - A vector is a `Float32Array`, or a `Float16Array` for a `halfvec`, which needs TypeScript's `es2025` lib.
 - A geometry is typed by `@types/geojson`, which you install, with its SRID as `srid`. A parameter without an `srid` takes the column's.
 - A network address is an `Address4` or `Address6` from your own install of ip-address.
-- On SQLite, a `Temporal.PlainDateTime` parameter binds as text such as `2026-10-20 10:00:00`, so it matches a column only where the stored text has that form.
 
 Sent as JSON, a typed array or an address is an object of its fields. Spread the array, or send the address's `.address`.
 
