@@ -22,7 +22,7 @@ A maintainer may keep local notes beside this file, which are never committed; w
 | `site/` | The docs site, reylo.dev: Vite, React Router and MDX; its design is docs-kit, copied into `site/docs-kit/` |
 | `examples/` | One complete project per setup the docs describe, the models to copy when setting Reylo up elsewhere ([examples/README.md](./examples/README.md)); each README has the commands that check it, and CI runs the Node one on Windows |
 | `lab/` | End-to-end check projects: one per dialect, the bundlers, Jest, Next.js, the drivers and the driver matrix, and `lab/compare`, which runs other SQL typing tools on the same queries for the docs' comparison |
-| `skills/reylo/` | The agent skill for projects that use Reylo; not instructions for work here, but kept current with what users see |
+| `skills/` | The agent skills for projects that use Reylo: `reylo` for queries and the type check, `reylo-migrate` for Reylo Migrate; not instructions for work here, but kept current with what users see |
 | `scripts/build.ts` | `nub run build`: writes every publishable package to `dist/`, `reylo` and the platform package of this machine (`--binaries <dir>` packages all eight) |
 | `.github/workflows/` | `test.yml` (CI on every push to `main` and every pull request that changes more than Markdown, the docs site or the examples, and by hand on a branch), `windows.yml` (the type check on Windows, which `test.yml` runs on each push to `main` and each release), `binaries.yml` (each platform's binary built, installed and run on that platform, on a push to `main` that changes it and on a pull request that changes how it is built, packaged or found, and within each release; one platform's binary alone, by hand), `channels.yml` (the `reylo` command installed and run through every channel that does without npm: `site/public/install.sh` and `install.ps1`, which reylo.dev serves, the Homebrew formula and Scoop manifest `.github/scripts/channels.sh` writes, and the container image `.github/docker/Dockerfile` builds; on a pull request that changes one, after `binaries.yml`'s builds, and by hand on a release's assets), `play.yml` (`reylo play`'s page built from the docs site, on a pull request that changes `site/`), `release.yml` (the staged npm release, which a maintainer dispatches, and then the tap, the bucket and the image, `.github/scripts/channels-publish.sh`, and the Rust crates on crates.io through trusted publishing, `.github/scripts/crates-publish.sh`, which a crate's first version runs from a maintainer's machine), `pullfrog.yml` |
 
@@ -54,7 +54,7 @@ A maintainer may keep local notes beside this file, which are never committed; w
 | The language server, `reylo lsp` | `engine/cli/src/lsp/` (`mod.rs`, the protocol and each request; `reading.rs`, what it reads off a statement's tokens), over `engine/syntax` | `engine/cli/tests/lsp.rs`; the docs' `cli.mdx` |
 | The docs | `site/content/` | `nub run build` in `site/` ([recipe](#a-docs-change)) |
 
-The live tests in these files skip without the test databases ([JavaScript](#javascript)). A change a user of Reylo would notice also updates the docs and the skill, `skills/reylo/SKILL.md`, in the same pull request.
+The live tests in these files skip without the test databases ([JavaScript](#javascript)). A change a user of Reylo would notice also updates the docs and the skill it reaches, `skills/reylo/` or `skills/reylo-migrate/`, in the same pull request.
 
 The engine, crate by crate:
 

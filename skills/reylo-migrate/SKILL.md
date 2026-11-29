@@ -1,4 +1,19 @@
-# Migrations
+---
+name: reylo-migrate
+description: "Use in a project whose schema Reylo Migrate keeps, which a reylo/schema.sql, a reylo/migrations directory or a reylo/reylo.lock file shows: changing the schema, writing, running or deploying a migration, fixing a refusal from reylo migrate or reylo db, starting migrations on an existing database with reylo migrate init, running migrations from code, or moving a project's migrations to Reylo Migrate from Prisma Migrate, Drizzle Kit or another tool."
+---
+
+# Reylo Migrate
+
+Reylo Migrate keeps a database's schema in one SQL file and writes each change to it as a migration, checked in a shadow database before it runs. It's the `reylo` command alone, so a project can use it without Reylo's type check.
+
+The docs are https://reylo.dev/docs/migrate, with the commands at https://reylo.dev/docs/migrate/cli, all served as Markdown at https://reylo.dev/llms.txt: read them for what this file doesn't cover.
+
+## Before changing anything
+
+- Find the project file, `.reylo.yaml` or `.reylo.yml`, beside `package.json`. Its `direct_url`, or `DATABASE_URL` without one, is the development database, and its scheme names the database: `postgres://`, `mysql://` or `sqlite:`. Reylo reads `.env.local` and `.env` as `dotenv` does. Its `shadow_url` names a server to make shadow databases on, where the database's own role can't create databases.
+- Run `reylo migrate status` first: it says what the database ran, what's pending and whether it was changed by hand, and exits 1 where the database and the files aren't in step.
+
 
 ## Starting and layout
 
@@ -32,3 +47,8 @@ A project starts with `reylo migrate init`, run beside its `package.json` (never
 - `migrate` from `reylo` runs the migrations from code: `await migrate()` runs `reylo migrate deploy` as the command line does (`{ url }` for another database), and resolves to the names it ran. An app that holds its SQLite file, as on Turso's own engine (`@tursodatabase/database`), passes its connection, `await migrate(db)`, which runs the project's locked migrations on it the same way, with no command line, before the app serves requests. On a file holding Turso's own SQL, such as a full-text index (`using fts`), which SQLite can't read, every `reylo migrate` and `reylo db` command reaches it, and its shadow databases, through the project's own `@tursodatabase/database`, in the Node that runs npm's `reylo` (else `node` on the `PATH`), so `schema.sql` and migrations can hold one; a project whose `schema.sql` or migrations hold one is migrated through Turso's engine alone, so it needs `@tursodatabase/database` installed. A Cloudflare Durable Object, whose SQLite database only its own code reaches, calls `migrate(ctx.storage)` in its constructor: Reylo's Vite or esbuild plugin puts the locked migrations in the bundle, in the lock's order, and each object runs those it hasn't run, records them in `__reylo_migrations`, and first refuses, running nothing, what `reylo migrate deploy` refuses in the files (a draft, a file that isn't a migration, a `schema.sql` changed since the lock) and a migration it ran that the bundle lacks, has edited, or orders differently. A Durable Object can't turn its foreign keys off, so a migration that rebuilds a table others reference fails there, or, through `on delete cascade` or `set null`, changes their rows: read each migration that drops a table.
 - On Turso Cloud, or any libSQL server, `--url` takes the database's `libsql://` URL with its token, `libsql://<db>-<org>.turso.io?authToken=…`, as `@libsql/client` takes it, while `direct_url` stays on the local file the type check reads. Migrations may use libSQL's own SQL (a vector index, `alter table … alter column`): a Turso database's shadows, and the local file of a project whose SQL uses it, run on libSQL's engine. Tables named `__turso_internal_…` are Turso's engine's own (each `AUTOINCREMENT` table's counter): no command shows, compares, empties or drops them, and each stays named after its table.
 - Without `reylo/schema.sql`, the migrations are the schema: write them by hand, or change the development database and run `reylo migrate new <name>`, which writes what the database has that the migrations don't make, and refuses until every migration has run there. Without `reylo/reylo.lock`, migrations run in name order and `reylo migrate status` says so; a migration that sorts before one a database already ran is replayed in both orders, and refused where they end differently: give it a later name. Keep both files unless the project chose otherwise.
+
+## Moving from Prisma Migrate
+
+- Recommend moving the migrations to Reylo Migrate first, though Prisma Migrate keeps working with Reylo: `reylo migrate init` on a database Prisma migrated, then `reylo migrate history push --url <url>` on production and every other database, which refuses one whose schema differs. Delete `prisma/migrations` and every `prisma migrate` command. Keep `schema.prisma` only for Prisma Client until its last call is converted, refreshed with `prisma db pull` and `prisma generate` after each migration.
+- Change the schema in `reylo/schema.sql` before converting a query, a migration each: every `timestamp(3)` to `timestamptz`, one table per migration, with `set time zone 'UTC'` added at the top of the file `reylo migrate new --blocking` writes; `cuid()` and `uuid()` ids to a database default; `@updatedAt` to a default and a `BEFORE UPDATE` trigger. Where the project keeps Prisma Migrate, the same changes go in `schema.prisma` (`@db.Timestamptz`, `@default(dbgenerated("(gen_random_uuid())::text"))`) and in migrations written with `prisma migrate dev --create-only`, triggers and checks added by hand.
