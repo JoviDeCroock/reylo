@@ -283,6 +283,15 @@ test("pg Client: a type created after Reylo read the catalog comes back decoded,
 test("pg: a client set up with binary: true is refused, before the query and if pg asks for a binary parser", async () => {
   const db = database();
   await assert.rejects(execute(pgClient(db, { binary: true }), built, { id: 1 }) as Promise<unknown>, /binary: true .*pg 8 reads wrong/);
+  // Whatever pg takes for true, on a client and a pool alike, and before pg is called: a write would
+  // otherwise commit and then report an error.
+  for (const binary of [true, 1, "true"] as boolean[]) {
+    const client = pgClient(db, { binary });
+    const pool = pgPool(db);
+    pool.options.binary = binary;
+    for (const c of [client, pool]) await assert.rejects(Promise.resolve().then(() => execute(c, built, { id: 1 })), /binary: true .*pg 8 reads wrong/);
+    assert.deepEqual([client.calls, pool.clients], [[], []], `binary: ${JSON.stringify(binary)} is refused before the query`);
+  }
   // pg.defaults.binary, which the client does not show: pg asks the table for the binary format.
   const sneaky = pgClient(db, { binary: true });
   Object.defineProperty(sneaky, "binary", { get: () => false });

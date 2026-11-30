@@ -410,7 +410,9 @@ async function queryPg(c: AnyClient, text: string, values: unknown[], columns: C
   if (isPgNative(c)) throw refusePgNative();
   // pg's Pool, Neon's and @vercel/postgres's: query() checks a client out of the pool, and the
   // table goes with the query, so a `connect` listener's parsers do not apply either.
-  if ((typeof c.getTypeParser === "function" ? c.binary : c.options?.binary) === true) throw refuseBinary();
+  // pg goes by truthiness (a JavaScript app's `binary: 1`), so this does: refused only once pg asked
+  // for a binary parser, a write would have committed before its error.
+  if (typeof c.getTypeParser === "function" ? c.binary : c.options?.binary) throw refuseBinary();
   const load: Load = async (sql) => (await c.query({ text: sql, rowMode: "array", types: asText })).rows;
   return pgFamily(c, (types) => c.query({ text, values, types }), columns, load);
 }
