@@ -7,10 +7,11 @@
 //   then Reylo writes the values into the text itself and runs `query` (below, `mysql2Query`). Its
 //   per-query options make a BIGINT and a date the server's text, and Reylo's per-query `typeCast`
 //   reads a DECIMAL and a JSON value as their text, which the app's `decimalNumbers` and
-//   `jsonStrings` (read from the app's config only) would otherwise decide; it runs only where a
-//   statement or the app's settings need it, since mysql2 calls it for every value. A BIGINT's
-//   exact text becomes a BigInt, by the result's own column type, and a date's dropped zero
-//   fraction comes back from the result's fields. `decimalNumbers` is never passed per query:
+//   `jsonStrings` would otherwise decide; it runs only where a statement or the app's settings
+//   need it, since mysql2 calls it for every value. A BIGINT's exact text becomes a BigInt, by the
+//   result's own column type, and a date's dropped zero fraction comes back from the result's
+//   fields. mysql2 takes `decimalNumbers` and `jsonStrings` per query, and keeps a fraction's
+//   zeros, from 3.25 (`readsPerQuery`). Before it, `decimalNumbers` is never passed per query:
 //   mysql2 keys its row-parser cache, shared by every pool in the process, by the per-query value
 //   and builds the parser from the app's, so one query would poison another pool's parser.
 // - mariadb takes every option per query, both ways: a BIGINT is its own BigInt (mariadb 2's too), and
@@ -84,30 +85,43 @@ type Mysql2Column = { name: string; columnType: number; decimals: number };
 const DATETIME = 12, TIMESTAMP = 7, TIME = 11;
 
 /**
- * A DATETIME or TIMESTAMP with `T`, and the fraction digits the binary protocol drops when they are
- * all zero (mysql2 writes `09:31:00` for a DATETIME(3) of .000, and TIME's trailing zeros never),
- * from the column's own count.
+ * A DATETIME or TIMESTAMP with `T`, and the fraction digits mysql2 before 3.25 drops from the binary
+ * protocol when they are all zero (it writes `09:31:00` for a DATETIME(3) of .000, and TIME's
+ * trailing zeros never), from the column's own count.
  */
 function wallClock(s: string, decimals: number, type: number): string {
   const text = withFraction(s, decimals);
   return type === TIME ? text : text.replace(" ", "T");
 }
 
-/** The app's settings, where mysql2 shows them: a promise Pool's, Connection's or PoolConnection's. */
-type Mysql2Config = { typeCast?: unknown; decimalNumbers?: boolean; jsonStrings?: boolean; queryFormat?: unknown; charsetNumber?: number };
+/** The app's settings, where mysql2 shows them: a promise Pool's, Connection's or PoolConnection's. It keeps an option as the app gave it, the 1 of `?decimalNumbers=1` too, and goes by whether it is truthy. */
+type Mysql2Config = { typeCast?: unknown; decimalNumbers?: unknown; jsonStrings?: unknown; queryFormat?: unknown; charsetNumber?: number; noBackslashEscapes?: unknown };
 const configOf = (m: AnyClient): Mysql2Config | undefined => m.pool?.config?.connectionConfig ?? m.connection?.config;
 
 /**
+ * Whether this mysql2 is 3.25 or later, which reads `decimalNumbers` and `jsonStrings` from the
+ * query and gives a date's or time's text with every fraction digit of its column. Its config holds
+ * `noBackslashEscapes`, which 3.25 added after both, and an earlier mysql2 copies no option it does
+ * not know. The version it sends the server is not read: the app's `connectAttributes` may replace
+ * it, and an earlier mysql2 taken for this one would poison another pool's parsers.
+ */
+const readsPerQuery = (m: AnyClient): boolean => configOf(m)?.noBackslashEscapes !== undefined;
+
+/**
  * Whether the statement needs Reylo's typeCast, which mysql2 calls for every value of the binary
- * protocol (about 70 ns each): for a JSON or GEOMETRY column, whenever the columns are not known,
- * and where the app's settings, which a query cannot turn off, would decide a DECIMAL or a JSON value
- * or replace mysql2's own reading (or cannot be read).
+ * protocol: for a JSON or GEOMETRY column, whenever the columns are not known, and where the app's
+ * settings would replace mysql2's own reading (or cannot be read), as its `decimalNumbers` and
+ * `jsonStrings` do before 3.25, where a query cannot turn them off.
  */
 function needsCast(m: AnyClient, columns: Columns | undefined): boolean {
   if (!columns || columns.some(([, kind]) => kind === "unknown" || kind.split("|").some((k) => k === "geometry" || k === "json" || k.startsWith("json")))) return true;
   const config = configOf(m);
-  return config === undefined || typeof config.typeCast === "function" || config.decimalNumbers === true || config.jsonStrings === true;
+  if (config === undefined || typeof config.typeCast === "function") return true;
+  return !readsPerQuery(m) && Boolean(config.decimalNumbers || config.jsonStrings);
 }
+
+/** The options of one execute(): the app's `decimalNumbers` and `jsonStrings` turned off where the query can. */
+const mysql2Options = (m: AnyClient, columns: Columns | undefined) => ({ ...MYSQL2_OPTIONS, ...(readsPerQuery(m) ? { decimalNumbers: false, jsonStrings: false } : {}), typeCast: needsCast(m, columns) ? mysql2Cast : true });
 
 /** mysql2's protocol type of a BIGINT (MYSQL_TYPE_LONGLONG). */
 const LONGLONG = 8;
@@ -358,7 +372,7 @@ export async function mysql2(m: AnyClient, text: string, values: unknown[], colu
     answer = await mysql2Query(m, text, marks, built, values, columns);
   } else {
     try {
-      answer = await m.execute({ sql: text, ...MYSQL2_OPTIONS, ...proto, typeCast: needsCast(m, columns) ? mysql2Cast : true }, values);
+      answer = await m.execute({ sql: text, ...mysql2Options(m, columns), ...proto }, values);
     } catch (e) {
       if (!isPrepareRefusal(e)) throw e;
       refusesPrepares.add(preparesKey(m));
@@ -380,10 +394,11 @@ export async function mysql2(m: AnyClient, text: string, values: unknown[], colu
     const fix = byKind(cols[i]![1]) ?? (f.columnType === LONGLONG ? toBigInt : undefined);
     if (fix && kept.has(i)) fixes.push([cols[i]![0], fix]);
   });
-  // A DATETIME's, TIMESTAMP's and TIME's text, padded to the column's own fraction digits.
+  // A DATETIME's and TIMESTAMP's `T`, and the column's own fraction digits where mysql2 drops them, a TIME's too.
+  const whole = readsPerQuery(m);
   described.forEach((f, i) => {
-    if (kept.has(i) && (f.columnType === DATETIME || f.columnType === TIMESTAMP || (f.columnType === TIME && f.decimals > 0))) {
-      const decimals = f.decimals > 6 ? 0 : f.decimals, type = f.columnType;
+    if (kept.has(i) && (f.columnType === DATETIME || f.columnType === TIMESTAMP || (f.columnType === TIME && f.decimals > 0 && !whole))) {
+      const decimals = whole || f.decimals > 6 ? 0 : f.decimals, type = f.columnType;
       fixes.push([cols[i]![0], (v) => (typeof v === "string" ? wallClock(v, decimals, type) : v)]);
     }
   });
