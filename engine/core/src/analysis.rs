@@ -5,7 +5,7 @@ use crate::api::{Analysis, Diagnostic, Param};
 use crate::dialect::Dialect;
 use crate::lex::{self, Lexed, Style};
 use crate::lexical::Rules;
-use crate::types::{Cardinality, Type};
+use crate::types::{Cardinality, Kind, Type};
 
 /// The statement's placeholders, or the bare analysis that reports why they cannot be read: a
 /// lex error, named and positional parameters mixed, or a parameter used more than once.
@@ -139,7 +139,8 @@ fn is_identifier(name: &str) -> bool {
 /// no name at all ([`Analysis::value`]), and among several columns such a name that is no
 /// identifier is an error. Two columns of one name are an error too, since a driver builds each row
 /// as an object keyed by name, which keeps the last of them, and nothing a type says of the first
-/// is true of the row.
+/// is true of the row. The same holds inside a column: a row value or a JSON object that names a
+/// field twice reaches JavaScript as an object that keeps one of them ([`repeated_field`]).
 pub fn names(sql: &str, dialect: Dialect, analysis: &mut Analysis, targets: Option<&[ResultTarget]>, at: &dyn Fn(usize) -> Option<(usize, usize)>) {
     // Only a list of this one expression: a `*` beside it may stand for no column today and for one
     // once the table has one.
@@ -169,9 +170,30 @@ pub fn names(sql: &str, dialect: Dialect, analysis: &mut Analysis, targets: Opti
             let (start, length) = at(i).unwrap_or_else(|| first_word(sql));
             let message = format!("Columns {} and {} are both named \"{}\", and a row keeps only the last of them. Give one of them another name with `as`.", first + 1, i + 1, column.name);
             found.push(diag(message, start, length, 14));
+            refused[i] = true;
+        }
+    }
+    for (i, column) in analysis.columns.iter().enumerate() {
+        if refused[i] {
+            continue;
+        }
+        if let Some(name) = repeated_field(&column.ty) {
+            let (start, length) = at(i).unwrap_or_else(|| first_word(sql));
+            let message = format!("Column {} holds a row or a JSON object that names \"{}\" twice, and JavaScript keeps only one of them. Give one of them another name.", i + 1, name);
+            found.push(diag(message, start, length, 14));
         }
     }
     analysis.diagnostics.extend(found);
+}
+
+/// The first name a row value or a JSON object inside `ty` gives two of its fields, at any depth.
+pub fn repeated_field(ty: &Type) -> Option<String> {
+    if let Kind::Struct(s) = &ty.kind {
+        if let Some((_, field)) = s.fields.iter().enumerate().find(|(k, f)| s.fields[..*k].iter().any(|g| g.name == f.name)) {
+            return Some(field.name.clone());
+        }
+    }
+    ty.inner().into_iter().find_map(repeated_field)
 }
 
 /// Each result column's target and its index, as far as the targets place it: from the left up to

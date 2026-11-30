@@ -25,10 +25,10 @@
 // and a column whose kind is `bool` (src/values.ts) is made a boolean after the driver, a value
 // other than 0 or 1 refused (`truth`).
 import { lastOfEach, namesInResult, rowOf } from "./row.ts";
-import { bigInteger, coerce, DecodeError, describe, ParameterError, truth, utf8, withFraction, type Columns, type Kind } from "./values.ts";
+import { bigInteger, coerce, DecodeError, describe, truth, utf8, withFraction, type Columns, type Kind } from "./values.ts";
 import { BUN_MYSQL, bunRows } from "./decode.ts";
 import { readMysqlError } from "./query-error.ts";
-import { driversOf, kindOf, knexDriver, literalsAtMarks, takesFloat, vectorParameter, type AnyClient as Client, type Bound, type DriverClient, type Marks, type QueryModule, type Runtime } from "./execute.ts";
+import { driversOf, knexDriver, vectorParameter, type AnyClient as Client, type Bound, type DriverClient, type Marks, type QueryModule, type Runtime } from "./execute.ts";
 import { bareName, isMysqlSet, type EngineType } from "./engine-type.ts";
 import type { SqlMode } from "./engine-core.ts";
 
@@ -832,30 +832,6 @@ function asBuffer(v: unknown) {
 }
 
 /**
- * The statement and its values for mariadb and PlanetScale, which write each value into the text
- * themselves, a number as `String` writes it, so -0 as the integer `0`. A DOUBLE's or a FLOAT's -0
- * goes in at its mark as MySQL's float literal `-0e0`, the DOUBLE mysql2 binds, and the driver
- * writes the rest: the text `'-0'` would be a string wherever the place's type follows its value's,
- * as in `coalesce(:d, d)`. The literal goes in parentheses, since mariadb 2 reads `--` as a comment's
- * start with nothing after it, so `1-?` would hide every placeholder after it. Without marks, or
- * where the module carries the sql_mode its build read
- * the statement's strings under, a mark need not be a placeholder of the session's, and such a -0
- * is refused.
- */
-function signedZeros(query: QueryModule<"mysql">, bound: Bound, driver: string): { text: string; values: unknown[] } {
-  // A type its value decides between (`:i + :u`, a BIGINT or a DOUBLE) takes the DOUBLE -0 mysql2
-  // binds, as a structured parameter's member does (src/rows.ts).
-  const zero = (v: unknown, name: string) => {
-    return Object.is(v, -0) && query.inputs?.[name] !== undefined && takesFloat(kindOf(query, name));
-  };
-  const written = query.sqlMode === undefined ? literalsAtMarks(bound, (v, i) => (zero(v, bound.names[i]!) ? "(-0e0)" : undefined)) : bound;
-  // One left, where its place is unknown, would be written as 0.
-  const left = written.values.findIndex((v, i) => zero(v, written.names[i]!));
-  if (left >= 0) throw new ParameterError(`Parameter "${written.names[left]}" is -0, which ${driver} writes into the statement as 0, and Reylo writes it in as -0e0 only where it knows the placeholder's place, read under the default sql_mode: pass 0, or run the statement on mysql2.`);
-  return written;
-}
-
-/**
  * mariadb and PlanetScale write an array as a list of values, one literal for each element, which
  * changes the statement: `json_set(doc, '$.name', ?)` given `["x", "$.role", "admin"]` sets a
  * second path. Every array a MySQL parameter takes (a VECTOR, a SET, a JSON value) is text by here.
@@ -926,8 +902,7 @@ export const mariadbDriver: MysqlDriver = {
   run(c, { query, bound }) {
     if (typeof c.unsafe === "function" || typeof c.batch !== "function" || typeof c.query !== "function") return undefined;
     noLists("mariadb", bound);
-    const signed = signedZeros(query, bound, "mariadb");
-    return mariadb(c, signed.text, signed.values.map((v) => asMariadbValue(asBuffer(v))), query.columns, query.sqlMode, bound.marks);
+    return mariadb(c, bound.text, bound.values.map((v) => asMariadbValue(asBuffer(v))), query.columns, query.sqlMode, bound.marks);
   },
 };
 
@@ -952,8 +927,7 @@ export const planetscaleDriver: MysqlDriver = {
     const m = promised(c);
     if (typeof m.execute !== "function" || typeof m.query === "function") return undefined;
     noLists("@planetscale/database", bound);
-    const signed = signedZeros(query, bound, "PlanetScale");
-    return planetscale(m, signed.text, signed.values, query.columns, query.sqlMode);
+    return planetscale(m, bound.text, bound.values, query.columns, query.sqlMode);
   },
 };
 
