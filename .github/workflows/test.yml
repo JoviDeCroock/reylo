@@ -212,6 +212,8 @@ jobs:
         image: clickhouse/clickhouse-server:26.8
         env:
           CLICKHOUSE_PASSWORD: reylo
+          # A test makes an account of its own (clickhouseAccount, tests/helpers.ts).
+          CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
         ports:
           - 28123:8123
         options: >-
@@ -672,6 +674,7 @@ jobs:
         image: clickhouse/clickhouse-server:26.8
         env:
           CLICKHOUSE_PASSWORD: reylo
+          CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
         ports:
           - 28123:8123
         options: >-
