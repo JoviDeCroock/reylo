@@ -514,7 +514,13 @@ fn skip_space(b: &[u8], mut i: usize) -> usize {
 /// column list. A statement the lexer cannot read has none: the analysis reports why. `server`
 /// matters on MySQL alone ([`Server`]).
 pub fn find(sql: &str, dialect: Dialect, server: &Server) -> Result<Vec<Found>, DescriptorError> {
-    let Ok(lexed) = lex::lex(sql, dialect) else { return Ok(Vec::new()) };
+    find_as(sql, dialect, server, lex::MysqlText::default())
+}
+
+/// [`find`], of a MySQL statement as a session of this reading reads it: a cast inside what the
+/// session takes for a string is the string's text, whatever another `sql_mode` takes it for.
+fn find_as(sql: &str, dialect: Dialect, server: &Server, text: lex::MysqlText) -> Result<Vec<Found>, DescriptorError> {
+    let Ok(lexed) = read_as(sql, dialect, text) else { return Ok(Vec::new()) };
     let mut found: Vec<Found> = Vec::new();
     for p in &lexed.placeholders {
         // A placeholder the lexer found inside an earlier column list (`status?` reads as a `?`
@@ -1659,6 +1665,23 @@ pub fn rewritten_only<S: serde::Serializer>(infos: &[Info], s: S) -> Result<S::O
 /// refuses, and of a cast to `nullable(…)` that the column the parameter is written to refuses.
 pub const CODE: u32 = 20;
 
+/// A statement's placeholders, a MySQL one's as a session of this reading reads its text.
+fn read_as(sql: &str, dialect: Dialect, text: lex::MysqlText) -> Result<lex::Lexed, lex::LexError> {
+    match dialect {
+        Dialect::Mysql => lex::lex_mysql(sql, lex::Named::Dialect, text),
+        _ => lex::lex(sql, dialect),
+    }
+}
+
+/// The session's `sql_mode`, as the MySQL engine asks it: the same need, answered once a session.
+const MYSQL_MODE_QUERY: &str = "select @@session.sql_mode";
+
+/// How the MySQL session reads its text, or `None` where it would not say.
+fn session_text<D: Describe>(host: &Host<'_, D>) -> Lazy<Option<lex::MysqlText>> {
+    let rows = host.query(MYSQL_MODE_QUERY, Vec::new(), Scope::Session)?;
+    Some(rows.ok().and_then(|rows| rows.first().and_then(|row| row.first()).and_then(as_str).map(lex::MysqlText::of_mode)))
+}
+
 /// The analysis of a statement that may have structured parameters: what `inner` answers for the
 /// statement with each one expanded, read back in the author's text, with each parameter typed by
 /// its column list. `inner` analyzes a statement that has none, given the names of the parameters
@@ -1666,7 +1689,19 @@ pub const CODE: u32 = 20;
 /// author's statement that only reports the diagnostics it is given.
 pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inner: &dyn Fn(&str, &[String]) -> Lazy<Analysis>, bare: &dyn Fn(Vec<Diagnostic>) -> Analysis) -> Lazy<Analysis> {
     let refused = |e: DescriptorError| Some(bare(vec![Diagnostic { message: e.message, start: e.start, length: e.end - e.start, code: CODE, server_code: None }]));
-    let found = match find(sql, dialect, &Server::default()) {
+    // Where the modes of a MySQL session read the statement's strings apart, its own decides which
+    // casts are Reylo's. Where it would not say, none is, and the analysis reports why.
+    let mut text = lex::MysqlText::default();
+    if dialect == Dialect::Mysql {
+        let first = read_as(sql, dialect, text);
+        if lex::MysqlText::ALL.iter().any(|&other| other != text && read_as(sql, dialect, other) != first) {
+            match session_text(host)? {
+                Some(session) => text = session,
+                None => return inner(sql, &[]),
+            }
+        }
+    }
+    let found = match find_as(sql, dialect, &Server::default(), text) {
         Ok(found) => found,
         Err(e) => return refused(e),
     };
@@ -1685,7 +1720,7 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
     let found = if server == Server::default() {
         found
     } else {
-        match find(sql, dialect, &server) {
+        match find_as(sql, dialect, &server, text) {
             Ok(found) => found,
             Err(e) => return refused(e),
         }

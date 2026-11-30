@@ -4297,6 +4297,26 @@ mod tests {
         panic!("the analysis never settled")
     }
 
+    /// Core asks the mode by the text this engine does, so one answer serves both: these settle
+    /// only where it does, since the harness answers that text alone with the mode.
+    #[test]
+    fn a_cast_is_reylo_s_only_where_the_session_reads_no_string() {
+        let described = |params: usize| json!({ "columns": [{ "name": "s", "type": 253, "flags": 1 }, { "name": "t", "type": 253, "flags": 1 }], "params": vec![json!({ "type": 253 }); params] });
+        let sent = |sql: &str, params: usize, mode: &str| analyzed(sql, described(params), mode).0.rewritten.sql;
+        let literal = r"select 'a\' as s, ':p::text' as t -- '";
+        assert_eq!(sent(literal, 0, "NO_BACKSLASH_ESCAPES"), literal);
+        assert_eq!(sent(r"select 'a\' as s, ':p::rows(n int)' as t -- '", 0, "NO_BACKSLASH_ESCAPES"), r"select 'a\' as s, ':p::rows(n int)' as t -- '");
+        assert_eq!(sent(r"select 'C:\' as s, :id::int as t", 1, "NO_BACKSLASH_ESCAPES"), r"select 'C:\' as s, CAST(? AS SIGNED) as t");
+        // Where a backslash escapes, the string goes on to the next quote, and `:p` stands outside it.
+        assert_eq!(sent(literal, 1, "ANSI_QUOTES"), r"select 'a\' as s, '?' as t -- '");
+        // Under ANSI_QUOTES a backslash escapes nothing in a double-quoted name, so the name ends at its quote.
+        assert_eq!(sent(r#"select "a\" as s, :p::int as t -- ""#, 1, "ANSI_QUOTES"), r#"select "a\" as s, CAST(? AS SIGNED) as t -- ""#);
+        assert_eq!(sent(r#"select "a\" as s, :p::int as t -- ""#, 0, ""), r#"select "a\" as s, :p::int as t -- ""#);
+        // A statement every mode reads alike asks no mode.
+        let (alike, asked) = analyzed("select :p::int as s, ':q::text' as t", described(1), "");
+        assert_eq!((alike.rewritten.sql.as_str(), asked), ("select CAST(? AS SIGNED) as s, ':q::text' as t", false));
+    }
+
     #[test]
     fn a_statement_the_server_reads_by_its_mode_is_read_by_it() {
         let one = json!({ "columns": [{ "name": "id", "type": 3, "flags": 1 }], "params": [] });
