@@ -124,11 +124,10 @@ const MYSQL_NUMBERS: &[(u16, u16)] = &[(1002, 1008), (1010, 1010), (1012, 1013),
 /// The numbers MySQL 8.4 refuses an `alter table` with where it cannot make the change with the
 /// `algorithm` or the `lock` the statement names (`algorithm=instant`, `lock=none`): not supported
 /// at all, not supported for a reason it names, and not instant past InnoDB's limits on a row's
-/// versions, size and fields. By number, each with its name.
+/// size and fields. By number, each with its name.
 pub const MYSQL_ONLINE_REFUSED: &[(u16, &str)] = &[
     (1845, "ER_ALTER_OPERATION_NOT_SUPPORTED"),
     (1846, "ER_ALTER_OPERATION_NOT_SUPPORTED_REASON"),
-    (4092, "ER_INNODB_MAX_ROW_VERSION"),
     (4157, "ER_INNODB_INSTANT_ADD_DROP_NOT_SUPPORTED_MAX_SIZE"),
     (4158, "ER_INNODB_INSTANT_ADD_NOT_SUPPORTED_MAX_FIELDS"),
 ];
