@@ -291,11 +291,34 @@ A left join makes the joined table's columns nullable:
 
 <InferenceCard>
 
-```sql file="inferred_user_titles.sql" dialect="postgres,mysql,sqlite"
-select u.name, p.title
+```sql file="post_counts.sql" dialect="postgres"
+select u.name, s.post_count
 from users u
-left join posts p on p.user_id = u.id
-where u.id = :user_id::int
+left join (
+  select user_id, count(*)::int as post_count
+  from posts
+  group by user_id
+) s on s.user_id = u.id
+```
+
+```sql file="post_counts.sql" dialect="mysql"
+select u.name, s.post_count
+from users u
+left join (
+  select user_id, count(*) as post_count
+  from posts
+  group by user_id
+) s on s.user_id = u.id
+```
+
+```sql file="post_counts.sql" dialect="sqlite"
+select u.name, s.post_count
+from users u
+left join (
+  select user_id, count(*) as post_count
+  from posts
+  group by user_id
+) s on s.user_id = u.id
 ```
 
 </InferenceCard>
@@ -304,11 +327,37 @@ A test in the `where` that fails on null, like a comparison, makes the whole joi
 
 <InferenceCard>
 
-```sql file="inferred_published_titles.sql" dialect="postgres,mysql,sqlite"
-select u.name, p.title
+```sql file="active_authors.sql" dialect="postgres"
+select u.name, s.post_count
 from users u
-left join posts p on p.user_id = u.id
-where p.published_at > :since
+left join (
+  select user_id, count(*)::int as post_count
+  from posts
+  group by user_id
+) s on s.user_id = u.id
+where s.post_count >= :min::int
+```
+
+```sql file="active_authors.sql" dialect="mysql"
+select u.name, s.post_count
+from users u
+left join (
+  select user_id, count(*) as post_count
+  from posts
+  group by user_id
+) s on s.user_id = u.id
+where s.post_count >= :min::int
+```
+
+```sql file="active_authors.sql" dialect="sqlite"
+select u.name, s.post_count
+from users u
+left join (
+  select user_id, count(*) as post_count
+  from posts
+  group by user_id
+) s on s.user_id = u.id
+where s.post_count >= :min::int
 ```
 
 </InferenceCard>
@@ -675,12 +724,10 @@ Reylo types each window function:
 
 ```sql file="window_functions.sql" dialect="postgres,mysql,sqlite"
 select id, title,
-  row_number() over (
-    partition by user_id
-    order by published_at
-  ) as n,
-  lag(title) over (order by id) as prev
+  row_number() over w as n,
+  lag(title) over w as prev_title
 from posts
+window w as (partition by user_id order by id)
 ```
 
 </InferenceCard>
@@ -823,17 +870,17 @@ A column the write sets to a value that is never null returns that value, so it 
 <InferenceCard>
 
 ```sql file="returned_values.sql" dialect="postgres"
-update users
-set email = :email::text
-where id = :id
-returning email
+update posts
+set published_at = now()
+where id = :id::int
+returning id, published_at
 ```
 
 ```sql file="returned_values.sql" dialect="sqlite"
-update users
-set email = :email::text
-where id = :id
-returning email
+update posts
+set published_at = current_timestamp
+where id = :id::int
+returning id, published_at
 ```
 
 </InferenceCard>

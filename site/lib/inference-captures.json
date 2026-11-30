@@ -783,61 +783,6 @@
         }
       }
     },
-    "inferred_published_titles.sql": {
-      "4f81e9d36bf72c73": {
-        "descriptor": {
-          "params": [
-            {
-              "name": "since",
-              "type": {
-                "kind": "instant",
-                "tick": "1/1000000",
-                "min": "-4713-11-24T00:00:00Z",
-                "max": "+294276-12-31T23:59:59.999999Z",
-                "infinity": true,
-                "label": "timestamptz"
-              }
-            }
-          ],
-          "result": {
-            "kind": "table",
-            "cardinality": "many",
-            "columns": [
-              {
-                "name": "name",
-                "type": {
-                  "kind": "text",
-                  "code_points": [
-                    [
-                      1,
-                      1114111
-                    ]
-                  ],
-                  "label": "text"
-                }
-              },
-              {
-                "name": "title",
-                "type": {
-                  "kind": "text",
-                  "code_points": [
-                    [
-                      1,
-                      1114111
-                    ]
-                  ],
-                  "label": "text"
-                }
-              }
-            ]
-          }
-        },
-        "rust": {
-          "params": "Query { since: chrono::DateTime<chrono::Utc> }",
-          "returns": "Vec<{ name: String, title: String }>"
-        }
-      }
-    },
     "inferred_record_event.sql": {
       "fcd24568381235f0": {
         "descriptor": {
@@ -1174,59 +1119,6 @@
         "rust": {
           "params": "Query { since: chrono::DateTime<chrono::Utc> }",
           "returns": "Vec<{ name: String, posts: Json<Vec<PostsItem>> }>\n\npub struct PostsItem {\n    pub id: i32,\n    pub title: String,\n}"
-        }
-      }
-    },
-    "inferred_user_titles.sql": {
-      "9856e2a2e6b47666": {
-        "descriptor": {
-          "params": [
-            {
-              "name": "user_id",
-              "type": {
-                "kind": "integer",
-                "bits": 32,
-                "label": "int4"
-              }
-            }
-          ],
-          "result": {
-            "kind": "table",
-            "cardinality": "many",
-            "columns": [
-              {
-                "name": "name",
-                "type": {
-                  "kind": "text",
-                  "code_points": [
-                    [
-                      1,
-                      1114111
-                    ]
-                  ],
-                  "label": "text"
-                }
-              },
-              {
-                "name": "title",
-                "type": {
-                  "kind": "text",
-                  "code_points": [
-                    [
-                      1,
-                      1114111
-                    ]
-                  ],
-                  "label": "text"
-                },
-                "nullable": true
-              }
-            ]
-          }
-        },
-        "rust": {
-          "params": "Query { user_id: i32 }",
-          "returns": "Vec<{ name: String, title: Option<String> }>"
         }
       }
     },
@@ -2078,22 +1970,9 @@
       }
     },
     "returned_values.sql": {
-      "685d2c74e7d2c4c2": {
+      "5ff6ebcd6a8e2da0": {
         "descriptor": {
           "params": [
-            {
-              "name": "email",
-              "type": {
-                "kind": "text",
-                "code_points": [
-                  [
-                    1,
-                    1114111
-                  ]
-                ],
-                "label": "text"
-              }
-            },
             {
               "name": "id",
               "type": {
@@ -2108,24 +1987,26 @@
             "cardinality": "at_most_one",
             "columns": [
               {
-                "name": "email",
+                "name": "id",
                 "type": {
-                  "kind": "text",
-                  "code_points": [
-                    [
-                      1,
-                      1114111
-                    ]
-                  ],
-                  "label": "text"
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int4"
+                }
+              },
+              {
+                "name": "published_at",
+                "type": {
+                  "kind": "instant",
+                  "tick": "1/1000000",
+                  "min": "-4713-11-24T00:00:00Z",
+                  "max": "+294276-12-31T23:59:59.999999Z",
+                  "infinity": true,
+                  "label": "timestamptz"
                 }
               }
             ]
           }
-        },
-        "rust": {
-          "params": "Query { email: &'a str, id: i32 }",
-          "returns": "Option<{ email: String }>"
         }
       }
     },
@@ -2676,7 +2557,7 @@
       }
     },
     "window_functions.sql": {
-      "2af3718689994aa3": {
+      "9150c2eaa1f79984": {
         "descriptor": {
           "params": [],
           "result": {
@@ -2713,7 +2594,7 @@
                 }
               },
               {
-                "name": "prev",
+                "name": "prev_title",
                 "type": {
                   "kind": "text",
                   "code_points": [
@@ -2733,10 +2614,6 @@
               ]
             ]
           }
-        },
-        "rust": {
-          "params": "pub struct Query;",
-          "returns": "Vec<{\n    id: i32,\n    title: String,\n    n: i64,\n    prev: Option<String>,\n}>"
         }
       }
     },
@@ -2787,6 +2664,84 @@
         "rust": {
           "params": "pub struct Query;",
           "returns": "Vec<{\n    name: String,\n    post_count: i32,\n    last_posted_at: Option<\n        chrono::DateTime<chrono::Utc>,\n    >,\n}>"
+        }
+      }
+    },
+    "post_counts.sql": {
+      "2844e34985b558c4": {
+        "descriptor": {
+          "params": [],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "name",
+                "type": {
+                  "kind": "text",
+                  "code_points": [
+                    [
+                      1,
+                      1114111
+                    ]
+                  ],
+                  "label": "text"
+                }
+              },
+              {
+                "name": "post_count",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int4"
+                },
+                "nullable": true
+              }
+            ]
+          }
+        }
+      }
+    },
+    "active_authors.sql": {
+      "bafeebf9018db1f5": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "min",
+              "type": {
+                "kind": "integer",
+                "bits": 32,
+                "label": "int4"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "name",
+                "type": {
+                  "kind": "text",
+                  "code_points": [
+                    [
+                      1,
+                      1114111
+                    ]
+                  ],
+                  "label": "text"
+                }
+              },
+              {
+                "name": "post_count",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int4"
+                }
+              }
+            ]
+          }
         }
       }
     }
@@ -3230,57 +3185,6 @@
         }
       }
     },
-    "inferred_published_titles.sql": {
-      "4f81e9d36bf72c73": {
-        "descriptor": {
-          "params": [
-            {
-              "name": "since",
-              "type": {
-                "kind": "datetime",
-                "tick": "1/1000000",
-                "min": "0000-01-01T00:00:00",
-                "label": "datetime"
-              }
-            }
-          ],
-          "result": {
-            "kind": "table",
-            "cardinality": "many",
-            "columns": [
-              {
-                "name": "name",
-                "type": {
-                  "kind": "text",
-                  "encoding": "UTF-8",
-                  "size": {
-                    "unit": "byte",
-                    "max": 65535
-                  },
-                  "label": "text"
-                }
-              },
-              {
-                "name": "title",
-                "type": {
-                  "kind": "text",
-                  "encoding": "UTF-8",
-                  "size": {
-                    "unit": "byte",
-                    "max": 65535
-                  },
-                  "label": "text"
-                }
-              }
-            ]
-          }
-        },
-        "rust": {
-          "params": "Query { since: chrono::NaiveDateTime }",
-          "returns": "Vec<{ name: String, title: String }>"
-        }
-      }
-    },
     "inferred_rename_user.sql": {
       "7fc9f64b909e5f93": {
         "descriptor": {
@@ -3541,56 +3445,6 @@
         "rust": {
           "params": "Query { since: chrono::NaiveDateTime }",
           "returns": "Vec<{ name: String, posts: Json<Vec<PostsItem>> }>\n\npub struct PostsItem {\n    pub id: i32,\n    pub title: String,\n}"
-        }
-      }
-    },
-    "inferred_user_titles.sql": {
-      "9856e2a2e6b47666": {
-        "descriptor": {
-          "params": [
-            {
-              "name": "user_id",
-              "type": {
-                "kind": "integer",
-                "bits": 32
-              }
-            }
-          ],
-          "result": {
-            "kind": "table",
-            "cardinality": "many",
-            "columns": [
-              {
-                "name": "name",
-                "type": {
-                  "kind": "text",
-                  "encoding": "UTF-8",
-                  "size": {
-                    "unit": "byte",
-                    "max": 65535
-                  },
-                  "label": "text"
-                }
-              },
-              {
-                "name": "title",
-                "type": {
-                  "kind": "text",
-                  "encoding": "UTF-8",
-                  "size": {
-                    "unit": "byte",
-                    "max": 65535
-                  },
-                  "label": "text"
-                },
-                "nullable": true
-              }
-            ]
-          }
-        },
-        "rust": {
-          "params": "Query { user_id: i32 }",
-          "returns": "Vec<{ name: String, title: Option<String> }>"
         }
       }
     },
@@ -4288,7 +4142,7 @@
       }
     },
     "window_functions.sql": {
-      "2af3718689994aa3": {
+      "9150c2eaa1f79984": {
         "descriptor": {
           "params": [],
           "result": {
@@ -4325,7 +4179,7 @@
                 }
               },
               {
-                "name": "prev",
+                "name": "prev_title",
                 "type": {
                   "kind": "text",
                   "label": "text"
@@ -4334,10 +4188,6 @@
               }
             ]
           }
-        },
-        "rust": {
-          "params": "pub struct Query;",
-          "returns": "Vec<{\n    id: i32,\n    title: String,\n    n: u64,\n    prev: Option<String>,\n}>"
         }
       }
     },
@@ -4385,6 +4235,77 @@
         "rust": {
           "params": "pub struct Query;",
           "returns": "Vec<{\n    name: String,\n    post_count: i64,\n    last_posted_at: Option<chrono::NaiveDateTime>,\n}>"
+        }
+      }
+    },
+    "post_counts.sql": {
+      "efaa7eb28b711555": {
+        "descriptor": {
+          "params": [],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "name",
+                "type": {
+                  "kind": "text",
+                  "size": {
+                    "max": 65535
+                  },
+                  "label": "text"
+                }
+              },
+              {
+                "name": "post_count",
+                "type": {
+                  "kind": "integer",
+                  "bits": 64,
+                  "label": "bigint"
+                },
+                "nullable": true
+              }
+            ]
+          }
+        }
+      }
+    },
+    "active_authors.sql": {
+      "3cb7c72071af185b": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "min",
+              "type": {
+                "kind": "integer",
+                "bits": 32
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "name",
+                "type": {
+                  "kind": "text",
+                  "size": {
+                    "max": 65535
+                  },
+                  "label": "text"
+                }
+              },
+              {
+                "name": "post_count",
+                "type": {
+                  "kind": "integer",
+                  "bits": 64,
+                  "label": "bigint"
+                }
+              }
+            ]
+          }
         }
       }
     }
@@ -4725,50 +4646,6 @@
         }
       }
     },
-    "inferred_published_titles.sql": {
-      "4f81e9d36bf72c73": {
-        "descriptor": {
-          "params": [
-            {
-              "name": "since",
-              "type": {
-                "kind": "text",
-                "encoding": "UTF-8",
-                "ill_formed": true
-              }
-            }
-          ],
-          "result": {
-            "kind": "table",
-            "cardinality": "many",
-            "columns": [
-              {
-                "name": "name",
-                "type": {
-                  "kind": "text",
-                  "encoding": "UTF-8",
-                  "ill_formed": true,
-                  "label": "TEXT"
-                }
-              },
-              {
-                "name": "title",
-                "type": {
-                  "kind": "text",
-                  "encoding": "UTF-8",
-                  "ill_formed": true,
-                  "label": "TEXT"
-                }
-              }
-            ]
-          }
-        },
-        "rust": {
-          "params": "Query { since: &'a str }",
-          "returns": "Vec<{ name: String, title: String }>"
-        }
-      }
-    },
     "inferred_rename_user.sql": {
       "7fc9f64b909e5f93": {
         "descriptor": {
@@ -5001,50 +4878,6 @@
         "rust": {
           "params": "Query { since: &'a str }",
           "returns": "Vec<{ name: String, posts: Json<Vec<PostsItem>> }>\n\npub struct PostsItem {\n    pub id: i64,\n    pub title: String,\n}"
-        }
-      }
-    },
-    "inferred_user_titles.sql": {
-      "9856e2a2e6b47666": {
-        "descriptor": {
-          "params": [
-            {
-              "name": "user_id",
-              "type": {
-                "kind": "integer",
-                "bits": 64
-              }
-            }
-          ],
-          "result": {
-            "kind": "table",
-            "cardinality": "many",
-            "columns": [
-              {
-                "name": "name",
-                "type": {
-                  "kind": "text",
-                  "encoding": "UTF-8",
-                  "ill_formed": true,
-                  "label": "TEXT"
-                }
-              },
-              {
-                "name": "title",
-                "type": {
-                  "kind": "text",
-                  "encoding": "UTF-8",
-                  "ill_formed": true,
-                  "label": "TEXT"
-                },
-                "nullable": true
-              }
-            ]
-          }
-        },
-        "rust": {
-          "params": "Query { user_id: i64 }",
-          "returns": "Vec<{ name: String, title: Option<String> }>"
         }
       }
     },
@@ -5441,17 +5274,9 @@
       }
     },
     "returned_values.sql": {
-      "685d2c74e7d2c4c2": {
+      "8525b56829ebf681": {
         "descriptor": {
           "params": [
-            {
-              "name": "email",
-              "type": {
-                "kind": "text",
-                "encoding": "UTF-8",
-                "ill_formed": true
-              }
-            },
             {
               "name": "id",
               "type": {
@@ -5465,7 +5290,15 @@
             "cardinality": "at_most_one",
             "columns": [
               {
-                "name": "email",
+                "name": "id",
+                "type": {
+                  "kind": "integer",
+                  "bits": 64,
+                  "label": "INTEGER"
+                }
+              },
+              {
+                "name": "published_at",
                 "type": {
                   "kind": "text",
                   "encoding": "UTF-8",
@@ -5475,10 +5308,6 @@
               }
             ]
           }
-        },
-        "rust": {
-          "params": "Query { email: &'a str, id: i64 }",
-          "returns": "Option<{ email: String }>"
         }
       }
     },
@@ -5770,7 +5599,7 @@
       }
     },
     "window_functions.sql": {
-      "2af3718689994aa3": {
+      "9150c2eaa1f79984": {
         "descriptor": {
           "params": [],
           "result": {
@@ -5802,7 +5631,7 @@
                 }
               },
               {
-                "name": "prev",
+                "name": "prev_title",
                 "type": {
                   "kind": "text",
                   "encoding": "UTF-8",
@@ -5812,10 +5641,6 @@
               }
             ]
           }
-        },
-        "rust": {
-          "params": "pub struct Query;",
-          "returns": "Vec<{\n    id: i64,\n    title: String,\n    n: i64,\n    prev: Option<String>,\n}>"
         }
       }
     },
@@ -5858,6 +5683,73 @@
         "rust": {
           "params": "pub struct Query;",
           "returns": "Vec<{\n    name: String,\n    post_count: i64,\n    last_posted_at: Option<String>,\n}>"
+        }
+      }
+    },
+    "post_counts.sql": {
+      "efaa7eb28b711555": {
+        "descriptor": {
+          "params": [],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "name",
+                "type": {
+                  "kind": "text",
+                  "encoding": "UTF-8",
+                  "ill_formed": true,
+                  "label": "TEXT"
+                }
+              },
+              {
+                "name": "post_count",
+                "type": {
+                  "kind": "integer",
+                  "bits": 64
+                },
+                "nullable": true
+              }
+            ]
+          }
+        }
+      }
+    },
+    "active_authors.sql": {
+      "3cb7c72071af185b": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "min",
+              "type": {
+                "kind": "integer",
+                "bits": 64
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "name",
+                "type": {
+                  "kind": "text",
+                  "encoding": "UTF-8",
+                  "ill_formed": true,
+                  "label": "TEXT"
+                }
+              },
+              {
+                "name": "post_count",
+                "type": {
+                  "kind": "integer",
+                  "bits": 64
+                }
+              }
+            ]
+          }
         }
       }
     }
