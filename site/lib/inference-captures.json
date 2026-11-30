@@ -2783,6 +2783,10 @@
               }
             ]
           }
+        },
+        "rust": {
+          "params": "pub struct Query;",
+          "returns": "Vec<{\n    name: String,\n    post_count: i32,\n    last_posted_at: Option<\n        chrono::DateTime<chrono::Utc>,\n    >,\n}>"
         }
       }
     }
@@ -4377,6 +4381,10 @@
               }
             ]
           }
+        },
+        "rust": {
+          "params": "pub struct Query;",
+          "returns": "Vec<{\n    name: String,\n    post_count: i64,\n    last_posted_at: Option<chrono::NaiveDateTime>,\n}>"
         }
       }
     }
@@ -5846,6 +5854,10 @@
               }
             ]
           }
+        },
+        "rust": {
+          "params": "pub struct Query;",
+          "returns": "Vec<{\n    name: String,\n    post_count: i64,\n    last_posted_at: Option<String>,\n}>"
         }
       }
     }
