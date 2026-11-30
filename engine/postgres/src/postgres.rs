@@ -783,6 +783,39 @@ fn set_returning_operators(host: &Host) -> Lazy<(HashSet<String>, HashSet<String
     Some((operators?, attributes?))
 }
 
+/// Each call of one of `names` the statement makes, as the parse tree holds it: named with no
+/// schema (a name qualified with one is somebody else's function), with its argument count,
+/// whether one is `VARIADIC`, and where the statement writes its name.
+fn paired_calls(rewritten: &Rewritten, names: &[&str]) -> Vec<crate::analysis::PairedCall> {
+    fn walk(v: &Value, names: &[&str], rewritten: &Rewritten, out: &mut Vec<crate::analysis::PairedCall>) {
+        match v {
+            Value::Object(map) => {
+                if let Some(call) = map.get("FuncCall") {
+                    let parts: Vec<&str> = call.get("funcname").and_then(Value::as_array).into_iter().flatten().filter_map(|n| n.pointer("/node/String/sval").and_then(Value::as_str)).collect();
+                    if let ([name], Some(location)) = (parts.as_slice(), call.get("location").and_then(Value::as_u64)) {
+                        if names.contains(name) {
+                            let count = call.get("args").and_then(Value::as_array).map_or(0, Vec::len);
+                            let variadic = call.get("func_variadic").and_then(Value::as_bool).unwrap_or(false);
+                            // A quoted name's location is its opening quote's.
+                            let start = rewritten.to_original(location as usize);
+                            let quoted = rewritten.sql.as_bytes().get(location as usize) == Some(&b'"');
+                            out.push(crate::analysis::PairedCall { name: name.to_string(), count, variadic, at: Some((start, name.len() + if quoted { 2 } else { 0 })), view: None });
+                        }
+                    }
+                }
+                map.values().for_each(|child| walk(child, names, rewritten, out));
+            }
+            Value::Array(items) => items.iter().for_each(|child| walk(child, names, rewritten, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(tree) = crate::stack::parse(&rewritten.sql).ok().and_then(|parsed| serde_json::to_value(&parsed.protobuf).ok()) {
+        walk(&tree, names, rewritten, &mut out);
+    }
+    out
+}
+
 /// A catalog query of `$1` a `text[]` of relation names and `$2` how many, asked of each relation
 /// on its own, so that a later statement naming it reads no more ([`Host::query_each`]).
 fn by_relation(host: &Host, sql: &str, relations: &[String]) -> Lazy<Result<Vec<Vec<Value>>, DbError>> {
@@ -1045,7 +1078,7 @@ impl<'a> Engine<'a> {
         // A JSON object of an odd count of arguments, which Postgres prepares and refuses when it
         // runs; only the built-in constructors, which a user's function of the name may shadow.
         let constructors: Vec<&str> = ["json_build_object", "jsonb_build_object"].into_iter().filter(|n| trust.builtin(n)).collect();
-        diagnostics.extend(crate::analysis::odd_pairs(sql, lexed, &constructors));
+        diagnostics.extend(crate::analysis::odd_pairs(sql, &paired_calls(&rewritten, &constructors)));
         // An INSERT that leaves out a column its rows must write, or writes DEFAULT to one: the
         // server prepares it and refuses each row it inserts. A row trigger that runs before the
         // insert or in its place may fill the column, and a rule may rewrite the insert, so then
