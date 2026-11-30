@@ -2007,6 +2007,10 @@
               }
             ]
           }
+        },
+        "rust": {
+          "params": "Query { id: i32 }",
+          "returns": "Option<{\n    id: i32,\n    published_at: chrono::DateTime<chrono::Utc>,\n}>"
         }
       }
     },
@@ -2614,6 +2618,10 @@
               ]
             ]
           }
+        },
+        "rust": {
+          "params": "pub struct Query;",
+          "returns": "Vec<{\n    id: i32,\n    title: String,\n    n: i64,\n    prev_title: Option<String>,\n}>"
         }
       }
     },
@@ -2699,6 +2707,10 @@
               }
             ]
           }
+        },
+        "rust": {
+          "params": "pub struct Query;",
+          "returns": "Vec<{ name: String, post_count: Option<i32> }>"
         }
       }
     },
@@ -2742,6 +2754,10 @@
               }
             ]
           }
+        },
+        "rust": {
+          "params": "Query { min: i32 }",
+          "returns": "Vec<{ name: String, post_count: i32 }>"
         }
       }
     }
@@ -4188,6 +4204,10 @@
               }
             ]
           }
+        },
+        "rust": {
+          "params": "pub struct Query;",
+          "returns": "Vec<{\n    id: i32,\n    title: String,\n    n: u64,\n    prev_title: Option<String>,\n}>"
         }
       }
     },
@@ -4267,6 +4287,10 @@
               }
             ]
           }
+        },
+        "rust": {
+          "params": "pub struct Query;",
+          "returns": "Vec<{ name: String, post_count: Option<i64> }>"
         }
       }
     },
@@ -4306,6 +4330,10 @@
               }
             ]
           }
+        },
+        "rust": {
+          "params": "Query { min: i32 }",
+          "returns": "Vec<{ name: String, post_count: i64 }>"
         }
       }
     }
@@ -5308,6 +5336,10 @@
               }
             ]
           }
+        },
+        "rust": {
+          "params": "Query { id: i64 }",
+          "returns": "Option<{ id: i64, published_at: String }>"
         }
       }
     },
@@ -5641,6 +5673,10 @@
               }
             ]
           }
+        },
+        "rust": {
+          "params": "pub struct Query;",
+          "returns": "Vec<{\n    id: i64,\n    title: String,\n    n: i64,\n    prev_title: Option<String>,\n}>"
         }
       }
     },
@@ -5713,6 +5749,10 @@
               }
             ]
           }
+        },
+        "rust": {
+          "params": "pub struct Query;",
+          "returns": "Vec<{ name: String, post_count: Option<i64> }>"
         }
       }
     },
@@ -5750,6 +5790,10 @@
               }
             ]
           }
+        },
+        "rust": {
+          "params": "Query { min: i64 }",
+          "returns": "Vec<{ name: String, post_count: i64 }>"
         }
       }
     }
