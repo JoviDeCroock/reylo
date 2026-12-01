@@ -33,6 +33,8 @@ struct P {
     strict: bool,
     /// The libSQL server a Turso scenario's database is on, stopped with the scenario.
     server: Option<Sqld>,
+    /// What the project file's `migrate.exclude` leaves out.
+    exclude: reylo_engine_core::config::Exclude,
 }
 
 /// A libSQL server of one scenario's own, with an empty database, on a free port.
@@ -138,7 +140,7 @@ impl P {
             Dialect::Mysql => Types { id: "bigint auto_increment primary key", text: "varchar(200)", int: "bigint" },
             Dialect::Sqlite => Types { id: "integer primary key", text: "text", int: "integer" },
         };
-        Some(P { d, dir, url, name, lines: vec![], t, strict: false, server: None })
+        Some(P { d, dir, url, name, lines: vec![], t, strict: false, server: None, exclude: Default::default() })
     }
 
     /// A project and, fresh, the one database pg_cron makes itself in: the one `cron.database_name`
@@ -192,7 +194,7 @@ impl P {
             Dialect::Sqlite => (format!("sqlite:{}", dir.join("dev.db").display()), None),
             _ => (p.url.clone(), None),
         };
-        P { d: p.d, dir, url, name: p.name.clone(), lines: vec![], t, strict: p.strict, server }
+        P { d: p.d, dir, url, name: p.name.clone(), lines: vec![], t, strict: p.strict, server, exclude: p.exclude.clone() }
     }
 
     fn opts(&self) -> Options {
@@ -205,6 +207,7 @@ impl P {
             cache: self.dir.join(".cache"),
             root: self.dir.clone(),
             embedded: None,
+            exclude: self.exclude.clone(),
         }
     }
 
@@ -220,7 +223,8 @@ impl P {
         // The command's future is boxed: unboxed, it would be part of every caller's, and a debug
         // build gives each await of it in a scenario a stack slot of its own, so a long scenario's
         // frame outgrew the test thread's 2 MiB.
-        let code = Box::pin(f(&opts, &mut |l: &str| lines.push(l.to_string()))).await.unwrap_or_else(|e| panic!("refused to start: {e}"));
+        let exclude = opts.exclude.clone();
+        let code = Box::pin(reylo_migrate::exclude::scope(exclude, f(&opts, &mut |l: &str| lines.push(l.to_string())))).await.unwrap_or_else(|e| panic!("refused to start: {e}"));
         self.lines = lines;
         code
     }
@@ -10628,6 +10632,96 @@ async fn init_leaves_out_other_tools_objects_on_mysql() {
     assert!(has(&schema, "pt_osc_reports_orders_upd"), "{schema}");
 }
 
+fn names(list: &[&str]) -> Vec<String> {
+    list.iter().map(|s| s.to_string()).collect()
+}
+
+/// On Postgres: what the project file's `migrate.exclude` names, of each kind, is left out as
+/// another tool's objects are, its patterns matching whole names, so that a name only like one is
+/// the project's.
+#[tokio::test(flavor = "current_thread")]
+async fn init_leaves_out_what_the_project_excludes_on_postgres() {
+    let Some(mut p) = P::new(Dialect::Postgres).await else { return };
+    let url = p.url.clone();
+    p.exclude = reylo_engine_core::config::Exclude {
+        schemas: names(&["tool_state"]),
+        tables: names(&["public.flow_*", "audit.tool_queue"]),
+        triggers: names(&["public.orders.track_*"]),
+        functions: names(&["public.track_*", "public.tool_ddl"]),
+        procedures: names(&["public.sync?"]),
+        publications: names(&["tool_pub"]),
+        event_triggers: names(&["tool_ddl"]),
+        ..Default::default()
+    };
+    let tools = "
+        create schema tool_state; create table tool_state.cursors (id integer primary key);
+        create table flow_state (slot text primary key, at text); insert into flow_state values ('a');
+        create function track_change() returns trigger language plpgsql as $$begin return new; end$$;
+        create trigger track_orders after insert on orders for each row execute function track_change();
+        create procedure sync1() language sql as $$select 1$$;
+        create function tool_ddl() returns event_trigger language plpgsql as $$begin end$$;
+        create event trigger tool_ddl on ddl_command_end execute function tool_ddl();
+        create publication tool_pub for table flow_state;
+        create view flow_report as select count(*) as n from orders; create statistics flow_stats on slot, at from flow_state;
+        create table flow_events (at integer) partition by range (at);
+        create table flow_events_a partition of flow_events for values from (0) to (10) partition by range (at);
+        create table events_a1 partition of flow_events_a for values from (0) to (5);
+        create schema audit; create table audit.tool_queue (id integer);
+    ";
+    let app = "create table orders (id integer primary key); create table flowers (id integer primary key); create schema tool_states;
+        create function tracker() returns integer language sql as $$select 1$$; create procedure sync10() language sql as $$select 1$$;";
+    let p = leaves_out_other_tools_objects(p, tools, app, r"(?i)tool_state\.|flow_state|flow_report|flow_stats|flow_events|events_a1|tool_queue|track_change|track_orders|sync1\(|tool_ddl|tool_pub", &["orders", "flowers"], "select * from flow_state").await;
+    let schema = std::fs::read_to_string(p.dir.join("schema.sql")).unwrap();
+    // A schema whose only table is left out is still the project's.
+    for kept in ["tool_states", "tracker", "sync10", "create schema audit"] {
+        assert!(has(&schema, kept), "{kept}: {schema}");
+    }
+    forget(&url).await;
+}
+
+/// On MySQL: tables, triggers, functions, procedures and events, by name, each compared as the
+/// server compares its names: a routine's in any case, a table's in its own where the server keeps
+/// it (`lower_case_table_names` 0, Linux's default).
+#[tokio::test(flavor = "current_thread")]
+async fn init_leaves_out_what_the_project_excludes_on_mysql() {
+    let Some(mut p) = P::new(Dialect::Mysql).await else { return };
+    p.exclude = reylo_engine_core::config::Exclude {
+        tables: names(&["Flow_*"]),
+        triggers: names(&["track_*"]),
+        functions: names(&["TRACK_*"]),
+        procedures: names(&["track_*"]),
+        events: names(&["tool_*"]),
+        ..Default::default()
+    };
+    let tools = "
+        create table Flow_State (id integer primary key); insert into Flow_State values (1);
+        create trigger track_orders after insert on orders for each row set @tracked = new.id;
+        create function track_count() returns integer deterministic return 1;
+        create procedure track_sync() select 1;
+        create event tool_tick on schedule every 1 day do select 1;
+    ";
+    let app = "create table orders (id integer primary key); create table flowers (id integer primary key); create function tracker() returns integer deterministic return 1;";
+    let p = leaves_out_other_tools_objects(p, tools, app, "(?i)flow_state|track_|tool_tick", &["orders", "flowers"], "select * from Flow_State").await;
+    let schema = std::fs::read_to_string(p.dir.join("schema.sql")).unwrap();
+    assert!(has(&schema, "tracker"), "{schema}");
+}
+
+/// On SQLite: tables, by name, with what is on them, and a virtual table with the tables it keeps.
+#[tokio::test(flavor = "current_thread")]
+async fn init_leaves_out_what_the_project_excludes_on_sqlite() {
+    let Some(mut p) = P::new(Dialect::Sqlite).await else { return };
+    p.exclude = reylo_engine_core::config::Exclude { tables: names(&["flow_*", "tool_fts"]), ..Default::default() };
+    let tools = "create table flow_state (id integer primary key); insert into flow_state values (1); create trigger flow_state_track after insert on flow_state begin select 1; end;
+        create virtual table tool_fts using fts5(body);";
+    let app = "create table orders (id integer primary key); create table flowers (id integer primary key); create trigger tracker after insert on orders begin select 1; end;
+        create virtual table tool_fts_archive using fts5(body);";
+    let p = leaves_out_other_tools_objects(p, tools, app, r"(?i)flow_state|tool_fts\b|tool_fts using", &["orders", "flowers"], "select * from flow_state").await;
+    let schema = std::fs::read_to_string(p.dir.join("schema.sql")).unwrap();
+    for kept in ["tracker", "tool_fts_archive"] {
+        assert!(has(&schema, kept), "{kept}: {schema}");
+    }
+}
+
 /// What of the project's uses a table every comparison leaves out (a view over another tool's table
 /// or over a history table, a foreign key to one, a publication that lists one) is refused by init, naming each, since init.sql
 /// couldn't make it; and init writes nothing. An extension's view is none of the project's, and is
@@ -10636,7 +10730,7 @@ async fn init_refuses_what_uses_a_left_out_table(mut p: P, sql: &str, named: &st
     p.exec(sql).await;
     assert_eq!(p.run(async |o, log| reylo_migrate::init(o, &[], log).await).await, 1, "{}", p.peek());
     let out = p.output();
-    assert_has!(&out, "This database's schema uses tables Reylo leaves out");
+    assert_has!(&out, "This database's schema uses objects Reylo leaves out");
     assert_has!(&out, named);
     assert!(unnamed == "^$" || !has(&out, unnamed), "{out}");
     assert!(!p.dir.join("schema.sql").exists(), "init wrote schema.sql");
@@ -10656,6 +10750,97 @@ async fn init_refuses_what_uses_a_left_out_table_on_postgres() {
          create schema hdb_catalog; create table hdb_catalog.event_log (id text primary key); create publication hasura_pub for tables in schema hdb_catalog;",
         r"constraint seen_migration_fkey on table (public\.)?seen uses table (public\.)?_prisma_migrations[\s\S]*publication app_pub uses table (public\.)?awsdms_ddl_audit[\s\S]*publication hasura_pub uses schema hdb_catalog[\s\S]*view (public\.)?audit_summary uses table (public\.)?awsdms_ddl_audit",
         "diagnostic_summary",
+    )
+    .await;
+    forget(&url).await;
+}
+
+/// A partition goes with its partitioned table, which a wipe empties and a reset drops, so a list
+/// that leaves out one and not the other, by name or by schema, at any depth, a foreign table's
+/// included, is refused before anything reads the database. One that names the partitioned table takes
+/// its partitions along, a schema may leave out both, and an index's name leaves out nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn a_partition_and_its_table_are_excluded_together_or_not_at_all() {
+    let Some(mut p) = P::new(Dialect::Postgres).await else { return };
+    let url = p.url.clone();
+    p.exec(
+        "create schema part_state; create schema root_state;
+         create table orders (id integer) partition by range (id); create index orders_id_idx on orders (id); create table orders_a partition of orders for values from (0) to (10) partition by range (id); create table orders_a1 partition of orders_a for values from (0) to (5);
+         create table part_state.orders_b partition of orders for values from (10) to (20);
+         create table root_state.logs (id integer) partition by list (id); create table logs_a partition of root_state.logs for values in (1);
+         create table root_state.archive (id integer) partition by list (id); create table _prisma_migrations partition of root_state.archive for values in (1);
+         create schema hdb_catalog; create table hdb_catalog.events (id integer) partition by range (id); create table events_mid partition of hdb_catalog.events for values from (0) to (10) partition by range (id); create table events_leaf partition of events_mid for values from (0) to (5);
+         create extension if not exists file_fdw; create server files foreign data wrapper file_fdw; create foreign table orders_f partition of orders for values from (20) to (30) server files options (filename '/dev/null');",
+    )
+    .await;
+    let lists = |tables: &[&str], schemas: &[&str]| reylo_engine_core::config::Exclude { tables: names(tables), schemas: names(schemas), ..Default::default() };
+    for (exclude, out, kept) in [
+        (lists(&["public.orders_a1"], &[]), "public.orders_a1", "public.orders"),
+        (lists(&["public.orders_a"], &[]), "public.orders_a", "public.orders"),
+        (lists(&["public.events_leaf"], &[]), "public.events_leaf", "public.events_mid"),
+        (lists(&["public.orders_f"], &[]), "public.orders_f", "public.orders"),
+        (lists(&[], &["part_state"]), "part_state.orders_b", "public.orders"),
+        (lists(&[], &["root_state"]), "root_state.logs", "public.logs_a"),
+    ] {
+        p.exclude = exclude;
+        let opts = p.opts();
+        let mut log = |_: &str| {};
+        let refused = reylo_migrate::exclude::scope(opts.exclude.clone(), reylo_migrate::init(&opts, &[], &mut log)).await.unwrap_err();
+        assert_eq!(refused.message, format!("migrate.exclude leaves out {out} and not {kept}, but a partition goes with its partitioned table: leave out both or neither"));
+        assert!(!p.dir.join("schema.sql").exists());
+    }
+    // An index named, a partitioned table named, and a table's schema beside its partition's own name
+    // (another's left out already, as a history table) split no table from its partitions. Nor does a
+    // list that names neither answer for a partition Reylo leaves out of itself.
+    for exclude in [lists(&["public.orders_a1_id_idx"], &[]), lists(&["public.orders"], &["part_state"]), lists(&["public.logs_a"], &["root_state"])] {
+        p.exclude = exclude;
+        let opts = p.opts();
+        let mut log = |_: &str| {};
+        // Each opens: whatever comes of it after, no partition is refused.
+        if let Err(e) = reylo_migrate::exclude::scope(opts.exclude.clone(), reylo_migrate::init(&opts, &[], &mut log)).await {
+            assert!(!e.message.contains("goes with its partitioned table"), "{}", e.message);
+        }
+    }
+    forget(&url).await;
+}
+
+/// A reset drops every schema of the project's, so it refuses one that holds what the project file
+/// leaves out, which Postgres wouldn't drop, and changes nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn a_reset_refuses_a_schema_holding_an_excluded_table() {
+    let Some(mut p) = P::new(Dialect::Postgres).await else { return };
+    let url = p.url.clone();
+    p.exclude = reylo_engine_core::config::Exclude { tables: names(&["audit.tool_queue"]), ..Default::default() };
+    p.exec("create table orders (id integer primary key); create schema audit; create table audit.tool_queue (id integer); insert into audit.tool_queue values (1);").await;
+    assert_eq!(p.run(async |o, log| reylo_migrate::init(o, &[], log).await).await, 0, "{}", p.peek());
+    p.output();
+    assert_eq!(p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await, 1, "{}", p.peek());
+    let out = p.output();
+    assert_has!(&out, "This database's schemas hold objects Reylo leaves out");
+    assert_has!(&out, "schema audit holds");
+    assert_eq!(p.rows("select * from audit.tool_queue").await.len(), 1);
+    assert_eq!(p.rows("select * from orders").await.len(), 0);
+    forget(&url).await;
+}
+
+/// What of the project's uses a table in a schema the project file excludes, a type there (an
+/// extension's, which goes with the schema, or an array of a left-out table's rows), or a function it
+/// excludes: a view, a column, a domain, a trigger, a default.
+#[tokio::test(flavor = "current_thread")]
+async fn init_refuses_what_uses_an_excluded_object_on_postgres() {
+    let Some(mut p) = P::new(Dialect::Postgres).await else { return };
+    let url = p.url.clone();
+    p.exclude = reylo_engine_core::config::Exclude { schemas: names(&["etl", "kv"]), functions: names(&["public.audit_row", "public.stamp"]), ..Default::default() };
+    init_refuses_what_uses_a_left_out_table(
+        p,
+        "create schema etl; create table etl.runs (id integer primary key); create view run_count as select count(*) as n from etl.runs;
+         create function audit_row() returns trigger language plpgsql as $$begin return new; end$$;
+         create table orders (id integer primary key); create trigger orders_audit after insert on orders for each row execute function audit_row();
+         create function stamp() returns integer language sql as $$select 1$$; create table items (n integer default stamp());
+         create schema kv; create extension hstore schema kv; create table settings (v kv.hstore);
+         create domain positive as integer check (stamp() > 0); create table snapshots (runs etl.runs[]);",
+        r"constraint positive_check on type (public\.)?positive uses function (public\.)?stamp\(\)[\s\S]*default value for column n of table (public\.)?items uses function (public\.)?stamp\(\)[\s\S]*table (public\.)?settings uses type kv\.hstore[\s\S]*table (public\.)?snapshots uses type etl\.runs\[\][\s\S]*trigger orders_audit on table (public\.)?orders uses function (public\.)?audit_row\(\)[\s\S]*view (public\.)?run_count uses table etl\.runs",
+        "^$",
     )
     .await;
     forget(&url).await;
