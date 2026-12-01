@@ -60,6 +60,12 @@ pub fn tokenize(sql: &str, dialect: Dialect) -> Vec<Token> {
     lex(sql, dialect).0
 }
 
+/// [`tokenize`], as a MySQL server of version `server` (`80413` for 8.4.13) reads it: an executable
+/// comment that asks for a later version is skipped.
+pub fn tokenize_on(sql: &str, dialect: Dialect, server: u64) -> Vec<Token> {
+    lex_on(sql, dialect, Some(server)).0
+}
+
 /// The opening of each of MySQL's executable comments in `sql`, `/*!` with its version as written
 /// (`/*!50001`), in order: the server runs a comment's text only from that version on, so a change
 /// to one changes what runs.
