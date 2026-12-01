@@ -1,0 +1,151 @@
+---
+title: "Filtering and sorting"
+---
+
+## Filtering and sorting
+
+Wrap an imported query with `variant()` to filter, sort and page its rows at run time. Values bind as parameters, and the database keeps using its indexes:
+
+```ts twoslash tab="main.ts" dialect="postgres"
+declare const db: import("postgres").Sql;
+declare const search: string | undefined;
+// ---cut---
+import { variant } from "reylo";
+import userPosts from "./user_posts.sql";
+
+const posts = await variant(userPosts, {
+  where: {
+    title: { contains: search }, // skipped when search is undefined
+    published_at: { not: null },
+  },
+  orderBy: [{ published_at: "desc" }, { id: "asc" }],
+  take: 20,
+  skip: 40,
+}).run(db, { user_id: 3 });
+```
+
+```sql tab="user_posts.sql" dialect="postgres,mysql,sqlite"
+select id, title, published_at
+from posts
+where user_id = :user_id
+```
+
+The result is a regular query with the same parameters and row type. Call `.run()`, `.runSync()`, `.try()` or `.with()` on it as usual. A filter-only variant can be wrapped again, while sorting and pagination belong in the outer call.
+
+### Filters
+
+Pass a scalar value for equality, `null` for `IS NULL`, or an operator object. Any key set to `undefined` is skipped:
+
+```ts twoslash dialect="postgres"
+declare const db: import("postgres").Sql;
+declare const since: string | undefined;
+declare const postId: number | undefined;
+// ---cut---
+import { variant } from "reylo";
+import userPosts from "./user_posts.sql";
+
+const posts = await variant(userPosts, {
+  where: {
+    id: postId,
+    title: { startsWith: "Release" },
+    published_at: { gte: since },
+  },
+}).run(db, { user_id: 3 });
+```
+
+Supported column operators:
+
+| Operator | Columns | Value |
+| --- | --- | --- |
+| `equals`, `not` | Any scalar column | Value, `null`, or nested operators (`not`) |
+| `in`, `notIn` | Any scalar column | Non-null array (`in: []` matches nothing) |
+| `lt`, `lte`, `gt`, `gte` | Numbers, bigints, strings, dates | Non-null value |
+| `contains`, `startsWith`, `endsWith` | Text columns | Substring (`%` and `_` match literally) |
+
+Combine conditions with `AND`, `OR` and `NOT`:
+
+```ts twoslash dialect="postgres"
+declare const db: import("postgres").Sql;
+// ---cut---
+import { variant } from "reylo";
+import userPosts from "./user_posts.sql";
+
+const posts = await variant(userPosts, {
+  where: {
+    OR: [
+      { title: { contains: "postgres" } },
+      { published_at: null },
+    ],
+    NOT: { id: { in: [4, 5] } },
+  },
+}).run(db, { user_id: 3 });
+```
+
+Two SQL rules carry through:
+
+- A `not` or `NOT` filter excludes rows where the column is `NULL`, matching SQL `<>`.
+- Text operators use your database's `LIKE`. Matching is case-sensitive on Postgres, and case-insensitive by default on MySQL and SQLite.
+
+### Sort order and pagination
+
+Pass `orderBy` as one `{ column: "asc" | "desc" }` object, or an array of them in priority order. Each object takes one column, and `take` and `skip` page the rows:
+
+```ts twoslash dialect="postgres"
+declare const db: import("postgres").Sql;
+// ---cut---
+import { variant } from "reylo";
+import userPosts from "./user_posts.sql";
+
+const page = await variant(userPosts, {
+  orderBy: [{ published_at: "desc" }, { id: "asc" }],
+  take: 20,
+  skip: 40,
+}).run(db, { user_id: 3 });
+```
+
+Do not compute a filtered total with `count(*) over ()` inside the `.sql` file. Window functions run before `variant()` applies its `where` filter, so the count includes filtered-out rows.
+
+### Untrusted input
+
+Never pass `req.body` straight into `variant()`. Build the options from the fields you allow:
+
+```ts twoslash dialect="postgres"
+declare const db: import("postgres").Sql;
+declare const input: { search?: string; sort?: "asc" | "desc"; page?: number };
+// ---cut---
+import { variant } from "reylo";
+import userPosts from "./user_posts.sql";
+
+const posts = await variant(userPosts, {
+  where: { title: { contains: input.search } },
+  orderBy: input.sort ? { published_at: input.sort } : { id: "desc" },
+  take: 20,
+  skip: ((input.page ?? 1) - 1) * 20,
+}).run(db, { user_id: 3 });
+```
+
+Raw input lets callers filter or sort by any selected column, even one your handler drops before responding.
+
+### Generated SQL
+
+Reylo runs your statement unchanged inside an outer query:
+
+```sql
+select * from (
+  select id, title, published_at from posts where user_id = $1
+) reylo_variant
+where (reylo_variant."published_at" is not null)
+order by reylo_variant."published_at" desc, reylo_variant."id" asc
+limit $2 offset $3
+```
+
+Each active filter and sort sits directly in the outer query. Postgres, MySQL and SQLite can plan with your table's indexes.
+
+### Query rules
+
+A wrapped query must follow four rules:
+
+- **List queries only.** The statement must return any number of rows (`many`). Single-row queries, write statements such as `insert … returning`, and queries that lock rows are rejected.
+- **No outer `order by`, `limit` or `offset`.** Leave sorting and pagination out of the `.sql` file. An inner `order by` or `limit` inside a CTE is allowed.
+- **Selected scalar columns only.** Filter and sort keys must be columns in the `select` list with scalar types, not arrays or JSON.
+- **Postgres, MySQL and SQLite.** ClickHouse is not supported.

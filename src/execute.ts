@@ -215,6 +215,8 @@ export type QueryModule<D extends Dialect = Dialect> = {
   readonly key?: readonly string[] | undefined;
   /** Whether the statement's ORDER BY orders its rows totally, where the analysis proves it. */
   readonly ordered?: boolean | undefined;
+  /** For a statement the engine read as a query, what about it a query around it would undo or could not take (an ORDER BY or a LIMIT at its end, a locking clause, a WITH that writes), which a variant refuses (src/variant.ts); absent for any other statement. */
+  readonly outer?: { readonly order?: true; readonly limit?: true; readonly lock?: true; readonly writes?: true } | undefined;
   /** How many rows the statement returns, which a query's Standard Query says beside its `decode`. */
   readonly cardinality?: "many" | "one" | "maybeOne" | "none" | undefined;
   /** Whether the result is its one column's values, a column the statement gives no name, so that whatever name the database makes up for it says nothing. */
@@ -573,7 +575,7 @@ function statement(query: QueryModule, params: ParamsInput, run = true) {
   // The build step already compiled the statement; only the values need ordering.
   const compiled = compile(query);
   const fixed = query.fixed;
-  const bound: Bound = { text: compiled.text, values: compiled.order.map((name) => (fixed !== undefined && name in fixed ? fixed[name] : value(params, name))), names: compiled.order, marks: compiled.marks };
+  const bound: Bound = { text: compiled.text, values: compiled.order.map((name) => (fixed !== undefined && Object.hasOwn(fixed, name) ? fixed[name] : value(params, name))), names: compiled.order, marks: compiled.marks };
   bound.names.forEach((name, i) => {
     const input = query.inputs?.[name];
     const type = input?.type;

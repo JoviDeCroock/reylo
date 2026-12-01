@@ -331,6 +331,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
             unique: Vec::new(),
             order: Vec::new(),
             ordered: false,
+            outer: None,
             value: false,
             rewritten: vectors_as_text(rewritten, &raw),
             sql_mode: None,
@@ -592,6 +593,10 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         unique: Vec::new(),
         order: Vec::new(),
         ordered: false,
+        outer: match &parsed {
+            Some(Statement::Query(q)) => Some(outer(q)),
+            _ => None,
+        },
         value: false,
         rewritten,
         sql_mode: None,
@@ -2542,6 +2547,20 @@ fn assigns(q: &ast::Query) -> bool {
         SetExpr::Select(s) => s.into.is_some(),
         SetExpr::Query(q) => assigns(q),
         _ => false,
+    }
+}
+
+/// What about a query a query written around it would undo or could not take
+/// ([`reylo_engine_core::api::Outer`]): its outermost ORDER BY, its LIMIT or FETCH, and its locking clause,
+/// its parentheses' own included.
+fn outer(q: &ast::Query) -> reylo_engine_core::api::Outer {
+    let own = reylo_engine_core::api::Outer { order: q.order_by.is_some(), limit: q.limit_clause.is_some() || q.fetch.is_some(), lock: !q.locks.is_empty(), writes: false };
+    match q.body.as_ref() {
+        SetExpr::Query(inner) => {
+            let inner = outer(inner);
+            reylo_engine_core::api::Outer { order: own.order || inner.order, limit: own.limit || inner.limit, lock: own.lock || inner.lock, writes: false }
+        }
+        _ => own,
     }
 }
 

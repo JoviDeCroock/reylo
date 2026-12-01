@@ -350,6 +350,7 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
             unique: Vec::new(),
             order: Vec::new(),
             ordered: false,
+            outer: None,
             value: false,
             rewritten,
             sql_mode: None,
@@ -411,6 +412,10 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
         unique: Vec::new(),
         order: Vec::new(),
         ordered: false,
+        outer: match (&t.dml, &t.statement) {
+            (None, Some(s)) => Some(reylo_engine_core::api::Outer { order: !s.order_by.is_empty(), limit: s.limit.is_some() || s.offset.is_some(), ..Default::default() }),
+            _ => None,
+        },
         value: false,
         rewritten,
         sql_mode: None,

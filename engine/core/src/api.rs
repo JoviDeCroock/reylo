@@ -204,6 +204,27 @@ impl Column {
     }
 }
 
+/// What about a query a query written around it, which filters, sorts and pages its rows, would
+/// undo or could not take: an ORDER BY at its outermost level, whose order the query around it need
+/// not keep; a LIMIT, OFFSET or FETCH there, which would page the rows before the query around it
+/// filters them; a locking clause, which would lock every row before the query around it filters
+/// and pages them; and a data-modifying WITH, which a database takes only at the top of a statement.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Outer {
+    /// It ends with an ORDER BY.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub order: bool,
+    /// It ends with a LIMIT, an OFFSET or a FETCH.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub limit: bool,
+    /// It locks the rows it reads (`FOR UPDATE`, `FOR SHARE`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub lock: bool,
+    /// It writes, in a WITH query that inserts, updates or deletes.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub writes: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Analysis {
@@ -238,6 +259,10 @@ pub struct Analysis {
     /// than one row, as `key` is.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub ordered: bool,
+    /// For a statement the engine read as a query, what about it a query written around it would
+    /// undo or could not take ([`Outer`]); absent for any other statement, and one it could not read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outer: Option<Outer>,
     /// Whether the result is its one column's values, not rows that hold them: the statement's one
     /// column is an expression it gives no name, so the only name it has is one the database makes
     /// up ([`crate::analysis::names`]).

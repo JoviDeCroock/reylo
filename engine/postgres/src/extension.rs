@@ -122,6 +122,7 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Option<Analysis>> {
         unique: remote.unique,
         order: remote.order,
         ordered: remote.ordered,
+        outer: crate::cardinality::outer(&lex::rewrite(sql, &lexed, Target::Dollar).sql),
         value: remote.value,
         rewritten: lex::rewrite(sql, &lexed, Target::Dollar),
         sql_mode: None,

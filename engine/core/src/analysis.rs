@@ -404,6 +404,7 @@ pub fn bare(sql: &str, lexed: &Lexed, dialect: Dialect, diagnostics: Vec<Diagnos
         unique: Vec::new(),
         order: Vec::new(),
         ordered: false,
+        outer: None,
         value: false,
         rewritten,
         sql_mode: None,

@@ -329,6 +329,7 @@ export function moduleDefinition(m: ModuleInput, names: { raw: string; sql: stri
     ["valueChecks", valueChecks.length ? `{ ${valueChecks.map(([check, piece]) => `${check}: ${names.piece(piece)}`).join(", ")} }` : undefined],
     ["key", analysis.key && JSON.stringify(analysis.key)],
     ["ordered", analysis.ordered ? "true" : undefined],
+    ["outer", analysis.outer && JSON.stringify(analysis.outer)],
     ["structured", structured.length ? literal(structured) : undefined],
     ["source", JSON.stringify(m.source)],
     ["sqlcommenter", m.sqlcommenter ? "true" : undefined],
