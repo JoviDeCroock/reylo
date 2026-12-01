@@ -72,7 +72,7 @@ Flags:
 
 ## `reylo analyze`
 
-Prints what Reylo [infers](/docs/inference) for each statement. Given this query:
+Prints what Reylo [infers](/docs/inference) for each statement ([details](/docs/reylo/cli#reylo-analyze)). Given this query:
 
 ```sql title="queries/get_user.sql"
 -- One user, by id.
@@ -141,11 +141,11 @@ Each field of the result:
 | `capabilities` | The tables the statement reads or writes |
 | `diagnostics` | What the database reports where it refuses the statement |
 
-All type information is presented using the [Reylo Type Defs](/docs/typedefs) specification.
+All type information follows the [Reylo Type Defs](/docs/typedefs) specification.
 
-<Callout type="warning" title="A developing API">
+<Callout title="Preview">
 
-Reylo Type Defs is still changing. For now, consider it an internal detail of Reylo, and don't build on it.
+[Reylo Type Defs](/docs/typedefs) is in preview until 1.0.0, so fields may still change. It's designed for building [custom code generators](/docs/reylo/cli#custom-codegen) and tooling on top of Reylo.
 
 </Callout>
 
@@ -354,7 +354,7 @@ reylo db introspect --schema app
 
 ## `reylo generate`
 
-Writes every query into one TypeScript file ([Codegen](/docs/typescript#codegen)):
+Writes every query into one [TypeScript file](/docs/typescript#codegen) ([details](/docs/reylo/cli#reylo-generate)):
 
 ```terminal
 $ npx reylo generate typescript 'src/queries/**/*.sql' --out src/queries.ts
@@ -372,7 +372,7 @@ reylo generate rust-sqlx --out src/queries.rs
 
 ## `reylo run`
 
-Runs SQL on the database as written, outside any migration's history.
+Runs SQL on the database outside any migration's history ([details](/docs/reylo/cli#reylo-run)).
 
 It runs the statements you pass as text, then each `--file`, in order:
 
@@ -397,7 +397,7 @@ On a SQLite file that isn't there, it refuses rather than make an empty database
 
 ## `reylo play`
 
-Serves the playground on this machine.
+Serves the playground on this machine ([details](/docs/reylo/cli#reylo-play)).
 
 The page is a query editor. It shows Reylo's analysis of the query against your database at every keystroke, without running it. The `--no-open` flag leaves the browser closed, for a script or an agent. Either reads the same analysis as JSON:
 

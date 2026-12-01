@@ -3,12 +3,19 @@ import { index, route, type RouteConfig } from '@react-router/dev/routes';
 import { ogRoutes } from 'docs-kit/routes';
 import { builtPage } from '../lib/rust-content.ts';
 
-// The homepage at /, all docs pages under /docs (index.mdx at /docs, migrate-<name>.mdx at
-// /docs/migrate/<name>, every other file at /docs/<name>), each page's Markdown at <address>.md,
-// the page a missing address gets, and the files beside them, each rendered to a file at build
-// time (react-router.config.ts). The Rust page is one too, unlisted while the docs leave Rust out
-// (lib/rust-content.ts).
-const docFile = (name: string) => (name === 'index' ? 'docs.md' : name.startsWith('migrate-') ? `docs/migrate/${name.slice('migrate-'.length)}.md` : `docs/${name}.md`);
+// The homepage at /, all docs pages under /docs (index.mdx at /docs, reylo-<name>.mdx at
+// /docs/reylo/<name>, migrate-<name>.mdx at /docs/migrate/<name>, every other file at
+// /docs/<name>), each page's Markdown at <address>.md, the page a missing address gets, and the
+// files beside them, each rendered to a file at build time (react-router.config.ts). The Rust page
+// is one too, unlisted while the docs leave Rust out (lib/rust-content.ts).
+const docFile = (name: string) =>
+  name === 'index'
+    ? 'docs.md'
+    : name.startsWith('reylo-')
+      ? `docs/reylo/${name.slice('reylo-'.length)}.md`
+      : name.startsWith('migrate-')
+        ? `docs/migrate/${name.slice('migrate-'.length)}.md`
+        : `docs/${name}.md`;
 const markdown = readdirSync('content/docs')
   .filter(builtPage)
   .map((name) => docFile(name.slice(0, -'.mdx'.length)));
@@ -26,6 +33,7 @@ export default [
   index('routes/home.tsx'),
   route('docs', 'routes/page.tsx', { id: 'docs' }),
   route('docs/:slug', 'routes/page.tsx'),
+  route('docs/reylo/cli', 'routes/page.tsx', { id: 'docs-reylo-cli' }),
   route('docs/migrate/usage', 'routes/page.tsx', { id: 'docs-migrate-usage' }),
   route('docs/migrate/cli', 'routes/page.tsx', { id: 'docs-migrate-cli' }),
   route('docs/migrate/compare', 'routes/page.tsx', { id: 'docs-migrate-compare' }),
