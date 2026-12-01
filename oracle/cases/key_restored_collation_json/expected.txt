@@ -1,0 +1,4 @@
+json_domain.sql: many () -> { id: int4 } key (id)
+json_text.sql: many () -> { id: int4 } key (id)
+json_text_column.sql: many () -> { id: int4 }
+json_text_loose.sql: many () -> { id: int4 } key (id)

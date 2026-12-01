@@ -1,0 +1,29 @@
+array_cast.sql: many () -> { id: int4 } key (id)
+beside.sql: many () -> { id: int4 } key (id)
+beside_loose.sql: many () -> { id: int4 } key (id)
+beside_range.sql: many () -> { id: int4 }
+ci_column.sql: many () -> { id: int4 } key (id)
+domain_array_cast.sql: many () -> { id: int4 } key (id)
+implicit.sql: many () -> { id: int4 } key (id)
+in_predicate.sql: many () -> { id: int4 } key (id)
+inner_collate.sql: many () -> { id: int4 } key (id)
+int_cast.sql: many () -> { id: int4 } key (id)
+keep_char.sql: at_most_one () -> { id: int4 }
+keep_own_literal.sql: at_most_one () -> { id: int4 }
+keep_varchar.sql: at_most_one () -> { id: int4 }
+literals.sql: many () -> { id: int4 } key (id)
+named_column.sql: at_most_one () -> { id: int4 }
+named_expression.sql: many () -> { id: int4 } key (id)
+nested.sql: many () -> { id: int4 } key (id)
+other.sql: many () -> { id: int4 } key (id)
+own_identity.sql: many () -> { plain: text(¬NUL), email: text(¬NUL) }
+own_loose.sql: many () -> { id: int4 } key (id)
+own_loose_key.sql: many () -> { id: int4 } key (id)
+own_param.sql: many (e: text(¬NUL)) -> { id: int4 } key (id)
+partial.sql: many () -> { id: int4 } key (id)
+partial_loose.sql: many () -> { id: int4 } key (id)
+partial_range.sql: many () -> { id: int4 }
+partial_unmet.sql: many () -> { id: int4 } key (id)
+range_bound.sql: many () -> { id: int4 } key (id)
+two_parts.sql: many () -> { id: int4 }
+wrapped.sql: many () -> { id: int4 } key (id)

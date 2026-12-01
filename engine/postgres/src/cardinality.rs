@@ -99,6 +99,7 @@ pub struct Catalog {
     /// over plain columns. This is the fact [`at_most_one`] rests on, and it is a fact about the
     /// database rather than about the statement — adding an index makes a read provably single
     /// and dropping one makes it plural again, which is the inference doing its job.
+    /// A part that is an expression goes by its printed text behind [`EXPRESSION`].
     pub unique_keys: std::collections::HashMap<String, Vec<Vec<String>>>,
     /// Per relation, the unique keys that hold only among the rows a predicate admits (a partial
     /// unique index, `… (email) WHERE deleted_at IS NULL`), with the predicate as the server
@@ -398,10 +399,36 @@ pub fn keeps_the_row(body: &str, events: i32) -> bool {
     syntax::postgres::plpgsql::keeps_the_row(body, events & TRIGGER_ROW_DELETE == 0, events & TRIGGER_ROW_INSERT == 0)
 }
 
+/// Whether part `k` is all of index `i`, which has no predicate, and is of a domain over `text`,
+/// `varchar` or `char` that the index compares under the domain's own nondeterministic collation,
+/// and whether the index reads only columns of those types and calls no function or operator of a
+/// user's, which another of the same name could replace for a statement: the server records a
+/// dependency on each of those, and on none of its own. It also records one on the whole table for
+/// an index with no plain column, as for a read of a whole row, which a cast of one column is not.
+macro_rules! domain_collation {
+    () => {
+        "EXISTS (SELECT 1 FROM pg_catalog.pg_attribute r JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) r.atttypid \
+          JOIN pg_catalog.pg_collation o ON o.oid OPERATOR(pg_catalog.=) t.typcollation \
+          WHERE r.attrelid OPERATOR(pg_catalog.=) i.indexrelid AND r.attnum OPERATOR(pg_catalog.=) (k OPERATOR(pg_catalog.+) 1) \
+            AND i.indnkeyatts OPERATOR(pg_catalog.=) '1'::pg_catalog.int2 AND i.indpred IS NULL \
+            AND t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" AND t.typbasetype OPERATOR(pg_catalog.=) ANY ('{25,1042,1043}'::pg_catalog.oid[]) \
+            AND t.typcollation OPERATOR(pg_catalog.=) i.indcollation[k] AND NOT o.collisdeterministic \
+            AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d \
+              WHERE d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass::pg_catalog.oid AND d.objid OPERATOR(pg_catalog.=) i.indexrelid \
+                AND (d.refclassid OPERATOR(pg_catalog.=) ANY (ARRAY['pg_catalog.pg_proc'::pg_catalog.regclass::pg_catalog.oid, 'pg_catalog.pg_operator'::pg_catalog.regclass::pg_catalog.oid]) \
+                  OR d.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass::pg_catalog.oid \
+                    AND NOT (d.refobjid OPERATOR(pg_catalog.=) i.indrelid AND d.refobjsubid OPERATOR(pg_catalog.=) 0) AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute c \
+                    WHERE c.attrelid OPERATOR(pg_catalog.=) d.refobjid AND c.attnum OPERATOR(pg_catalog.=) d.refobjsubid AND d.refobjsubid OPERATOR(pg_catalog.>) 0 \
+                      AND c.atttypid OPERATOR(pg_catalog.=) ANY ('{25,1042,1043}'::pg_catalog.oid[])))))"
+    };
+}
+
 /// `$1` is `text[]` of relation names as the statement writes them (`users`, `archive.users`), `$2` how many:
 /// one row per unique index that bounds what a scan of that relation reads, `(the name, key
 /// parts, the type oid of each part that is an expression, the predicate of a partial index,
-/// whether each part is an expression of a type with a collation)`. A
+/// how each part's collation is known)`: 0 for a column or a type with no collation, 2 for an
+/// expression of a domain the index compares under the domain's own nondeterministic collation, and 1
+/// for any other expression. A
 /// part is a column's name, or an expression as the server prints it, in parentheses:
 /// `(lower(email))`. The planner's own conditions (`relation_has_unique_index_ext`): the index is
 /// valid and immediate (a DEFERRABLE constraint lets duplicates stand inside a transaction that
@@ -427,7 +454,9 @@ pub fn keeps_the_row(body: &str, events: i32) -> bool {
 /// arguments have none; each of those must be deterministic (a deterministic equality is
 /// identity, which every collation's equality holds to). The part's own type, which the index's
 /// column holds, is read too. SQL/JSON's `RETURNING d` converts to `d` with no dependency on it, at
-/// any depth, so the engine leaves out a part that holds one. A partial
+/// any depth, so the engine leaves out a part that holds one. One more counts, as the whole of
+/// an index with no predicate: a string column cast to a domain over one of the string types, which
+/// compares under the domain's own collation, where that is the index's ([`cast_column`]). A partial
 /// index's predicate is the proof's to check. A name resolves as the server resolves it, through
 /// the search path when unqualified.
 pub const UNIQUE_KEYS_QUERY: &str = concat!(
@@ -441,7 +470,10 @@ pub const UNIQUE_KEYS_QUERY: &str = concat!(
     key_parts!(),
     " ORDER BY k), \
       pg_catalog.pg_get_expr(i.indpred, i.indrelid, true), \
-      ARRAY(SELECT i.indkey[k] OPERATOR(pg_catalog.=) 0 AND i.indcollation[k] OPERATOR(pg_catalog.<>) '0'::pg_catalog.oid ",
+      ARRAY(SELECT CASE WHEN i.indkey[k] OPERATOR(pg_catalog.<>) 0 OR i.indcollation[k] OPERATOR(pg_catalog.=) '0'::pg_catalog.oid THEN 0 \
+        WHEN ",
+    domain_collation!(),
+    " THEN 2 ELSE 1 END ",
     key_parts!(),
     " ORDER BY k) \
     FROM (SELECT DISTINCT n.name FROM ",
@@ -480,6 +512,9 @@ pub const UNIQUE_KEYS_QUERY: &str = concat!(
         AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute r JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) r.atttypid \
           JOIN pg_catalog.pg_collation o ON o.oid OPERATOR(pg_catalog.=) t.typcollation \
           WHERE r.attrelid OPERATOR(pg_catalog.=) i.indexrelid AND r.attnum OPERATOR(pg_catalog.=) (k OPERATOR(pg_catalog.+) 1) AND NOT o.collisdeterministic) \
+        OR ",
+    domain_collation!(),
+    " \
       ELSE i.indcollation[k] OPERATOR(pg_catalog.=) a.attcollation OR ( \
         coalesce((SELECT o.collisdeterministic FROM pg_catalog.pg_collation o WHERE o.oid OPERATOR(pg_catalog.=) i.indcollation[k]), true) \
         AND coalesce((SELECT o.collisdeterministic FROM pg_catalog.pg_collation o WHERE o.oid OPERATOR(pg_catalog.=) a.attcollation), true)) END) \
@@ -1615,7 +1650,7 @@ impl<'a> From<'a> {
     #[allow(clippy::too_many_arguments)]
     fn equates_as(&self, node: &protobuf::Node, i: usize, name: &str, relation: &str, column: &str, done: &[bool], catalog: &Catalog) -> bool {
         let alias = &self.items[i].alias;
-        let is_part = |side: &protobuf::Node| match name.strip_prefix('(') {
+        let is_part = |side: &protobuf::Node| match expression(name) {
             Some(_) => !self.mentions_merged(side) && matches_expression(side, name, alias),
             None => self.own(side, alias).as_deref() == Some(name),
         };
@@ -2109,8 +2144,9 @@ impl<'a> From<'a> {
         match &item.source {
             Source::Relation(rv) => {
                 let relation = catalog_name(rv);
-                let mut shown: Vec<String> = catalog.unique_keys.get(&relation).into_iter().flatten().map(|k| format!("({})", k.join(", "))).collect();
-                shown.extend(catalog.partial_keys.get(&relation).into_iter().flatten().map(|(k, p)| format!("({}) where {p}", k.join(", "))));
+                let parts = |k: &Vec<String>| k.iter().map(|part| expression(part).unwrap_or(part)).collect::<Vec<_>>().join(", ");
+                let mut shown: Vec<String> = catalog.unique_keys.get(&relation).into_iter().flatten().map(|k| format!("({})", parts(k))).collect();
+                shown.extend(catalog.partial_keys.get(&relation).into_iter().flatten().map(|(k, p)| format!("({}) where {p}", parts(k))));
                 match shown.is_empty() {
                     true => format!("`{relation}` has no unique index the engine can read, so nothing bounds the rows a WHERE matches"),
                     false => {
@@ -2252,14 +2288,37 @@ fn normalized(node: &protobuf::Node, alias: &str) -> Value {
     tree
 }
 
+/// The mark before a key part that is an index's expression, which goes by the text the server
+/// prints for it (`(lower(email))`): a zero byte, which no Postgres name holds, so that a column is
+/// never read as an expression, nor an expression's type as a column's, whatever the column's name.
+pub(crate) const EXPRESSION: char = '\0';
+
+/// The text the server prints for key part `part`, an index's expression, or `None` for a column.
+pub(crate) fn expression(part: &str) -> Option<&str> {
+    part.strip_prefix(EXPRESSION)
+}
+
 /// Whether `side` spells the expression of an index key part (`(lower(email))`) for the relation
 /// read as `alias`: the same parse tree once [`normalized`].
 fn matches_expression(side: &protobuf::Node, part: &str, alias: &str) -> bool {
+    let Some(part) = expression(part) else { return false };
     let Ok(parsed) = crate::stack::parse(&format!("SELECT {part}")) else { return false };
     let Some(NodeEnum::SelectStmt(select)) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()) else { return false };
     let Some(NodeEnum::ResTarget(target)) = select.target_list.first().and_then(|t| t.node.as_ref()) else { return false };
     let Some(expression) = target.val.as_deref() else { return false };
     normalized(side, alias) == normalized(expression, alias)
+}
+
+/// Whether an index's expression part, as the server prints it, is a cast of one column's bare name
+/// and nothing else: the parse tree of such a part holds no literal, which is all [`normalized`]
+/// reads otherwise than as written, so a statement matches it only where it spells it node for node.
+pub(crate) fn cast_column(part: &str) -> bool {
+    let Ok(parsed) = crate::stack::parse(&format!("SELECT {part}")) else { return false };
+    let Some(NodeEnum::SelectStmt(select)) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()) else { return false };
+    let Some(NodeEnum::ResTarget(target)) = select.target_list.first().and_then(|t| t.node.as_ref()) else { return false };
+    let Some(NodeEnum::TypeCast(cast)) = target.val.as_deref().and_then(|v| v.node.as_ref()) else { return false };
+    let Some(NodeEnum::ColumnRef(column)) = cast.arg.as_deref().and_then(|a| a.node.as_ref()) else { return false };
+    matches!(column.fields.as_slice(), [name] if field_name(name).is_some())
 }
 
 /// The column of a normalized `col IS NOT NULL`.
@@ -2576,7 +2635,7 @@ fn output_keys_anew<'a>(s: &'a SelectStmt, reading: Reading, dialect: Dialect, t
                 .iter()
                 .filter_map(|p| match output(r, &p.name) {
                     Some(name) => Some(Some(Part { name, relation: p.relation.clone(), column: p.column.clone() })),
-                    None if p.name.starts_with('(') => Some(from.kept_expression(s, r, p)),
+                    None if expression(&p.name).is_some() => Some(from.kept_expression(s, r, p)),
                     None if matches!(from.items[r].source, Source::Relation(_)) && from.pinned_by_value(r, &p.name, catalog) => None,
                     None => Some(from.equated_output(r, p, &output, catalog)),
                 })
@@ -3257,7 +3316,7 @@ fn from_ordered(s: &SelectStmt, from: &From, sorted: &HashSet<(usize, String)>, 
     // table's column passed through unchanged that holds no NULL.
     let sorted_key = |i: usize| -> bool {
         from.item_keys(i, Dialect::Postgres, trust, catalog).iter().any(|key| {
-            !key.is_empty() && key.iter().all(|p| !p.name.starts_with('(') && sorted.contains(&(i, p.name.clone())) && not_null(&p.relation, &p.column))
+            !key.is_empty() && key.iter().all(|p| expression(&p.name).is_none() && sorted.contains(&(i, p.name.clone())) && not_null(&p.relation, &p.column))
         })
     };
     let n = from.items.len();
@@ -4605,12 +4664,24 @@ mod tests {
     }
 
     #[test]
+    fn a_column_named_as_an_expression_prints_is_that_column_and_never_the_expression() {
+        let mut c = joined();
+        // `create table users (…, "(lower(name))" text unique)`: a column, which the catalog
+        // reports with no type of an expression's.
+        c.unique_keys.get_mut("users").expect("users").push(vec!["(lower(name))".into()]);
+        c.column_types.get_mut("users").expect("users").insert("(lower(name))".into(), oid::TEXT);
+        let at = |sql: &str| at_most_one(sql, Dialect::Postgres, &Trust::default(), &c);
+        assert!(at("select id from users where lower(name) = $1").is_err());
+        assert_eq!(at(r#"select id from users where "(lower(name))" = $1"#), Ok(()));
+    }
+
+    #[test]
     fn a_unique_index_over_an_expression_or_with_a_predicate_bounds_what_it_covers() {
         let mut c = joined();
         // `create unique index on users (lower(email))`, `… on posts (title) where score is null`,
         // `… on comments (body) where body is not null`, as the catalog reports them.
-        c.unique_keys.get_mut("users").expect("users").push(vec!["(lower(email))".into()]);
-        c.column_types.get_mut("users").expect("users").insert("(lower(email))".into(), oid::TEXT);
+        c.unique_keys.get_mut("users").expect("users").push(vec!["\0(lower(email))".into()]);
+        c.column_types.get_mut("users").expect("users").insert("\0(lower(email))".into(), oid::TEXT);
         c.partial_keys.insert("posts".into(), vec![(vec!["title".into()], "score IS NULL".into())]);
         c.partial_keys.insert("comments".into(), vec![(vec!["body".into()], "body IS NOT NULL".into())]);
         c.partial_keys.insert("profiles".into(), vec![(vec!["bio".into()], "bio = 'active'::text".into())]);
