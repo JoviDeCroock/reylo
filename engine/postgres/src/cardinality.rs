@@ -2965,7 +2965,7 @@ pub fn outer(sql: &str) -> Option<reylo_engine_core::api::Outer> {
             Some(NodeEnum::CommonTableExpr(cte)) => !matches!(cte.ctequery.as_deref().and_then(|q| q.node.as_ref()), Some(NodeEnum::SelectStmt(_))),
             _ => false,
         }));
-        Some(reylo_engine_core::api::Outer { order: !s.sort_clause.is_empty(), limit: s.limit_count.is_some() || s.limit_offset.is_some(), lock: !s.locking_clause.is_empty(), writes })
+        Some(reylo_engine_core::api::Outer { order: !s.sort_clause.is_empty(), limit: s.limit_count.is_some() || s.limit_offset.is_some(), lock: !s.locking_clause.is_empty(), writes, ..Default::default() })
     })
 }
 

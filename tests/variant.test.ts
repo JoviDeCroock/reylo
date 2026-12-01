@@ -137,6 +137,7 @@ test("a variant filters, sorts and pages a MySQL query's rows", { skip: mysqlLiv
 const STATEMENTS: Record<string, string | undefined> = {
   "select id, title from posts where team_id = :team_id;": undefined,
   "select id, title from posts where team_id = :team_id; -- a note": undefined,
+  "select id, ';--' as title from posts where team_id = :team_id": undefined,
   "select id, title from posts where team_id = :team_id": undefined,
   "with t as (select id, title from posts order by id limit 3) select id, title from t": undefined,
   "select id, title from posts where team_id = :team_id order by id": "its own order by",
@@ -157,7 +158,12 @@ async function builtRefusals(url: string, extra: Record<string, string | undefin
     const out = join(root, `q${n}.mjs`);
     writeFileSync(out, code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
     const q = ((await import(pathToFileURL(out).href)) as { default: Query<{}, { id: number }, "many", any> }).default;
-    if (refused === undefined) assert.doesNotThrow(() => variant(q, { where: { id: 1 }, take: 2, skip: 1 }), raw);
+    if (refused === undefined) {
+      const v = variant(q, { where: { id: 1 }, take: 2, skip: 1 });
+      // The statement is the file's up to its last token: a semicolon or comment after it is left out, one in a string kept.
+      if (raw.includes("';--'")) assert.ok(v.sql.includes("';--' as title"), v.sql);
+      assert.ok(!/;\s*(?:--[^\n]*)?\n\) reylo_variant/.test(v.sql), v.sql);
+    }
     else assert.throws(() => variant(q, { where: { id: 1 } }), (e: Error) => e.message.includes(refused), raw);
   }
   return root;
@@ -169,19 +175,30 @@ test("SQLite: a variant refuses a statement that sorts or pages its own rows, or
   db.exec("create table posts (id integer primary key, team_id integer not null, title text not null)");
   db.close();
   try {
-    await builtRefusals(`file:${join(dir, "app.db")}`, { "insert into posts (team_id, title) select team_id, title from posts returning id, title": "is not one Reylo read as a query" });
+    await builtRefusals(`file:${join(dir, "app.db")}`, {
+      "select id, title from posts /* a note left open": undefined, "insert into posts (team_id, title) select team_id, title from posts returning id, title": "is not one Reylo read as a query" });
   } finally {
     await closeSessions();
   }
 });
 
 test("Postgres: a variant refuses a statement that sorts or pages its own rows, or is not a query", { skip: pgLive }, async () => {
-  const { url, drop } = await postgresDatabase("variant_refusals", "create table posts (id int primary key, team_id int not null, title text not null)");
+  const { url, sql, drop } = await postgresDatabase("variant_refusals", "create extension if not exists citext; create table posts (id int primary key, team_id int not null, title text not null); create table tags (id int primary key, name citext not null); insert into tags values (1, 'ALPHA'), (2, 'beta')");
   try {
+    // A citext column matches by its own LIKE, without regard to case.
+    const root = await builtRefusals(url, {});
+    const raw = "select id, name from tags";
+    writeFileSync(join(root, "tags.sql"), raw);
+    const { code } = await sqlModule(join(root, "tags.sql"), raw);
+    writeFileSync(join(root, "tags.mjs"), code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
+    const tags = ((await import(pathToFileURL(join(root, "tags.mjs")).href)) as { default: Query<{}, { id: number; name: string }, "many", "postgres"> }).default;
+    assert.deepEqual(plain(await variant(tags, { where: { name: { startsWith: "al" } } }).run(sql)), [{ id: 1, name: "ALPHA" }]);
     await builtRefusals(url, {
       "(select id, title from posts limit 3)": "its own limit",
       "select id, title from posts fetch first 3 rows only": "its own limit",
       "insert into posts select id + 100, team_id, title from posts returning id, title": "is not one Reylo read as a query",
+      "with t as materialized (select id, title from posts for update) select id, title from t": "locks the rows it reads",
+      "select id, title from posts for update skip locked": "locks the rows it reads",
     });
   } finally {
     await closeSessions();
@@ -192,7 +209,11 @@ test("Postgres: a variant refuses a statement that sorts or pages its own rows, 
 test("MySQL: a variant refuses a statement that sorts or pages its own rows, or is not a query", { skip: mysqlLive }, async () => {
   const { url, drop } = await mysqlDatabase("variant_refusals", "create table posts (id int primary key, team_id int not null, title text not null)");
   try {
-    await builtRefusals(url, { "(select id, title from posts limit 3)": "its own limit" });
+    await builtRefusals(url, {
+      "(select id, title from posts limit 3)": "its own limit",
+      "select id, title from posts where exists (select 1 from posts p for share)": "locks the rows it reads",
+      "select id, title from posts; # a note": undefined,
+    });
   } finally {
     await closeSessions();
     await drop();

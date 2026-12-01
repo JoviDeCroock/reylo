@@ -84,7 +84,7 @@ const posts = await variant(userPosts, {
 Two SQL rules carry through:
 
 - A `not` or `NOT` filter excludes rows where the column is `NULL`, matching SQL `<>`.
-- Text operators use your database's `LIKE`. Matching is case-sensitive on Postgres, and case-insensitive by default on MySQL and SQLite.
+- Text operators use your database's `LIKE`. Matching is case-sensitive on Postgres (except for `citext` columns), and case-insensitive by default on MySQL and SQLite.
 
 ### Sort order and pagination
 

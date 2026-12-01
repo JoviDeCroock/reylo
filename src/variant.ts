@@ -106,9 +106,10 @@ export function variantModule<D extends Dialect>(query: QueryModule<D>, options:
   for (const key of Object.keys(options)) if (!OPTIONS.has(key)) reject(`A variant takes where, orderBy, take and skip, and no option "${key}".`);
   const base = compile(query);
   const quote = dialect === "mysql" ? (n: string) => `\`${n.replaceAll("`", "``")}\`` : (n: string) => `"${n.replaceAll('"', '""')}"`;
-  // A statement may end with a semicolon, alone or before a comment, which can't stand inside the
-  // parentheses around it; a comment there ends before the line that closes them.
-  const inner = base.text.replace(dialect === "mysql" ? /;(?=(?:\s|(?:--|#)[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)*$)/ : /;(?=(?:\s|--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)*$)/, "");
+  // The statement up to its last token, where the engine found one followed by semicolons or
+  // comments: a semicolon can't stand inside the parentheses around it, and SQLite reads a block
+  // comment left open to the end of the text.
+  const inner = outer!.end === undefined ? base.text : base.text.slice(0, outer!.end);
   const opening = "select * from (\n";
   let text = `${opening}${inner}\n) reylo_variant`;
   const marks: (readonly [number, number])[] = base.marks?.map(([start, end]) => [start + opening.length, end + opening.length] as const) ?? [];
@@ -142,10 +143,11 @@ export function variantModule<D extends Dialect>(query: QueryModule<D>, options:
     if (typeof v !== "string") reject(`The filter ${op} on "${name}" takes a string; got ${describe(v)}.`);
     const { sql, kind } = column(name, true);
     if (!kind.split("|").includes("text") && kind !== "uuid" && kind !== "enum") reject(`The filter ${op} matches text, and "${name}" holds ${kind === "bool" ? "booleans" : kind === "bytes" ? "bytes" : "numbers or times"}.`);
-    // Postgres matches a pattern against text alone, and a uuid's, an enum's or an inet's is its
-    // own type; `!` escapes, since a backslash in a string literal is itself an escape on MySQL.
+    // A column matches by its own type's LIKE, as a citext matches without regard to case; Postgres
+    // has none for a uuid, which matches as its text. `!` escapes, since a backslash in a string
+    // literal is itself an escape on MySQL.
     const escaped = (v as string).replace(/[!%_]/g, (c) => `!${c}`);
-    return `${dialect === "postgres" ? `cast(${sql} as text)` : sql} like ${bind(before + escaped + after, "text", name)} escape '!'`;
+    return `${dialect === "postgres" && kind === "uuid" ? `cast(${sql} as text)` : sql} like ${bind(before + escaped + after, "text", name)} escape '!'`;
   };
   const list = (values: unknown, name: string, op: "in" | "notIn"): string => {
     if (!Array.isArray(values)) reject(`The filter ${op} on "${name}" takes an array; got ${describe(values)}.`);
@@ -261,7 +263,8 @@ export function variantModule<D extends Dialect>(query: QueryModule<D>, options:
   }
   text = written;
   // What a variant of this one would undo: its own order and page.
-  return { ...query, text, order, marks: base.marks === undefined ? undefined : marks, inputs, fixed, valueChecks: { ...allValueChecks, ...query.valueChecks }, ordered: false, outer: { ...(sorts.length ? { order: true as const } : {}), ...(options.take !== undefined || options.skip !== undefined ? { limit: true as const } : {}) } };
+  // A statement with no parameters needs no marks of its own for the variant's to hold.
+  return { ...query, text, order, marks: base.marks === undefined && base.order.length ? undefined : marks, inputs, fixed, valueChecks: { ...allValueChecks, ...query.valueChecks }, ordered: false, outer: { ...(sorts.length ? { order: true as const } : {}), ...(options.take !== undefined || options.skip !== undefined ? { limit: true as const } : {}) } };
 }
 
 // What a bound value's SQL is until the text is whole: a character no statement's text holds.

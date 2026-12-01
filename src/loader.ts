@@ -329,7 +329,8 @@ export function moduleDefinition(m: ModuleInput, names: { raw: string; sql: stri
     ["valueChecks", valueChecks.length ? `{ ${valueChecks.map(([check, piece]) => `${check}: ${names.piece(piece)}`).join(", ")} }` : undefined],
     ["key", analysis.key && JSON.stringify(analysis.key)],
     ["ordered", analysis.ordered ? "true" : undefined],
-    ["outer", analysis.outer && JSON.stringify(analysis.outer)],
+    // Where the statement's last token ends, at JavaScript's offsets into `text` (the engine's are UTF-8 bytes).
+    ["outer", analysis.outer && JSON.stringify(analysis.outer.end === undefined ? analysis.outer : { ...analysis.outer, end: utf16(text, analysis.outer.end) })],
     ["structured", structured.length ? literal(structured) : undefined],
     ["source", JSON.stringify(m.source)],
     ["sqlcommenter", m.sqlcommenter ? "true" : undefined],

@@ -223,6 +223,12 @@ pub struct Outer {
     /// It writes, in a WITH query that inserts, updates or deletes.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub writes: bool,
+    /// Where in the rewritten statement its last token ends, as a byte offset, where comments or
+    /// semicolons follow it ([`crate::lex::body_end`]): a query written around the statement takes
+    /// it up to there, since a semicolon can't stand inside the parentheses around it and SQLite
+    /// reads a block comment left open to the end of the text. Absent where only whitespace follows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -415,6 +421,9 @@ fn call_here<D: Database>(request: &str) -> String {
                 match D::round(&sql, &answers) {
                     Response::Analysis { mut analysis } => {
                         analysis.comment = crate::comment::prose(&sql, D::DIALECT);
+                        if let Some(outer) = analysis.outer.as_mut() {
+                            outer.end = crate::lex::body_end(&analysis.rewritten.sql, D::DIALECT);
+                        }
                         Response::Analysis { analysis }
                     }
                     other => other,

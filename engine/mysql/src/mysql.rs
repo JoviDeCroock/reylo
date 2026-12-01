@@ -580,7 +580,10 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     // What it does beside its rows, off the tree as the session reads it, where the engine reads
     // the statement as the server does: its errors, whether it writes nothing and its capabilities
     // read it.
-    let does = parsed.as_ref().and_then(|_| crate::does::read(&rewritten.sql, dialect.options())).map(|read| read.does(kind));
+    let read_does = parsed.as_ref().and_then(|_| crate::does::read(&rewritten.sql, dialect.options()));
+    // A lock anywhere in the statement, a subquery's too, locks rows before a query around it filters them.
+    let locks = read_does.as_ref().is_some_and(|read| read.locks);
+    let does = read_does.map(|read| read.does(kind));
     let rewritten = vectors_as_text(rewritten, &raw);
     let mut analysis = Analysis {
         kind,
@@ -594,7 +597,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         order: Vec::new(),
         ordered: false,
         outer: match &parsed {
-            Some(Statement::Query(q)) => Some(outer(q)),
+            Some(Statement::Query(q)) => Some(reylo_engine_core::api::Outer { lock: locks || outer(q).lock, ..outer(q) }),
             _ => None,
         },
         value: false,
@@ -2554,11 +2557,11 @@ fn assigns(q: &ast::Query) -> bool {
 /// ([`reylo_engine_core::api::Outer`]): its outermost ORDER BY, its LIMIT or FETCH, and its locking clause,
 /// its parentheses' own included.
 fn outer(q: &ast::Query) -> reylo_engine_core::api::Outer {
-    let own = reylo_engine_core::api::Outer { order: q.order_by.is_some(), limit: q.limit_clause.is_some() || q.fetch.is_some(), lock: !q.locks.is_empty(), writes: false };
+    let own = reylo_engine_core::api::Outer { order: q.order_by.is_some(), limit: q.limit_clause.is_some() || q.fetch.is_some(), lock: !q.locks.is_empty(), ..Default::default() };
     match q.body.as_ref() {
         SetExpr::Query(inner) => {
             let inner = outer(inner);
-            reylo_engine_core::api::Outer { order: own.order || inner.order, limit: own.limit || inner.limit, lock: own.lock || inner.lock, writes: false }
+            reylo_engine_core::api::Outer { order: own.order || inner.order, limit: own.limit || inner.limit, lock: own.lock || inner.lock, ..Default::default() }
         }
         _ => own,
     }
