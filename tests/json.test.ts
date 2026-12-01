@@ -449,6 +449,33 @@ test("MySQL: a JSON_TABLE column that names no collation passes its value throug
   }
 });
 
+test("MySQL: an insert's text member compares in the database's collation, from one row or many", { skip: mysqlLive }, async () => {
+  const own = await mysqlDatabase("reylo_upsert_collation", "create table n (id int primary key, b text)");
+  const root = project(own.url, "mysql2");
+  try {
+    // A case-sensitive database, where mysql2's utf8mb4_unicode_ci would match `X` to `x`.
+    await own.db.query(`alter database ${new URL(own.url).pathname.slice(1)} collate utf8mb4_bin`);
+    // Beside a literal, and beside the table's own column, whose collation is the one it was made in.
+    for (const [compare, cases] of [["p.b = 'x'", [["x", "same"], ["X", "other"]]], ["n.b = p.b", [["seed", "same"], ["SEED", "other"]]]] as const) {
+      const update = ` on duplicate key update b = if(${compare}, 'same', 'other')\n`;
+      const named = compare.startsWith("n.") ? "column" : "literal";
+      const one = await built(root, `one-${named}`, `insert into n :p::row(id int not null, b text)${update}`);
+      const many = await built(root, `many-${named}`, `insert into n :p::rows(id int not null, b text)${update}`);
+      for (const [b, stored] of cases) {
+        for (const run of [() => one.run(own.db, { p: { id: 1, b } }), () => many.run(own.db, { p: [{ id: 1, b }] })]) {
+          await own.db.query("delete from n");
+          await own.db.query("insert into n values (1, 'seed')");
+          await run();
+          assert.deepEqual(await own.rows("select b from n"), [{ b: stored }], `${compare}: ${b}`);
+        }
+      }
+    }
+  } finally {
+    await closeSessions();
+    await own.drop();
+  }
+});
+
 test("MySQL: an insert's enum member matches its labels as the connection's collation does, in a database of any collation", { skip: mysqlLive }, async () => {
   const own = await mysqlDatabase("reylo_enum_labels", "create table e (id int primary key, s enum('ready','done') not null)");
   const root = project(own.url, "mysql2");
