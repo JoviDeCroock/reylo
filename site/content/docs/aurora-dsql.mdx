@@ -15,6 +15,18 @@ Aurora DSQL is a Postgres 16, so the [Postgres](/docs/postgres) page holds for i
 | Migrations | One DDL statement in each file, an index built `async`, a shadow cluster for each check |
 | Not supported | Triggers, enums, extensions, arrays in columns, `serial`, row-level security, partitions, `truncate` |
 
+<PageSchema>
+
+```sql file="schema.sql" dialect="postgres"
+create table users (
+  id uuid primary key default gen_random_uuid(),
+  email text not null,
+  profile jsonb
+);
+```
+
+</PageSchema>
+
 ## Connection strings
 
 Put the cluster's endpoint in `DATABASE_URL`, with no password:
@@ -104,7 +116,7 @@ On a DSQL endpoint, Reylo Migrate works within its rules:
 
 Write an index this way in `schema.sql` too:
 
-```sql title="schema.sql"
+```sql
 create table posts (
   id uuid primary key default gen_random_uuid(),
   author_id uuid not null references users (id),
