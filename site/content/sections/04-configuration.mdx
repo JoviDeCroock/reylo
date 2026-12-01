@@ -171,6 +171,8 @@ The server where [migrations](/docs/migrate) build their shadow databases, for a
 shadow_url: ${SHADOW_URL}
 ```
 
+On [Aurora DSQL](/docs/aurora-dsql#shadow-clusters), leave it unset: each shadow is a cluster of its own.
+
 ## `migrate.exclude`
 
 The objects [migrations](/docs/migrate) leave out of your database, as they leave out [other tools' objects](/docs/migrate/cli#init). A name may use `*` for any run of characters and `?` for one:
