@@ -1,9 +1,10 @@
 //! `reylo lsp`: a language server for `.sql` files, over standard input and output.
 //!
-//! Syntax errors come from the dialect's tree on every edit. Once the text has been still for a moment, a file of one statement is analyzed on the project's database, as `reylo analyze` analyzes it, for its diagnostics and the types hover shows. Completion and go-to-definition read the statement's tokens, the database's columns and the `CREATE TABLE`s under the project's `reylo/` directory.
+//! Syntax errors come from the dialect's tree on every edit. Once the text has been still for a moment, a file of one statement is analyzed on the project's database, as `reylo analyze` analyzes it, for its diagnostics and the types hover shows. A table's columns are read from the catalog, each type as its declaration writes it in the names a statement's hover uses ([`declared`]). Completion and go-to-definition read the statement's tokens, the database's columns and the `CREATE TABLE`s under the project's `reylo/` directory.
 //!
 //! Everything that can wait runs off the message loop, each on a thread of its own: finding a project (its URL may run a command), analyzing a statement, and reading the schema. So a locked table or a silent server never holds up the editor, and requests are answered from what was last read.
 
+mod declared;
 pub(crate) mod reading;
 
 use crate::analyze::{untyped_params, Session};
@@ -11,6 +12,7 @@ use reading::{catalog_key, created_tables, for_grammar, items, key, output_colum
 use reylo_engine::project::{self, Project};
 use reylo_engine::Failure;
 use reylo_engine_core::api::Analysis;
+use reylo_engine_core::types::Type;
 use reylo_migrate::db::Db;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -201,6 +203,7 @@ struct Table {
 struct Column {
     name: String,
     key: String,
+    /// Its type as the catalog declares it, in the names a statement's hover writes types in.
     ty: String,
     nullable: bool,
 }
@@ -498,7 +501,12 @@ impl Reader {
         }
         let mut tables: Vec<Table> = Vec::new();
         for r in rows {
-            let column = Column { name: r.text("c").to_string(), key: catalog_key(dialect, r.text("c")), ty: r.text("ty").to_string(), nullable: r.text("nn") != "1" };
+            // ClickHouse's type names its nullability, which the hover writes as `?`.
+            let (ty, nullable) = match dialect {
+                Dialect::ClickHouse => declared::clickhouse(r.text("ty")),
+                _ => (r.text("ty").to_string(), r.text("nn") != "1"),
+            };
+            let column = Column { name: r.text("c").to_string(), key: catalog_key(dialect, r.text("c")), ty, nullable };
             match tables.last_mut().filter(|t| t.schema == r.text("s") && t.name == r.text("t")) {
                 Some(table) => table.columns.push(column),
                 None => tables.push(Table { schema: r.text("s").to_string(), rank: r.text("sp").parse().ok(), name: r.text("t").to_string(), key: catalog_key(dialect, r.text("t")), columns: vec![column] }),
@@ -1330,7 +1338,7 @@ fn complete_source(place: &Place, names: &Scopes, at: usize, source: &Source, it
                 }
             }
             if let Some(table) = find_table(place, source.schema.as_deref(), &source.key) {
-                items.extend(table.columns.iter().map(|c| column_item(place, &c.name, &c.key, format!("{}.{} {}", table.name, c.name, type_label(c)))));
+                items.extend(table.columns.iter().map(|c| column_item(place, &c.name, &c.key, format!("{}.{}", table.name, column_line(c)))));
             }
         }
     }
@@ -1378,10 +1386,12 @@ fn quoted(place: &Place, name: &str) -> String {
 
 fn columns_query(dialect: &str) -> &'static str {
     match dialect {
-        "postgres" => "select n.nspname as s, c.relname as t, a.attname as c, pg_catalog.format_type(a.atttypid, a.atttypmod) as ty, case when a.attnotnull then '1' else '0' end as nn, coalesce(pg_catalog.array_position(pg_catalog.current_schemas(false), n.nspname)::pg_catalog.text, '') as sp from pg_catalog.pg_attribute a join pg_catalog.pg_class c on c.oid = a.attrelid join pg_catalog.pg_namespace n on n.oid = c.relnamespace where c.relkind in ('r', 'v', 'm', 'f', 'p') and a.attnum > 0 and not a.attisdropped and n.nspname not in ('pg_catalog', 'information_schema') and n.nspname not like 'pg\\_toast%' order by n.nspname, c.relname, a.attnum",
+        // A column's type as the descriptor labels it: the type's own name, bare in `pg_catalog` and else qualified and quoted where it must be (`public."Role"`), with the modifier `format_type` writes (`varchar(255)`, `numeric(10,2)`, `timestamptz(3)`, `geometry(Point,4326)`), but an interval's fields and a time's default precision, and `[]` for an array, which is a type whose input is `array_in`, as the engine reads one: `oidvector` and `int2vector` have elements, but are no arrays.
+        "postgres" => r#"select n.nspname as s, c.relname as t, a.attname as c, case when xn.nspname = 'pg_catalog' then x.typname else (case when xn.nspname ~ '^[a-z_][a-z0-9_]*$' then xn.nspname else '"' || replace(xn.nspname, '"', '""') || '"' end) || '.' || (case when x.typname ~ '^[a-z_][a-z0-9_]*$' then x.typname else '"' || replace(x.typname, '"', '""') || '"' end) end || case when m.modifier = '(6)' and x.typname in ('time', 'timetz', 'timestamp', 'timestamptz') then '' else m.modifier end || case when e.oid is null then '' else '[]' end as ty, case when a.attnotnull then '1' else '0' end as nn, coalesce(pg_catalog.array_position(pg_catalog.current_schemas(false), n.nspname)::pg_catalog.text, '') as sp from pg_catalog.pg_attribute a join pg_catalog.pg_class c on c.oid = a.attrelid join pg_catalog.pg_namespace n on n.oid = c.relnamespace join pg_catalog.pg_type ty on ty.oid = a.atttypid left join pg_catalog.pg_type e on ty.typinput = 'pg_catalog.array_in'::pg_catalog.regproc and e.oid = ty.typelem join pg_catalog.pg_type x on x.oid = coalesce(e.oid, ty.oid) join pg_catalog.pg_namespace xn on xn.oid = x.typnamespace cross join lateral (select case when a.atttypmod < 0 or x.typname = 'interval' then '' else coalesce(substring(pg_catalog.format_type(a.atttypid, a.atttypmod) from '\([^()]*\)'), '') end as modifier) m where c.relkind in ('r', 'v', 'm', 'f', 'p') and a.attnum > 0 and not a.attisdropped and n.nspname not in ('pg_catalog', 'information_schema') and n.nspname not like 'pg\_toast%' order by n.nspname, c.relname, a.attnum"#,
         "mysql" => "select cast(table_schema as char) as s, cast(table_name as char) as t, cast(column_name as char) as c, cast(column_type as char) as ty, if(is_nullable = 'NO', '1', '0') as nn, '0' as sp from information_schema.columns where table_schema = database() order by table_name, ordinal_position",
-        // A primary key holds NULL unless it is the rowid, which `integer primary key desc` isn't, or the table is WITHOUT ROWID.
-        _ => "select 'main' as s, m.name as t, p.name as c, p.type as ty, case when p.\"notnull\" or (p.pk > 0 and (select l.wr from pragma_table_list l where l.schema = 'main' and l.name = m.name)) or (p.pk = 1 and lower(p.type) = 'integer' and (select count(*) from pragma_table_xinfo(m.name) q where q.pk > 0) = 1 and replace(replace(replace(replace(lower(m.sql), ' ', ''), char(10), ''), char(13), ''), char(9), '') not like '%primarykeydesc%') then '1' else '0' end as nn, '0' as sp from sqlite_schema m join pragma_table_xinfo(m.name) p where m.type in ('table', 'view') and m.name not like 'sqlite\\_%' escape '\\' order by m.name, p.cid",
+        // A primary key holds NULL unless it is the rowid, or the table is WITHOUT ROWID. A lone INTEGER key is the rowid unless SQLite made it an index of its own, as it does `integer primary key desc`, however the declaration is spaced or commented.
+        // A column declared with no type holds any value, which the hover writes as `ANY`, as STRICT does.
+        _ => "select 'main' as s, m.name as t, p.name as c, case when p.type = '' then 'ANY' else p.type end as ty, case when p.\"notnull\" or (p.pk > 0 and (select l.wr from pragma_table_list l where l.schema = 'main' and l.name = m.name)) or (p.pk = 1 and lower(p.type) = 'integer' and (select count(*) from pragma_table_xinfo(m.name) q where q.pk > 0) = 1 and not exists (select 1 from pragma_index_list(m.name) i where i.origin = 'pk')) then '1' else '0' end as nn, '0' as sp from sqlite_schema m join pragma_table_xinfo(m.name) p where m.type in ('table', 'view') and m.name not like 'sqlite\\_%' escape '\\' order by m.name, p.cid",
     }
 }
 
@@ -1403,11 +1413,19 @@ fn range(text: &str, lines: &Lines, start: usize, end: usize) -> Value {
 }
 
 fn diagnostic(text: &str, lines: &Lines, start: usize, end: usize, message: &str, code: Option<&str>) -> Value {
+    let message = code.map_or(message, |code| without_code(message, code));
     let mut out = json!({ "range": range(text, lines, start, end), "severity": 1, "source": "reylo", "message": message });
     if let Some(code) = code {
         out["code"] = json!(code);
     }
     out
+}
+
+/// A database's message without the code it ends with, which an editor shows beside it from the diagnostic's `code`: Postgres's SQLSTATE (`(42703)`), and the name MySQL and ClickHouse give their error numbers (`(ER_BAD_FIELD_ERROR)`, `(UNKNOWN_IDENTIFIER)`). A command line, which has no place for the code, keeps it.
+fn without_code<'m>(message: &'m str, code: &str) -> &'m str {
+    let Some((head, last)) = message.strip_suffix(')').and_then(|m| m.rsplit_once(" (")) else { return message };
+    let named = last.len() > 2 && last.starts_with(|c: char| c.is_ascii_uppercase()) && last.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    if last == code || named { head.trim_end() } else { message }
 }
 
 /// The table a name reaches: in its schema, or the first on the search path.
@@ -1427,12 +1445,13 @@ fn qualified(table: &Table) -> String {
     }
 }
 
-fn type_label(c: &Column) -> String {
-    format!("{}{}", c.ty, if c.nullable { "?" } else { "" })
+/// A table column's name, then its declared type.
+fn column_line(c: &Column) -> String {
+    format!("{} {}{}", c.name, c.ty, if c.nullable { "?" } else { "" })
 }
 
 fn table_markdown(table: &Table) -> String {
-    let lines: Vec<String> = table.columns.iter().map(|c| format!("  {} {}", c.name, type_label(c))).collect();
+    let lines: Vec<String> = table.columns.iter().map(|c| format!("  {}", column_line(c))).collect();
     format!("```sql\n{} (\n{}\n)\n```", qualified(table), lines.join(",\n"))
 }
 
@@ -1465,7 +1484,7 @@ fn column_markdown(place: &Place, names: &Scopes, at: usize, source: &Source, wo
                 }
             }
             let table = find_table(place, source.schema.as_deref(), &source.key)?;
-            table.columns.iter().find(|c| c.key == word).map(|c| format!("```sql\n{}.{} {}\n```{result}", qualified(table), c.name, type_label(c)))
+            table.columns.iter().find(|c| c.key == word).map(|c| format!("```sql\n{}.{}\n```{result}", qualified(table), column_line(c)))
         }
     }
 }
@@ -1490,17 +1509,18 @@ fn source_markdown(place: &Place, names: &Scopes, at: usize, source: &Source) ->
 /// What hover says of the token at `at` of the statement `stmt`.
 fn describe(place: &Place, analysis: Option<&Analysis>, stmt: &[Tok<'_>], names: &Scopes, at: usize) -> Option<String> {
     let t = stmt[at];
-    let field = |name: &str, ty: String, nullable: bool| format!("{name}: {ty}{}", if nullable { "?" } else { "" });
+    let field = |name: &str, ty: &Type, nullable: bool| format!("{name}: {}", declared::slot(place.dialect, ty, nullable));
+    let output_field = |c: &reylo_engine_core::api::Column| format!("{}: {}", c.name, declared::column(place.dialect, c));
     if t.class == Class::Variable {
         let bare = t.text.trim_start_matches([':', '$', '@', '?']);
         let p = analysis?.params.iter().find(|p| p.name == bare)?;
-        return Some(format!("```sql\n{}\n```", field(t.text, p.ty.short(), p.nullable)));
+        return Some(format!("```sql\n{}\n```", field(t.text, &p.ty, p.nullable)));
     }
     if at == 0 && t.class == Class::Word {
         let a = analysis?;
         let mut lines = vec![format!("-- {} ({})", t.text.to_ascii_uppercase(), a.cardinality.as_str().replace('_', " "))];
-        lines.extend(a.params.iter().map(|p| format!("-- param {}", field(&p.name, p.ty.short(), p.nullable))));
-        lines.extend(a.columns.iter().map(|c| field(&c.name, c.ty.short(), c.nullable)));
+        lines.extend(a.params.iter().map(|p| format!("-- param {}", field(&p.name, &p.ty, p.nullable))));
+        lines.extend(a.columns.iter().map(output_field));
         return Some(format!("```sql\n{}\n```", lines.join("\n")));
     }
     if !t.is_name() || (t.class == Class::Word && t.is_any(RESERVED)) {
@@ -1514,7 +1534,7 @@ fn describe(place: &Place, analysis: Option<&Analysis>, stmt: &[Tok<'_>], names:
         let (from, to) = select_list(stmt)?;
         (items(stmt, from, to).len() == a.columns.len()).then(|| a.columns.get(k)).flatten()
     });
-    let result = output.map(|c| format!("\n\nIn this result: `{}`", field(&c.name, c.ty.short(), c.nullable))).unwrap_or_default();
+    let result = output.map(|c| format!("\n\nIn this result: `{}`", output_field(c))).unwrap_or_default();
     let qualifier = at.checked_sub(2).filter(|q| stmt[q + 1].is_punct(".") && stmt[*q].is_name()).map(|q| key(dialect, &stmt[q]));
     // A table reference, at its name or its alias.
     if let Some(s) = names.source_at(t.at()) {
@@ -1538,7 +1558,7 @@ fn describe(place: &Place, analysis: Option<&Analysis>, stmt: &[Tok<'_>], names:
             return Some(found.join("\n\n"));
         }
     }
-    output.map(|c| format!("```sql\n{}\n```", field(&c.name, c.ty.short(), c.nullable)))
+    output.map(|c| format!("```sql\n{}\n```", output_field(c)))
 }
 
 #[cfg(test)]
@@ -1597,6 +1617,16 @@ mod tests {
         assert_eq!(path, PathBuf::from("/tmp/a b/café.sql"));
         assert_eq!(uri_of(&path), "file:///tmp/a%20b/caf%C3%A9.sql");
         assert_eq!(path_of("untitled:Untitled-1"), None);
+    }
+
+    #[test]
+    fn a_diagnostic_leaves_its_code_to_the_code_field() {
+        assert_eq!(without_code("column u.nmae does not exist (42703)", "42703"), "column u.nmae does not exist");
+        assert_eq!(without_code("Unknown column 'nmae' in 'field list' (ER_BAD_FIELD_ERROR)", "1054"), "Unknown column 'nmae' in 'field list'");
+        assert_eq!(without_code("Unknown expression identifier `nmae` in scope SELECT nmae FROM users. (UNKNOWN_IDENTIFIER)", "47"), "Unknown expression identifier `nmae` in scope SELECT nmae FROM users.");
+        // Parentheses that name no code stay.
+        assert_eq!(without_code("syntax error at or near \")\" (at the end)", "42601"), "syntax error at or near \")\" (at the end)");
+        assert_eq!(without_code("function f(integer) does not exist (x)", "42883"), "function f(integer) does not exist (x)");
     }
 
     #[test]
