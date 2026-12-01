@@ -88,7 +88,7 @@ export const pageGroups = [
       { title: 'Postgres', href: '/docs/postgres' },
       { title: 'MySQL', href: '/docs/mysql' },
       { title: 'SQLite', href: '/docs/sqlite' },
-      { title: 'ClickHouse', href: '/docs/clickhouse' },
+      { title: 'ClickHouse', href: '/docs/clickhouse', badge: 'Preview' },
     ],
   },
 ];
