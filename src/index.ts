@@ -19,9 +19,9 @@ import { sqlite, sqliteDrivers } from "./decode-sqlite.ts";
 import { clickhouse } from "./decode-clickhouse.ts";
 import { listening, type QueryTrace } from "./trace.ts";
 import { buildTime, type AnalyzeInput, type StatementDescriptor } from "./build-time.ts";
-import { variantModule, type VariantOptions } from "./variant.ts";
+import { countModule, variantModule, type CountOptions, type VariantOptions } from "./variant.ts";
 
-export type { VariantOperators, VariantOptions, VariantOrderBy, VariantWhere } from "./variant.ts";
+export type { CountOptions, VariantOperators, VariantOptions, VariantOrderBy, VariantWhere } from "./variant.ts";
 
 export type { ClickhouseClient, ClientFor, Dialect, Inputs, MysqlClient, PostgresClient, SqliteClient, SyncClientFor } from "./execute.ts";
 export type { QueryTrace } from "./trace.ts";
@@ -449,4 +449,16 @@ export function variant<Params, Row extends object, D extends Exclude<Dialect, "
   const module = (query as unknown as { [MODULE]?: QueryModule<D> })[MODULE];
   if (module === undefined) throw new TypeError("variant takes a query Reylo built, imported from a .sql file or defined with defineQuery.");
   return queryOf(variantModule(module, options as VariantOptions<Record<string, unknown>>), query.readOnly) as unknown as Query<Params, Row, "many", D, E>;
+}
+
+/**
+ * How many rows the query returns that `where` keeps, as one number: `count(getUsers, { where: { points: { gt: 7 } } })`.
+ * It takes the queries a variant takes, and the same filter, so a page and its total read the same rows.
+ *
+ * @preview A new release may change it.
+ */
+export function count<Params, Row extends object, D extends Exclude<Dialect, "clickhouse">, E>(query: Query<Params, Row, "many", D, E>, options: CountOptions<Row> = {}): Query<Params, number, "one", D, E> {
+  const module = (query as unknown as { [MODULE]?: QueryModule<D> })[MODULE];
+  if (module === undefined) throw new TypeError("count takes a query Reylo built, imported from a .sql file or defined with defineQuery.");
+  return queryOf(countModule(module, options as CountOptions<Record<string, unknown>>), query.readOnly) as unknown as Query<Params, number, "one", D, E>;
 }

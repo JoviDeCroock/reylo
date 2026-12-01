@@ -5,7 +5,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { defineQuery, variant, type Query } from "../src/index.ts";
+import { count, defineQuery, variant, type Query } from "../src/index.ts";
 import { sqlModule } from "../src/loader.ts";
 import { closeSessions, MODULE, mysqlDatabase, mysqlLive, pgLive, plain, postgresDatabase } from "./helpers.ts";
 
@@ -39,7 +39,12 @@ function posts<D extends "postgres" | "mysql" | "sqlite">(dialect: D): Query<{ t
 
 const ids = (rows: readonly Post[]) => rows.map((r) => r.id).sort((a, b) => a - b);
 
-async function checks(q: Query<{ team_id: number }, Post, "many", "postgres" | "mysql" | "sqlite">, run: (q: Query<{ team_id: number }, Post, "many", any>) => Promise<Post[]>) {
+async function checks(q: Query<{ team_id: number }, Post, "many", "postgres" | "mysql" | "sqlite">, run: (q: Query<{ team_id: number }, Post, "many", any>) => Promise<Post[]>, total: (q: Query<{ team_id: number }, number, "one", any>) => Promise<number>) {
+  // A count reads the rows a variant with the same where returns.
+  assert.equal(await total(count(q)), 4);
+  assert.equal(await total(count(q, { where: { points: { gt: 7 } } })), 2);
+  assert.equal(await total(count(q, { where: { author: null, title: { startsWith: "b" } } })), 1);
+  assert.throws(() => count(q, { take: 1 } as never), /A count takes where, and no option "take"/);
   assert.deepEqual(ids(await run(variant(q, {}))), [1, 2, 3, 5]);
   assert.deepEqual((await run(variant(q, { where: { points: { gt: 7 } }, orderBy: { points: "desc" } }))).map((r) => r.id), [3, 2]);
   assert.deepEqual(ids(await run(variant(q, { where: { author: null } }))), [2]);
@@ -81,7 +86,7 @@ test("a variant filters, sorts and pages a SQLite query's rows, and its filter r
   for (const s of SETUP) db.exec(s);
   db.exec("create index posts_team_points on posts (team_id, points)");
   const q = posts("sqlite");
-  await checks(q, (v) => v.run(db, { team_id: 1 }));
+  await checks(q, (v) => v.run(db, { team_id: 1 }), (c) => c.run(db, { team_id: 1 }));
   refusals(q);
   // The file's statement runs as written, inside the variant's.
   const v = variant(q, { where: { points: { gt: 7 } }, orderBy: { points: "asc" }, take: 20 });
@@ -114,7 +119,7 @@ test("a variant filters, sorts and pages a Postgres query's rows", { skip: pgLiv
   const { sql, drop } = await postgresDatabase("variant", SETUP.join(";\n"));
   try {
     const q = posts("postgres");
-    await checks(q, async (v) => plain(await v.run(sql, { team_id: 1 })) as Post[]);
+    await checks(q, async (v) => plain(await v.run(sql, { team_id: 1 })) as Post[], (c) => c.run(sql, { team_id: 1 }));
     assert.match(variant(q, { where: { id: 1 }, take: 1, skip: 2 }).sql, /= \$2\) limit \$3 offset \$4$/);
   } finally {
     await drop();
@@ -125,7 +130,7 @@ test("a variant filters, sorts and pages a MySQL query's rows", { skip: mysqlLiv
   const { db, drop } = await mysqlDatabase("variant", SETUP.join(";\n"));
   try {
     const q = posts("mysql");
-    await checks(q, async (v) => plain(await v.run(db, { team_id: 1 })) as Post[]);
+    await checks(q, async (v) => plain(await v.run(db, { team_id: 1 })) as Post[], (c) => c.run(db, { team_id: 1 }));
     assert.match(variant(q, { where: { id: 1 } }).sql, /reylo_variant\.`id` = \?\)$/);
   } finally {
     await drop();
@@ -290,6 +295,15 @@ function types(q: Query<{ team_id: number }, Post, "many", "sqlite">) {
   // @ts-expect-error A sort is asc or desc.
   variant(q, { orderBy: { id: "up" } });
 }
+
+// A count is one number, and takes the filter a variant takes.
+async function counts(q: Query<{ team_id: number }, Post, "many", "sqlite">, db: DatabaseSync) {
+  const total: number = await count(q, { where: { points: { gte: 1 } } }).run(db, { team_id: 1 });
+  void total;
+  // @ts-expect-error A count sorts nothing.
+  count(q, { orderBy: { id: "asc" } });
+}
+void counts;
 
 // A variant takes a query that returns any number of rows, and keeps its cardinality.
 function cardinalities(one: Query<{ id: number }, Post, "maybeOne", "sqlite">, many: Query<{ team_id: number }, Post, "many", "sqlite">) {

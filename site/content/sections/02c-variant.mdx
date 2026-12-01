@@ -84,7 +84,7 @@ const posts = await variant(userPosts, {
 Two SQL rules carry through:
 
 - A `not` or `NOT` filter excludes rows where the column is `NULL`, matching SQL `<>`.
-- Text operators use your database's `LIKE`. Matching is case-sensitive on Postgres (except for `citext` columns), and case-insensitive by default on MySQL and SQLite.
+- Text operators use your database's `LIKE`. Matching is case-sensitive on Postgres (except for `citext` columns) and case-insensitive by default on MySQL and SQLite.
 
 ### Sort order and pagination
 
@@ -103,7 +103,22 @@ const page = await variant(userPosts, {
 }).run(db, { user_id: 3 });
 ```
 
-Do not compute a filtered total with `count(*) over ()` inside the `.sql` file. Window functions run before `variant()` applies its `where` filter, so the count includes filtered-out rows.
+To count matching rows for a total, pass the same query and `where` to `count()`. Calling `.run()` returns a `number`, and `count(query)` without options counts every row:
+
+```ts twoslash dialect="postgres"
+declare const db: import("postgres").Sql;
+declare const search: string | undefined;
+// ---cut---
+import { count, variant } from "reylo";
+import userPosts from "./user_posts.sql";
+
+const where = { title: { contains: search } };
+const page = await variant(userPosts, { where, orderBy: { id: "desc" }, take: 20 }).run(db, { user_id: 3 });
+const total = await count(userPosts, { where }).run(db, { user_id: 3 });
+//    ^?
+```
+
+Passing `orderBy`, `take` or `skip` to `count()` throws. Avoid `count(*) over ()` in the `.sql` file for a filtered total, since window functions run before `where`.
 
 ### Untrusted input
 

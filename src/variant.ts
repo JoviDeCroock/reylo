@@ -38,6 +38,9 @@ export type VariantWhere<Row> = { [K in ScalarKeys<Row>]?: Row[K] | VariantOpera
 /** How a variant sorts its rows by one column; a list of them sorts by each in turn. */
 export type VariantOrderBy<Row> = { [K in ScalarKeys<Row>]?: "asc" | "desc" | undefined };
 
+/** Which rows a count counts. */
+export type CountOptions<Row> = { where?: VariantWhere<Row> | undefined };
+
 /** What a variant does to the rows its query returns. */
 export type VariantOptions<Row> = {
   where?: VariantWhere<Row> | undefined;
@@ -53,6 +56,7 @@ export type VariantOptions<Row> = {
 const SCALARS = new Set(["bool", "int", "int8", "float", "decimal", "text", "uuid", "enum", "money", "date", "time", "timetz", "timestamp", "timestamptz", "interval", "bytes"]);
 const scalar = (kind: Kind) => kind.split("|").every((k) => SCALARS.has(k));
 const OPTIONS = new Set(["where", "orderBy", "take", "skip"]);
+const COUNT_OPTIONS = new Set(["where"]);
 
 // The engine type a filter's value binds as, which the run time's checks read: only whether it is a
 // float or a decimal (a NaN or an infinity) and whether it is JSON.
@@ -66,13 +70,25 @@ function bindingType(kind: Kind): EngineType {
 
 /** The module of `query`'s variant: its statement, the values it binds beside the caller's, and their kinds. */
 export function variantModule<D extends Dialect>(query: QueryModule<D>, options: VariantOptions<Record<string, unknown>>): QueryModule<D> {
+  return around(query, options, "rows");
+}
+
+/** The module of the count of `query`'s rows that `options.where` keeps: one row of one number. */
+export function countModule<D extends Dialect>(query: QueryModule<D>, options: CountOptions<Record<string, unknown>>): QueryModule<D> {
+  return around(query, options, "count");
+}
+
+// A variant and a count write the same query around the statement, and refuse the same queries:
+// the count takes its where alone, and counts the rows it keeps.
+function around<D extends Dialect>(query: QueryModule<D>, options: VariantOptions<Record<string, unknown>>, mode: "rows" | "count"): QueryModule<D> {
   const where = query.source ? `${query.source}: ` : "";
+  const say = (why: string) => (mode === "count" ? why.replace(/^A variant\b/, "A count") : why);
   // A query a variant can't wrap is the code's error; an option it can't take may be a request's.
   const refuse = (why: string): never => {
-    throw new TypeError(`${where}${why}`);
+    throw new TypeError(`${where}${say(why)}`);
   };
   const reject = (why: string): never => {
-    throw new ParameterError(`${where}${why}`);
+    throw new ParameterError(`${where}${say(why)}`);
   };
   const dialect: Dialect = query.dialect;
   if (dialect === "clickhouse") refuse("A variant runs on Postgres, MySQL and SQLite: a ClickHouse statement names each parameter's type in its text.");
@@ -103,7 +119,7 @@ export function variantModule<D extends Dialect>(query: QueryModule<D>, options:
     seen.set(folded, name);
     kinds.set(name, kind);
   }
-  for (const key of Object.keys(options)) if (!OPTIONS.has(key)) reject(`A variant takes where, orderBy, take and skip, and no option "${key}".`);
+  for (const key of Object.keys(options)) if (!(mode === "rows" ? OPTIONS : COUNT_OPTIONS).has(key)) reject(`A variant takes ${mode === "rows" ? "where, orderBy, take and skip" : "where"}, and no option "${key}".`);
   const base = compile(query);
   const quote = dialect === "mysql" ? (n: string) => `\`${n.replaceAll("`", "``")}\`` : (n: string) => `"${n.replaceAll('"', '""')}"`;
   // The statement up to its last token, where the engine found one followed by semicolons or
@@ -112,7 +128,10 @@ export function variantModule<D extends Dialect>(query: QueryModule<D>, options:
   // Where it doesn't (a query defined by hand), a semicolon that ends the text is one all the same:
   // a string or a name can't end it, and one in a comment ends nothing.
   const inner = outer!.end === undefined ? beforeSemicolons(base.text) : base.text.slice(0, outer!.end);
-  const opening = "select * from (\n";
+  // A count is a number on every driver: Postgres and MySQL count in a 64-bit integer, which their
+  // drivers read as a bigint, so it is read as a double, exact far past any count of rows.
+  const counted = dialect === "postgres" ? "count(*)::float8" : dialect === "mysql" ? "cast(count(*) as double)" : "count(*)";
+  const opening = mode === "rows" ? "select * from (\n" : `select ${counted} as count from (\n`;
   let text = `${opening}${inner}\n) reylo_variant`;
   const marks: (readonly [number, number])[] = base.marks?.map(([start, end]) => [start + opening.length, end + opening.length] as const) ?? [];
   const order = [...base.order];
@@ -266,7 +285,10 @@ export function variantModule<D extends Dialect>(query: QueryModule<D>, options:
   text = written;
   // What a variant of this one would undo: its own order and page.
   // A statement with no parameters needs no marks of its own for the variant's to hold.
-  return { ...query, text, order, marks: base.marks === undefined && base.order.length ? undefined : marks, inputs, fixed, valueChecks: { ...allValueChecks, ...query.valueChecks }, ordered: false, outer: { ...(sorts.length ? { order: true as const } : {}), ...(options.take !== undefined || options.skip !== undefined ? { limit: true as const } : {}) } };
+  const variant: QueryModule<D> = { ...query, text, order, marks: base.marks === undefined && base.order.length ? undefined : marks, inputs, fixed, valueChecks: { ...allValueChecks, ...query.valueChecks }, ordered: false, outer: { ...(sorts.length ? { order: true as const } : {}), ...(options.take !== undefined || options.skip !== undefined ? { limit: true as const } : {}) } };
+  if (mode === "rows") return variant;
+  // A count is one row of one number: none of the statement's columns, or what reads them.
+  return { ...variant, columns: [["count", dialect === "sqlite" ? "int" : "float"]], row: undefined, codecs: undefined, nonFinite: undefined, key: undefined, value: true, cardinality: "one", outer: { limit: true } };
 }
 
 /** The text before the semicolons and whitespace that end it, read back from its end once; the text itself where none of them is a semicolon. */
