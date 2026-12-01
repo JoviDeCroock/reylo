@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import { useState } from 'react';
 import { StarPill } from './star-pill';
 import { Wordmark } from './wordmark';
 import { VariadicMark } from './migrate-landing';
@@ -19,12 +19,12 @@ const LINKS: [label: string, href: string][] = [
   ['Blog', '/blog'],
 ];
 
-/** The bar at the top of the homepage, the blog's index and the Migrate landing: the wordmark, the links and the star pill with its note. */
-export function Nav({ stars, brand, links = LINKS }: { stars?: number; brand?: { href: string; label: string; mark: ReactNode }; links?: [label: string, href: string][] }) {
+/** The bar at the top of the homepage, the blog's index and the Migrate landing: the Reylo wordmark (always linking to `/`), the links and the star pill with its note. */
+export function Nav({ stars, links = LINKS }: { stars?: number; links?: [label: string, href: string][] }) {
   return (
     <nav className="ml-nav rh-nav">
-      <a className="ml-brand ml-wordmark" href={brand?.href ?? '/'} aria-label={brand?.label ?? 'Reylo'}>
-        {brand?.mark ?? <Wordmark />}
+      <a className="ml-brand ml-wordmark" href="/" aria-label="Reylo">
+        <Wordmark />
       </a>
       <div className="ml-links rh-links">
         {links.map(([label, href]) => (

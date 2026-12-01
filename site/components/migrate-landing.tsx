@@ -2,7 +2,6 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { CompareTable } from './compare-table';
 import { DATABASES, HOSTS, type Logo } from './host-logos';
 import { Install, Nav } from './home-chrome';
-import { MigrateWordmark } from './migrate-wordmark';
 import { VARIADIC_SQUARE, VARIADIC_SQUARES } from './variadic-mark';
 import { githubUrl, migrateCompareUrl, migrateDocsUrl } from '@/lib/layout.shared';
 
@@ -18,11 +17,9 @@ export function MigrateLanding({ stars, agentPrompt }: { stars?: number; agentPr
     <div className="ml rh">
       <Nav
         stars={stars}
-        brand={{ href: '/migrate', label: 'Reylo Migrate', mark: <MigrateWordmark /> }}
         links={[
           ['Docs', migrateDocsUrl],
           ['Comparison', migrateCompareUrl],
-          ['Reylo', '/'],
           ['Blog', '/blog'],
         ]}
       />

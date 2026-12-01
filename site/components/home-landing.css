@@ -1003,11 +1003,6 @@
     display: none;
   }
 
-  /* Reylo Migrate's wordmark is nearly twice as wide as Reylo's, so it is smaller there to leave room. */
-  .ml-wordmark svg[aria-label='Reylo Migrate'] {
-    height: 1.125rem;
-  }
-
   .rh-logos {
     padding: 0 1.25rem 3.5rem;
     gap: 1rem;
