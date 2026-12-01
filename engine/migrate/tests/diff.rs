@@ -469,7 +469,7 @@ async fn postgres_oracle_schemas() {
     if let Ok(only) = std::env::var("REYLO_CASE") {
         cases.retain(|p| p.file_name().is_some_and(|n| n.to_string_lossy().contains(&only)));
     }
-    let (mut failures, mut skipped, mut passed) = (Vec::new(), Vec::new(), 0);
+    let (mut failures, mut skipped, mut passed, mut unmade) = (Vec::new(), Vec::new(), 0, Vec::new());
     for (n, case) in cases.iter().enumerate() {
         let name = case.file_name().unwrap().to_string_lossy().into_owned();
         let (a, b, e) = (format!("odiff_{}_{n}_a", std::process::id()), format!("odiff_{}_{n}_b", std::process::id()), format!("odiff_{}_{n}_e", std::process::id()));
@@ -505,6 +505,14 @@ async fn postgres_oracle_schemas() {
                     }
                 }
                 let (mut only_a, mut only_b) = difference(&catalog(from).await.unwrap(), &catalog(to).await.unwrap());
+                // An index the plan says it can't make again is missing from the plan's side, and
+                // only it: one made by a cast since replaced, which it refuses rather than make
+                // another way.
+                for (id, why) in &plan.unmakeable {
+                    let made = format!(" INDEX {} ON ", reylo_migrate::sql::last_written(id.trim_start_matches("index ")));
+                    only_b.retain(|l| !(l.starts_with("index ") && l.contains(&made)));
+                    unmade.push(format!("{name}: {id}: {why}"));
+                }
                 let (pa, pb) = (unread(from).await, unread(to).await);
                 only_a.extend(pa.iter().filter(|l| !pb.contains(l)).cloned());
                 only_b.extend(pb.iter().filter(|l| !pa.contains(l)).cloned());
@@ -530,5 +538,6 @@ async fn postgres_oracle_schemas() {
     }
     admin.close().await;
     eprintln!("{passed} schemas planned both ways; {} could not be set up here:\n{}", skipped.len(), skipped.join("\n"));
+    eprintln!("{} indexes the plans can't make again:\n{}", unmade.len(), unmade.join("\n"));
     assert!(failures.is_empty(), "{} of {} schemas failed:\n\n{}", failures.len(), cases.len(), failures.join("\n\n"));
 }

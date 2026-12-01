@@ -12,6 +12,7 @@ keep_char.sql: at_most_one () -> { id: int4 }
 keep_own_literal.sql: at_most_one () -> { id: int4 }
 keep_varchar.sql: at_most_one () -> { id: int4 }
 literals.sql: many () -> { id: int4 } key (id)
+named_cast.sql: many () -> { id: int4 } key (id)
 named_column.sql: at_most_one () -> { id: int4 }
 named_expression.sql: many () -> { id: int4 } key (id)
 nested.sql: many () -> { id: int4 } key (id)
@@ -25,5 +26,7 @@ partial_loose.sql: many () -> { id: int4 } key (id)
 partial_range.sql: many () -> { id: int4 }
 partial_unmet.sql: many () -> { id: int4 } key (id)
 range_bound.sql: many () -> { id: int4 } key (id)
+replaced_cast.sql: many () -> { id: int4 } key (id)
 two_parts.sql: many () -> { id: int4 }
+whole_row.sql: many () -> { id: int4 } key (id)
 wrapped.sql: many () -> { id: int4 } key (id)

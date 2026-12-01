@@ -9452,6 +9452,11 @@ async fn settle(db: &mut Db, mut current: crate::diff::Schema, target: &Target, 
         let gone: Vec<String> = current.objects.keys().filter(|id| id.starts_with("column ") && !target.schema.objects.contains_key(*id)).cloned().collect();
         let dropped: std::collections::BTreeSet<String> = columns.drop.iter().filter_map(|w| resolve(&gone, w).ok()).flatten().collect();
         let mut plan = crate::diff::plan_with(&current, &target.schema, alterer.as_ref(), &stated, &dropped);
+        // What no statement can make again is refused whatever the flags say, before anything runs.
+        if !plan.unmakeable.is_empty() {
+            let problems = plan.unmakeable.iter().map(|(id, why)| Problem::new("unmakeable", format!("Reylo can't make {} again", described(id))).note(format!("{why}.")).note("Write the conversion in schema.sql as a call to the function it converts by, which no cast changes.")).collect();
+            return Ok(Err(problems));
+        }
         let lost = plan.losses.clone();
         let narrowing: Vec<(String, String)> = plan.narrowings.clone();
         let guessed: Vec<String> = plan.renames.iter().map(|r| r.0.clone()).collect();
@@ -12152,6 +12157,10 @@ async fn scoped_change(db: &mut Db, history: &mut Db, explaining: &[crate::diff:
     }
     let alterer = crate::diff::alterer(db).await.ok()?;
     let mut undo = crate::diff::plan(&current, &target, alterer.as_ref());
+    // An undo that can't make something again is no undo.
+    if !undo.unmakeable.is_empty() {
+        return None;
+    }
     style(db, &mut undo, &target).await.ok()?;
     let mut change = crate::diff::plan(&target, &current, alterer.as_ref());
     style(db, &mut change, &current).await.ok()?;
@@ -12313,7 +12322,9 @@ async fn dev_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, 
                 let pg_cron = shadows.before(lane, &statements.join(";\n")).await?;
                 let reached = run_to(shadows.db(lane), &statements, &[], &base).await;
                 shadows.after(lane, pg_cron, Ok(())).await??;
-                if let Ok(Ok(())) = reached {
+                // A shadow left without what the plan can't make again reads as this database
+                // doesn't: the migrations are tried no further there.
+                if let (Ok(Ok(())), true) = (reached, plan.unmakeable.is_empty()) {
                     runs = true;
                     for m in &pending {
                         if shadows.run(lane, m).await.is_err() {

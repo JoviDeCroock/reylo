@@ -120,6 +120,14 @@ pub struct Object {
     /// Objects it is made after that it doesn't depend on: a partitioned table's index, made after
     /// the partitions' indexes it attaches as it is made.
     pub after: BTreeSet<String>,
+    /// The casts of a user's its stored expressions may convert by, which it is made or changed
+    /// after where the plan makes them: the server reads an expression's `::` by the cast, while it
+    /// records only the cast's function, or nothing for a cast with inout or with no function.
+    /// Ordering alone: no change of a cast makes it again, as a dependency would.
+    pub casts: BTreeSet<String>,
+    /// Why no statement makes it again where a plan would make it, as an index made by a cast that
+    /// has since been replaced, whose `::` would now convert by the new one.
+    pub unmakeable: Option<String>,
 }
 
 /// Whether a grant an object is given as it is made, by what its `after` names (its owner's default
@@ -168,6 +176,12 @@ impl Schema {
 /// cannot be and is replaced.
 pub trait Alterer: Send {
     fn alter(&self, from: &Object, to: &Object) -> Option<Vec<String>>;
+    /// Whether changing `from` to `to` in place has the server read its stored expressions again
+    /// from their text, as a default set again does, where a cast may now read them another way.
+    fn reads_again(&self, from: &Object, to: &Object) -> bool {
+        let _ = (from, to);
+        true
+    }
     /// Statements that rename a column in place, keeping its rows.
     fn rename(&self, from: &Object, to: &Object) -> Option<Vec<String>> {
         let _ = (from, to);
@@ -434,6 +448,9 @@ pub struct Plan {
     /// it guesses. Each the old column's id, the new one's name, the old and new definitions, and
     /// what a rename's change of type would lose, where it loses something.
     pub pairs: Vec<(String, String, (String, String), Option<String>)>,
+    /// Objects it would make that no statement can make again, each the object's id and why: left
+    /// out of its statements, for a command to refuse.
+    pub unmakeable: Vec<(String, String)>,
 }
 
 /// A statement of a plan that commits the transaction and begins the next: what follows uses what
@@ -1640,10 +1657,10 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
                 // After what it depends on, and its owner, exist as the target has them; a created
                 // table waits for its inline columns' dependencies too, and an object on a column
                 // waits for what the column's type is (an enum changed in place).
-                let mut needs: BTreeSet<&String> = o.deps.iter().collect();
+                let mut needs: BTreeSet<&String> = o.deps.iter().chain(&o.casts).collect();
                 for d in &o.deps {
                     if let Some(c) = to.objects.get(d).filter(|c| c.kind == Some(Kind::Column)) {
-                        needs.extend(c.deps.iter());
+                        needs.extend(c.deps.iter().chain(&c.casts));
                     }
                 }
                 // A column a table is to take from another (a parent's), on a table the plan
@@ -1817,7 +1834,7 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
                 }
                 for c in to.objects.values() {
                     if c.inline && c.owner.as_deref() == Some(id.as_str()) && matches!(op, Op::Create(_)) && created_with_owner(&c.id) {
-                        needs.extend(c.deps.iter().filter(|d| *d != id));
+                        needs.extend(c.deps.iter().chain(&c.casts).filter(|d| *d != id));
                     }
                 }
                 for d in needs {
@@ -2195,6 +2212,15 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
             }
         }
     }
+    // What can't be made again, and why, where the op would make it: the object itself, changed in
+    // place or set again, or made, with each object made inside its owner's statement.
+    let refused = |id: &str, made: bool| -> Option<(String, String)> {
+        let read_again = made || from.objects.get(id).zip(to.objects.get(id)).is_none_or(|(a, b)| alterer.reads_again(a, b));
+        let own = to.objects.get(id).and_then(|o| o.unmakeable.clone()).filter(|_| read_again).map(|why| (id.to_string(), why));
+        own.or_else(|| {
+            made.then(|| to.objects.values().find(|c| c.inline && c.owner.as_deref() == Some(id) && created_with_owner(&c.id) && c.unmakeable.is_some())).flatten().map(|c| (c.id.clone(), c.unmakeable.clone().unwrap_or_default()))
+        })
+    };
     // What the order has written before each op, which a change written where it runs reads.
     let mut written = Written::default();
     for k in order {
@@ -2217,6 +2243,25 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
                     plan.losses.push(id.clone());
                 }
                 plan.statements.extend(o.drop.clone());
+            }
+            Op::Alter(id) if refused(id, false).is_some() => {
+                let (id, why) = refused(id, false).unwrap_or_default();
+                plan.statements.push(format!("-- {} can't be made again. {why}.", last_written(&id)));
+                plan.unmakeable.push((id, why));
+                continue;
+            }
+            // A default set again after a rewrite is read again from its text.
+            Op::Rehook(id) if refused(id, true).is_some() => {
+                let (id, why) = refused(id, true).unwrap_or_default();
+                plan.statements.push(format!("-- {} can't be made again. {why}.", last_written(&id)));
+                plan.unmakeable.push((id, why));
+                continue;
+            }
+            Op::Create(id) if refused(id, true).is_some() => {
+                let (id, why) = refused(id, true).unwrap_or_default();
+                plan.statements.push(format!("-- {} can't be made again. {why}.", last_written(&id)));
+                plan.unmakeable.push((id, why));
+                continue;
             }
             Op::Alter(id) => {
                 if let Some((old_id, _)) = renames.get(id).filter(|_| !followers.contains(id)) {

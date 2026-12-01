@@ -72,7 +72,38 @@ insert into two values (1, 'a', 'x'), (2, 'A', 'x');
 create table predicate (id int primary key, code char(4) not null, k text not null);
 create unique index on predicate ((k::ci_text)) where octet_length(nullif(code, 'x'::bpchar)) < 2;
 insert into predicate values (1, 'a', 'x'), (2, 'b', 'x');
--- A column may be named as an expression prints: it is that column, never the expression.
+-- A whole row prints as a column of the table's name, which the statement may give another table.
+create table t (id int primary key, email text not null);
+create function t_text(t) returns text language sql immutable as $$ select $1.email $$;
+create cast (t as text) with function t_text(t);
+create unique index on t (((t.*)::ci_text));
+create table u (id int primary key, email text not null);
+create function u_text(u) returns text language sql immutable as $$ select $1.email $$;
+create cast (u as text) with function u_text(u);
+insert into t values (1, 'a'), (2, 'b');
+insert into u values (1, 'a');
+-- A user's cast can be replaced by another under the index, which keeps the one it was made with.
+create type mood as enum ('a', 'b');
+create function mood_text(mood) returns text language sql immutable as $$ select case when $1 = 'a' then 'a' else 'b' end $$;
+create cast (mood as text) with function mood_text(mood);
+create table moods (id int primary key, m mood not null);
+create unique index on moods ((m::ci_text));
+insert into moods values (1, 'a'), (2, 'b');
+drop cast (mood as text);
+create function mood_z(mood) returns text language sql immutable as $$ select 'z'::text $$;
+create cast (mood as text) with function mood_z(mood);
+-- A column may be named as an expression prints: it is that column, never the expression, and its
+-- type is never an expression's.
+create type cc as (f text);
+create table named (id int primary key, x text not null, "(lower(x))" cc not null);
+create unique index on named ((lower(x)));
+create function cc_one(cc) returns text language sql immutable as $$ select $1.f $$;
+create cast (cc as text) with function cc_one(cc);
+create unique index on named (("(lower(x))"::ci_text));
+insert into named values (1, 'p', '(a)'), (2, 'q', '(b)');
+drop cast (cc as text);
+create function cc_z(cc) returns text language sql immutable as $$ select 'z'::text $$;
+create cast (cc as text) with function cc_z(cc);
 create table as_column (id int primary key, x text not null, "(lower(x))" text not null unique);
 insert into as_column values (1, 'A', 'p'), (2, 'a', 'q');
 -- A varchar or char column cast to the domain is a key too.
