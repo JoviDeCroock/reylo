@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { nativeBinary } from "../src/native.ts";
@@ -279,7 +280,8 @@ test("migrate(client) with no engine installed deploys the migrations of the dir
   writeFileSync(join(root, "reylo", "migrations", "init.sql"), "create table wrong (id int);\n");
   const db = await postgresDatabase("mclient_dir");
   const pg = createRequire(join(ROOT, "lab", "drivers", "package.json")).resolve("pg");
-  const app = `import pg from ${JSON.stringify(pg)};\nimport { migrate } from "reylo";\nconst pool = new pg.Pool({ connectionString: process.env.APP_URL });\nconsole.log(JSON.stringify(await migrate(pool)));\nawait pool.end();\n`;
+  // As a URL, which Node's import takes on Windows too, where an absolute path has a drive letter.
+  const app = `import pg from ${JSON.stringify(pathToFileURL(pg).href)};\nimport { migrate } from "reylo";\nconst pool = new pg.Pool({ connectionString: process.env.APP_URL });\nconsole.log(JSON.stringify(await migrate(pool)));\nawait pool.end();\n`;
   writeFileSync(join(root, "app.mjs"), app);
   try {
     const r = spawnSync(process.execPath, ["app.mjs"], { cwd: root, encoding: "utf8", env: { ...process.env, APP_URL: db.url, REYLO_ENGINE_PATH: join(root, "no-engine") } });
