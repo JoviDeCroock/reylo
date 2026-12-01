@@ -48,6 +48,8 @@ pub struct Embedded {
     pub files: Vec<(String, String)>,
     pub lock: Option<String>,
     pub schema: Option<String>,
+    /// Whether the lock's name before 0.8.0 is beside them, which every command refuses.
+    pub old_lock: bool,
 }
 
 impl Options {
@@ -124,7 +126,12 @@ async fn deploy_host(db: &mut Db, opts: &Options) -> Result<HostRun, Error> {
     let mut lines = Vec::new();
     let (code, held) = HOST_RUN
         .scope(Default::default(), async {
-            let code = deploy_on(db, opts, &mut |line: &str| lines.push(line.to_string())).await;
+            let mut log = |line: &str| lines.push(line.to_string());
+            // As the command refuses them before it connects.
+            let code = match refuse_lock_file(opts, &mut log) {
+                Some(code) => Ok(code),
+                None => deploy_on(db, opts, &mut log).await,
+            };
             (code, HOST_RUN.with(std::cell::RefCell::take))
         })
         .await;
@@ -143,7 +150,12 @@ async fn status_host(db: &mut Db, opts: &Options) -> Result<HostRun, Error> {
     let mut lines = Vec::new();
     let (code, held) = HOST_RUN
         .scope(Default::default(), async {
-            let code = status_on(db, opts, &mut |line: &str| lines.push(line.to_string())).await;
+            let mut log = |line: &str| lines.push(line.to_string());
+            // As the command refuses them before it connects.
+            let code = match refuse_lock_file(opts, &mut log) {
+                Some(code) => Ok(code),
+                None => status_on(db, opts, &mut log).await,
+            };
             (code, HOST_RUN.with(std::cell::RefCell::take))
         })
         .await;
@@ -227,6 +239,14 @@ async fn unlock(db: &mut Db) -> Result<(), Error> {
     }
 }
 
+/// Puts a session back from a host's run that stopped partway, which may have left it in a
+/// transaction and holding the run's lock: out of any transaction, without the lock.
+pub async fn release_on_host(db: &mut Db) -> Result<(), Error> {
+    // Outside a transaction, a rollback is only a warning.
+    let _ = db.exec("rollback").await;
+    unlock(db).await
+}
+
 pub type Log<'a> = &'a mut (dyn FnMut(&str) + Send);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -248,6 +268,8 @@ struct HistoryRow {
 }
 
 const INIT: &str = "init.sql";
+/// A migration's file name but `init.sql`. The timestamp's digits are Unicode's, as `\d` is: the
+/// run time's reader (src/embedded-module.ts) is held to it by tests/migration-text-cases.json.
 static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\d{14})_([a-z0-9_]+)\.sql$").expect("a valid pattern"));
 
 static COLOR: AtomicBool = AtomicBool::new(false);
@@ -366,10 +388,15 @@ pub fn read_migrations(dir: &Path) -> Result<(Vec<Migration>, Vec<String>), Erro
     let mut named = Vec::new();
     for entry in std::fs::read_dir(dir)?.filter_map(|e| e.ok()) {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let migration = name == INIT || NAME.is_match(&name);
+        let migration = is_migration(&name);
         named.push((name.clone(), if migration { Some(std::fs::read_to_string(dir.join(&name))?) } else { None }));
     }
     Ok(migrations_of(dir, named.into_iter()))
+}
+
+/// Whether a file of the migrations directory is a migration, by its name.
+pub(crate) fn is_migration(name: &str) -> bool {
+    name == INIT || NAME.is_match(name)
 }
 
 /// The migrations of `dir` from its files' names and texts (a text read for each file that is a
@@ -584,8 +611,12 @@ async fn ensure_history(db: &mut Db) -> Result<(), Error> {
             let _ = db.exec("rollback").await;
         }
         made?;
+    } else if d != Dialect::Postgres {
+        // On Postgres the table is there by now: made above, or found, its name read off it. A
+        // `create … if not exists` would only send the session a notice, which an app's own client
+        // may print.
+        db.exec(&history_ddl(d, &history)).await?;
     }
-    db.exec(&history_ddl(d, &history)).await?;
     if !has_fingerprint(db).await? {
         db.exec(&format!("alter table {history} add column fingerprint text")).await?;
     }
@@ -701,7 +732,7 @@ async fn lock(db: &mut Db, opts: &Options) -> Result<Option<std::fs::File>, Erro
             let ms = |name: &str| settings.iter().find(|r| r.text("name") == name).and_then(|r| r.text("setting").parse::<u64>().ok()).filter(|&v| v > 0);
             let limit = ["lock_timeout", "statement_timeout"].into_iter().filter_map(|name| ms(name).map(|v| (v, name))).min();
             let longest = std::time::Duration::from_millis(ms("idle_session_timeout").map_or(1000, |v| (v / 2).clamp(1, 1000)));
-            let started = std::time::Instant::now();
+            let started = crate::time::Instant::now();
             let mut pause = std::time::Duration::from_millis(50).min(longest);
             loop {
                 if db.rows("select pg_try_advisory_lock(hashtextextended('reylo_migrate', 0)) as ok").await?.first().is_some_and(|r| r.flag("ok")) {
@@ -716,7 +747,7 @@ async fn lock(db: &mut Db, opts: &Options) -> Result<Option<std::fs::File>, Erro
                     }
                     wait = wait.min(left);
                 }
-                tokio::time::sleep(wait).await;
+                db.sleep(wait).await?;
                 pause = (pause * 2).min(longest);
             }
         }
@@ -731,6 +762,15 @@ async fn lock(db: &mut Db, opts: &Options) -> Result<Option<std::fs::File>, Erro
             }
             Ok(None)
         }
+        // A WebAssembly build has no file to lock, nor a thread to wait on one: the app's own connection
+        // runs it, and two runs at once are held apart by SQLite's write lock and the history, as two
+        // on different machines are (above).
+        #[cfg(target_family = "wasm")]
+        Dialect::Sqlite => {
+            let _ = opts;
+            Ok(None)
+        }
+        #[cfg(not(target_family = "wasm"))]
         Dialect::Sqlite => {
             let canonical = if crate::libsql::is_url(&opts.url) {
                 crate::libsql::identity(&opts.url).to_ascii_lowercase()
@@ -958,7 +998,9 @@ async fn run_undone(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>) ->
             // A statement that gave up waiting for a lock changed nothing: the file runs again, after
             // a pause that grows, until the last try.
             Err(Ran::Waited(_)) if tries < LOCK_TRIES => {
-                tokio::time::sleep(std::time::Duration::from_secs(LOCK_PAUSES[(tries - 1).min(LOCK_PAUSES.len() - 1)])).await;
+                if let Err(error) = db.sleep(std::time::Duration::from_secs(LOCK_PAUSES[(tries - 1).min(LOCK_PAUSES.len() - 1)])).await {
+                    return Err(Failure { error, undone, breach: None });
+                }
                 tries += 1;
             }
             Err(Ran::Waited(e)) => return Err(Failure { error: Error::new(format!("{}: {e}, {LOCK_TRIES} times over {} seconds{}", m.name, LOCK_PAUSES.iter().take(LOCK_TRIES - 1).sum::<u64>(), holders(db).await)), undone, breach: None }),
@@ -998,22 +1040,19 @@ async fn holders(db: &mut Db) -> String {
 /// Sets how long the session's statements wait for a lock: a transaction's own on Postgres
 /// (`set local`, which its commit or rollback ends), the session's on MySQL until `reset_lock_wait`.
 async fn limit_lock_wait(db: &mut Db) -> Result<(), Error> {
-    match db {
-        #[cfg(feature = "cli")]
-        Db::Postgres(..) => db.exec(&format!("set local lock_timeout = '{LOCK_TIMEOUT_MS}ms'")).await,
+    match db.dialect() {
+        Dialect::Postgres => db.exec(&format!("set local lock_timeout = '{LOCK_TIMEOUT_MS}ms'")).await,
         // MySQL counts whole seconds, at least one.
-        #[cfg(feature = "cli")]
-        Db::Mysql(_) => db.exec("set session lock_wait_timeout = 1").await,
-        _ => Ok(()),
+        Dialect::Mysql => db.exec("set session lock_wait_timeout = 1").await,
+        Dialect::Sqlite => Ok(()),
     }
 }
 
 async fn reset_lock_wait(db: &mut Db) -> Result<(), Error> {
-    match db {
-        #[cfg(feature = "cli")]
+    match db.dialect() {
         // The server's own value, which `= default` would set: Vitess (PlanetScale's MySQL) refuses
         // that ("unsupported: DEFAULT for @@lock_wait_timeout"), and takes a number.
-        Db::Mysql(_) => {
+        Dialect::Mysql => {
             let rows = db.rows("select @@global.lock_wait_timeout").await?;
             let seconds = rows.first().and_then(|r| r.first()).and_then(|v| v.parse::<u64>().ok()).ok_or_else(|| Error::new("cannot read the server's lock_wait_timeout".into()))?;
             db.exec(&format!("set session lock_wait_timeout = {seconds}")).await
@@ -2629,15 +2668,18 @@ fn lock_problems(opts: &Options, files: &[Migration]) -> Vec<Problem> {
 }
 
 /// The lock under its name before 0.8.0, beside the lock or in its place: never read, and refused by
-/// every command that reads or writes the lock. A build holds no such file: `reylo::migrate!()`
-/// refuses it when it compiles.
+/// every command that reads or writes the lock, the files a build holds included.
 fn old_lock(opts: &Options) -> Option<Problem> {
     let old = opts.lock.with_file_name(lock::OLD_LOCK);
-    if opts.embedded.is_some() || !old.exists() {
+    let (there, locked) = match &opts.embedded {
+        Some(e) => (e.old_lock, e.lock.is_some()),
+        None => (old.exists(), opts.lock.exists()),
+    };
+    if !there {
         return None;
     }
     let (was, is) = (shown(&old), shown(&opts.lock));
-    Some(if opts.lock.exists() {
+    Some(if locked {
         Problem::new("lock-old-name", format!("Both {was} and {is} are here"))
             .note(format!("{is} is the lock, and {was} its name before 0.8.0, which nothing reads."))
             .fix(format!("Keep {is} and delete {was}"), &[&format!("git rm {was}")])
@@ -4345,7 +4387,7 @@ async fn deploy_on(db: &mut Db, opts: &Options, log: Log<'_>) -> Result<i32, Err
     let mut code = 0;
     let mut applied: Vec<serde_json::Value> = Vec::new();
     for m in &plan.pending {
-        let at = std::time::Instant::now();
+        let at = crate::time::Instant::now();
         match runs.run(db, m).await {
             Ok(()) => {
                 let ms = at.elapsed().as_millis();
@@ -9410,6 +9452,11 @@ async fn settle(db: &mut Db, mut current: crate::diff::Schema, target: &Target, 
         let gone: Vec<String> = current.objects.keys().filter(|id| id.starts_with("column ") && !target.schema.objects.contains_key(*id)).cloned().collect();
         let dropped: std::collections::BTreeSet<String> = columns.drop.iter().filter_map(|w| resolve(&gone, w).ok()).flatten().collect();
         let mut plan = crate::diff::plan_with(&current, &target.schema, alterer.as_ref(), &stated, &dropped);
+        // What no statement can make again is refused whatever the flags say, before anything runs.
+        if !plan.unmakeable.is_empty() {
+            let problems = plan.unmakeable.iter().map(|(id, why)| Problem::new("unmakeable", format!("Reylo can't make {} again", described(id))).note(format!("{why}.")).note("Write the conversion in schema.sql as a call to the function it converts by, which no cast changes.")).collect();
+            return Ok(Err(problems));
+        }
         let lost = plan.losses.clone();
         let narrowing: Vec<(String, String)> = plan.narrowings.clone();
         let guessed: Vec<String> = plan.renames.iter().map(|r| r.0.clone()).collect();
@@ -12110,6 +12157,10 @@ async fn scoped_change(db: &mut Db, history: &mut Db, explaining: &[crate::diff:
     }
     let alterer = crate::diff::alterer(db).await.ok()?;
     let mut undo = crate::diff::plan(&current, &target, alterer.as_ref());
+    // An undo that can't make something again is no undo.
+    if !undo.unmakeable.is_empty() {
+        return None;
+    }
     style(db, &mut undo, &target).await.ok()?;
     let mut change = crate::diff::plan(&target, &current, alterer.as_ref());
     style(db, &mut change, &current).await.ok()?;
@@ -12271,7 +12322,9 @@ async fn dev_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, 
                 let pg_cron = shadows.before(lane, &statements.join(";\n")).await?;
                 let reached = run_to(shadows.db(lane), &statements, &[], &base).await;
                 shadows.after(lane, pg_cron, Ok(())).await??;
-                if let Ok(Ok(())) = reached {
+                // A shadow left without what the plan can't make again reads as this database
+                // doesn't: the migrations are tried no further there.
+                if let (Ok(Ok(())), true) = (reached, plan.unmakeable.is_empty()) {
                     runs = true;
                     for m in &pending {
                         if shadows.run(lane, m).await.is_err() {
@@ -12856,6 +12909,14 @@ mod tests {
     }
 
     #[test]
+    fn a_name_is_a_migrations_as_the_shared_cases_say() {
+        for c in crate::lock::tests::shared_cases()["names"].as_array().unwrap() {
+            let name = c["name"].as_str().unwrap();
+            assert_eq!(super::is_migration(name), c["migration"].as_bool().unwrap(), "{name}");
+        }
+    }
+
+    #[test]
     fn line_endings_and_trailing_spacing_read_as_the_shared_cases_say() {
         for c in crate::lock::tests::shared_cases()["normalized"].as_array().unwrap() {
             assert_eq!(super::normalized(c["sql"].as_str().unwrap()), c["normalized"].as_str().unwrap(), "{c}");
@@ -13078,6 +13139,30 @@ mod tests {
     fn a_mysql_duplicate_names_the_last_key_its_message_gives() {
         let b = crate::db::mysql_breach(1062, "Duplicate entry 'x' for key 'y' for key 'users.email'").unwrap();
         assert_eq!((b.table.as_str(), b.name.as_str()), ("users", "email"));
+        // As Vitess (PlanetScale's MySQL) gives it, with the statement after the server's own message.
+        let b = crate::db::mysql_breach(1062, "Duplicate entry 'x' for key 'users.email' (errno 1062) (sqlstate 23000) (CallerID: planetscale-admin): Sql: \"alter table users add unique key email (email)\", BindVars: {}").unwrap();
+        assert_eq!((b.table.as_str(), b.name.as_str()), ("users", "email"));
+        // A duplicated value that holds those words is MySQL's own.
+        let b = crate::db::mysql_breach(1062, "Duplicate entry 'connection (errno 111)' for key 'users.email'").unwrap();
+        assert_eq!((b.table.as_str(), b.name.as_str()), ("users", "email"));
+        let b = crate::db::mysql_breach(1062, "Duplicate entry 'value (errno example)' for key 'users.email' (errno 1062) (sqlstate 23000) (CallerID: planetscale-admin): Sql: \"alter table users add unique key email (email)\", BindVars: {}").unwrap();
+        assert_eq!((b.table.as_str(), b.name.as_str()), ("users", "email"));
+        // A value that holds Vitess's own trailer, quote and all, and the words of the message.
+        // A key's name may hold a quote too.
+        let b = crate::db::mysql_breach(1062, "Duplicate entry 'x' for key 'users.o'brien'").unwrap();
+        assert_eq!((b.table.as_str(), b.name.as_str()), ("users", "o'brien"));
+        let b = crate::db::mysql_breach(1062, "Duplicate entry 'x' for key 'users.o'brien' (errno 1062) (sqlstate 23000) (CallerID: planetscale-admin): Sql: \"…\", BindVars: {}").unwrap();
+        assert_eq!((b.table.as_str(), b.name.as_str()), ("users", "o'brien"));
+        // A statement Vitess echoes that holds the trailer's words itself.
+        let b = crate::db::mysql_breach(1062, "Duplicate entry 'x' for key 'users.email' (errno 1062) (sqlstate 23000) (CallerID: planetscale-admin): Sql: \"alter table users add unique key email (email) comment 'Replaces ''email_old'' (errno 1062) (sqlstate 23000)'\", BindVars: {}").unwrap();
+        assert_eq!((b.table.as_str(), b.name.as_str()), ("users", "email"));
+        for value in ["log' (errno 1062) (sqlstate 23000)", "a' for key 'b"] {
+            let own = format!("Duplicate entry '{value}' for key 'users.email'");
+            for message in [own.clone(), format!("{own} (errno 1062) (sqlstate 23000) (CallerID: planetscale-admin): Sql: \"alter table users add unique key email (email)\", BindVars: {{}}")] {
+                let b = crate::db::mysql_breach(1062, &message).unwrap();
+                assert_eq!((b.table.as_str(), b.name.as_str()), ("users", "email"), "{message}");
+            }
+        }
         let b = crate::db::mysql_breach(3819, "Check constraint 'people_mood' is violated.").unwrap();
         assert_eq!(b.name, "people_mood");
     }

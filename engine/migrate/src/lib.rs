@@ -45,7 +45,7 @@ pub mod turso;
 
 #[cfg(feature = "cli")]
 pub use commands::{create, db_introspect, db_push, db_push_watch, db_reset, db_wipe, deploy, dev, dry_run, dry_run_then, history_pull, history_push, init, lock_from_history, run_sql, status, Choices, Push};
-pub use commands::{deploy_on_host, status_on_host, Embedded, Options};
+pub use commands::{deploy_on_host, release_on_host, status_on_host, Embedded, Options};
 
 /// What went wrong, as a sentence for the person running the command, with the database's own code
 /// for it where the database gave one: Postgres's SQLSTATE or MySQL's error number. A reader decides
@@ -54,11 +54,23 @@ pub use commands::{deploy_on_host, status_on_host, Embedded, Options};
 pub struct Error {
     pub message: String,
     pub code: Option<String>,
+    /// What a Postgres error names, by its own fields, where it named any.
+    pub fields: Option<Box<Fields>>,
+}
+
+/// The objects a Postgres error names, as the server gave them: by these the run tells which
+/// constraint a row broke, on a client of its own or a host's alike.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Fields {
+    pub constraint: Option<String>,
+    pub schema: Option<String>,
+    pub table: Option<String>,
+    pub column: Option<String>,
 }
 
 impl Error {
     pub fn new(message: String) -> Error {
-        Error { message, code: None }
+        Error { message, code: None, fields: None }
     }
 
     /// Whether the database gave up waiting for another session's lock: Postgres's

@@ -28,7 +28,7 @@ export const DIAGNOSTIC = {
   noDatabase: 4,
   /** The database cannot be reached, or its schema cannot be read (src/analyze.ts). */
   unreachable: 5,
-  /** The database refused the statement, at the place its error names, or an app's own SQLite driver did (each database's engine; src/analyze.ts). */
+  /** The database refused the statement, at the place its error names, or an app's own SQLite driver did, or the engine did where the result would depend on the connection's collation (each database's engine; engine/mysql/src/mysql_json_collation.rs; src/analyze.ts). */
   refused: 6,
   /** The content mapper has no project for the file (src/mapper-server.ts). */
   noProject: 9,
@@ -82,7 +82,7 @@ export type Analysis = {
   ordered?: true;
   /** For a statement the engine read as a query, what about it a query written around it would undo or could not take: an ORDER BY at its outermost level, a LIMIT, OFFSET or FETCH there, a locking clause, a WITH that writes. Absent for any other statement (engine/core/src/api.rs). */
   outer?: { order?: true; limit?: true; lock?: true; writes?: true; end?: number };
-  /** `inserted`: text the engine added that the statement as written does not hold, as `[original offset, start, end]` (the collation MySQL's own text needs). */
+  /** `inserted`: text the engine added that the statement as written does not hold, as `[original offset, start, end]` (the space written between a name and the placeholder right after it). */
   rewritten: { sql: string; order: string[]; spans: [number, number, number, number][]; inserted?: [number, number, number][] };
   /** How the MySQL session the statement was read on reads strings and double quotes, by its `sql_mode`, where another mode would read the statement otherwise: its placeholders hold only for a session that reads it so. Absent where every mode reads it alike (engine/core/src/api.rs). */
   sqlMode?: SqlMode;

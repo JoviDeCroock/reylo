@@ -168,10 +168,16 @@ jobs:
       - run: engine/build.sh --prepare
       - run: cargo build --release --locked -p reylo-cli
       - run: target/release/reylo --version
+      # Reylo Migrate's deploy as WebAssembly, which `migrate(client)` runs (REYLO_MIGRATE_WASM).
+      - name: Build the deploy's WebAssembly module
+        run: |
+          .github/scripts/build-migrate-wasm.sh target/release/reylo_migrate_wasm.wasm
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: reylo-test-linux-x64
-          path: target/release/reylo
+          path: |
+            target/release/reylo
+            target/release/reylo_migrate_wasm.wasm
           if-no-files-found: error
           retention-days: 3
       - if: always()
@@ -264,6 +270,7 @@ jobs:
           chmod +x "$RUNNER_TEMP/engine/reylo"
           "$RUNNER_TEMP/engine/reylo" --version
           echo "REYLO_ENGINE_PATH=$RUNNER_TEMP/engine/reylo" >> "$GITHUB_ENV"
+          echo "REYLO_MIGRATE_WASM=$RUNNER_TEMP/engine/reylo_migrate_wasm.wasm" >> "$GITHUB_ENV"
       - run: nub install --frozen-lockfile
       # The docs site's toolchain, which builds reylo play's page into the reylo package.
       - run: nub install --frozen-lockfile
@@ -786,6 +793,7 @@ jobs:
         run: |
           chmod +x "$RUNNER_TEMP/engine/reylo"
           echo "REYLO_ENGINE_PATH=$RUNNER_TEMP/engine/reylo" >> "$GITHUB_ENV"
+          echo "REYLO_MIGRATE_WASM=$RUNNER_TEMP/engine/reylo_migrate_wasm.wasm" >> "$GITHUB_ENV"
       - run: nub install --frozen-lockfile
       - run: nub install --frozen-lockfile
         working-directory: site

@@ -560,7 +560,18 @@ MySQL has no `::` casts, so Reylo turns `:p::type` into MySQL's `CAST`. It also 
 
 The check rejects an integer out of range, a decimal with too many digits, and a date that doesn't exist.
 
-A `json_table` text column takes your database's collation. MySQL would give it the connection's, and comparing it with a column would fail with "Illegal mix of collations". A type that names its own `collate` is left as you wrote it. Prefer `::text` over `cast(… as char)`, which takes the connection's collation.
+A `json_table` text column takes the connection's collation, and each driver sets its own. Unless a statement only returns, inserts or counts its values, or puts them in JSON, name its collation:
+
+```sql
+select u.id from users u
+join json_table(:names::json, '$[*]' columns (
+  name varchar(40) collate utf8mb4_0900_ai_ci path '$'
+)) as j on j.name = u.name
+```
+
+Without one, the type check refuses the statement. An `enum` or `set` column always names one, since its labels are matched in that collation.
+
+A `cast(… as char)` takes the connection's collation too. Prefer `::text`, which takes the column's.
 
 ## Database errors
 
@@ -768,6 +779,7 @@ What Reylo can't type on MySQL, and what to do instead:
 | A `rows(…)` or `row(…)` member whose name holds a backslash or a double quote, which MySQL would read from another key in some `sql_mode`s: it's an error | Rename the member, and for an insert its column |
 | A query Reylo's parser can't read | None: it keeps MySQL's types, every column can be null, it returns `Row[]`, and its JSON is `Json` |
 | A query MySQL reads otherwise than Reylo's parser, by its `sql_mode` (`count (x)` without `IGNORE_SPACE`, `not` under `HIGH_NOT_PRECEDENCE`) or by a `SET_VAR` hint | None: Reylo keeps MySQL's types, every column can be null, and it has no row counts or JSON shapes |
+| A `rows(…)` or `row(…)` text member read in a non-`utf8mb4` database uses that database's charset. Characters outside it raise an error | Name the charset in the member's type: `b text character set utf8mb4` |
 | A `/*! … */` comment, which MySQL runs as SQL, so it's an error | Write it as plain SQL |
 | `with … insert`, which MySQL 8.4 rejects | Put the `with` after `insert into … (…)`, as in [Bulk inserts](/docs/inference#bulk-inserts) |
 | A chain of more than 2,000 operators, as in `a or b or …` or `union all`, or a query nested past 200 levels | None: Reylo falls back to MySQL's own types, every column can be null, and any number of rows. The query's hover says why |

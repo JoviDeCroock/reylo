@@ -71,6 +71,7 @@ export function HomeLanding({ stars, agentPrompt }: { stars?: number; agentPromp
         <Nav stars={stars} />
         <Hero agentPrompt={agentPrompt} />
         <Logos />
+        <Pillars />
         <section id="reylo" className="rh-part">
           <PartHead chip="Inference engine" title="Import SQL into TypeScript, fully typed">
             Reylo infers type information from SQL queries, against a live database.
@@ -360,6 +361,66 @@ function Hero({ agentPrompt }: { agentPrompt?: string }) {
 }
 
 /**
+ * Two half-width pillar cards directly under the hero so visitors see both parts of the toolkit
+ * immediately: Reylo (scrolls down to `#reylo`) and Reylo Migrate (opens `/migrate`).
+ */
+function Pillars() {
+  return (
+    <section className="rh-pillars" aria-label="Reylo tools">
+      <a className="rh-pillar" href="#reylo">
+        <span className="rh-pillar-chip">Inference engine</span>
+        <h2 className="rh-pillar-title">Reylo</h2>
+        <p className="rh-pillar-body">
+          Import <code>.sql</code> files into TypeScript with types inferred from your live database. Postgres, MySQL, SQLite, and ClickHouse (preview).
+        </p>
+        <pre className="rh-pillar-code" aria-hidden="true">
+          <span className="rh-pillar-line">
+            <span className="rh-pk-kw">import</span> getAuthor <span className="rh-pk-kw">from</span> <span className="rh-pk-str">&quot;./get_author.sql&quot;</span>;
+          </span>
+          <span className="rh-pillar-line">
+            <span className="rh-pk-kw">const</span> author = <span className="rh-pk-kw">await</span> getAuthor.<span className="rh-pk-fn">run</span>(db, {'{'} id: 1 {'}'});
+          </span>
+          <span className="rh-pillar-line rh-pk-mu">
+            {'// ^? { id: number; name: string; post_count: number } | null'}
+          </span>
+        </pre>
+        <span className="rh-pillar-cta">
+          Explore query typing
+          <svg className="rh-pillar-arrow rh-pillar-arrow-down" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M8 2.5v11M3.5 9 8 13.5 12.5 9" />
+          </svg>
+        </span>
+      </a>
+
+      <a className="rh-pillar" href="/migrate">
+        <span className="rh-pillar-chip">Migration engine</span>
+        <h2 className="rh-pillar-title">Reylo Migrate</h2>
+        <p className="rh-pillar-body">
+          Model your schema in <code>schema.sql</code> and generate editable SQL migrations checked on shadow databases. Postgres, MySQL, and SQLite.
+        </p>
+        <pre className="rh-pillar-code" aria-hidden="true">
+          <span className="rh-pillar-line">
+            <span className="rh-pk-mu">$</span> reylo migrate new add_bio
+          </span>
+          <span className="rh-pillar-line">
+            <span className="rh-pk-ok">✓</span> Wrote reylo/migrations/20261104_add_bio.sql
+          </span>
+          <span className="rh-pillar-line">
+            <span className="rh-pk-ok">✓</span> Applied 1 migration · reylo.lock updated
+          </span>
+        </pre>
+        <span className="rh-pillar-cta">
+          Explore Reylo Migrate
+          <svg className="rh-pillar-arrow" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M2.5 8h11M9 3.5 13.5 8 9 12.5" />
+          </svg>
+        </span>
+      </a>
+    </section>
+  );
+}
+
+/**
  * The head of a tool's part of the page, centred, with room above and below it to mark a new part:
  * a chip naming what the tool is, its headline and a sentence.
  */
@@ -601,25 +662,36 @@ function Drivers() {
 
 /* ── The parts between sections, the call to action and the foot ────────── */
 
-/** Under the hero, the databases and hosts Reylo works with: databases on the first row, hosts on the second (2×4 grid on phones). */
+/** The databases and hosts in two even desktop rows (6 + 5); on phones, CSS collapses them into a 3-up database row over a 2×4 host grid. */
+const LOGOS = [
+  ...DATABASES.map((logo) => ({ logo, kind: 'db' as const })),
+  ...HOSTS.map((logo) => ({ logo, kind: 'host' as const })),
+];
+const LOGO_ROWS = [LOGOS.slice(0, Math.ceil(LOGOS.length / 2)), LOGOS.slice(Math.ceil(LOGOS.length / 2))];
+
+/** Under the hero, the databases and hosts Reylo works with, under a small title that says so. */
 function Logos() {
-  const renderLogo = (t: (typeof DATABASES)[number]) => (
-    <span key={t.name} title={t.name}>
-      <svg viewBox={t.viewBox} fill="currentColor" aria-hidden="true">
-        {t.paths.map((d) => (
-          <path key={d} d={d} />
-        ))}
-      </svg>
-      {t.name.replace(/ and Aurora$/, '')}
-    </span>
-  );
   return (
     <section className="rh-logos" aria-labelledby="rh-works-with">
       <h2 id="rh-works-with" className="rh-logos-title">
         Works with
       </h2>
-      <div className="rh-logos-row rh-logos-dbs">{DATABASES.map(renderLogo)}</div>
-      <div className="rh-logos-row rh-logos-hosts">{HOSTS.map(renderLogo)}</div>
+      <div className="rh-logos-rows">
+        {LOGO_ROWS.map((row, i) => (
+          <div key={i} className="rh-logos-row">
+            {row.map(({ logo: t, kind }) => (
+              <span key={t.name} className={kind === 'db' ? 'rh-logo-db' : 'rh-logo-host'} title={t.name}>
+                <svg viewBox={t.viewBox} fill="currentColor" aria-hidden="true">
+                  {t.paths.map((d) => (
+                    <path key={d} d={d} />
+                  ))}
+                </svg>
+                {t.name.replace(/ and Aurora$/, '')}
+              </span>
+            ))}
+          </div>
+        ))}
+      </div>
     </section>
   );
 }

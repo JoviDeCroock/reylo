@@ -57,7 +57,8 @@ test("reylo/vite fills reylo's migrations placeholder with the project's, and ke
   const load = (id: string) => plugin.load.handler.call({ addWatchFile: (f: string) => watched.push(f) }, id) as Promise<{ code: string } | null>;
   for (const id of [placeholder, `${placeholder}?v=1a2b3c`]) {
     assert.ok(plugin.load.filter.id.test(id), id);
-    assert.equal((await load(id))?.code, `export const embedded = [{"name":"init.sql","sql":"create table users (id integer primary key);\\n"}];\n`);
+    // The locked migrations, for a Durable Object, and the files as they are, which `migrate(client)` hands the deploy.
+    assert.equal((await load(id))?.code, `export const embedded = [{"name":"init.sql","sql":"create table users (id integer primary key);\\n"}];\nexport const files = {"files":[["init.sql","create table users (id integer primary key);\\n"]]};\n`);
   }
   assert.ok(watched.includes(join(root, "reylo", "migrations", "init.sql")));
   // A project's own file by that name is the project's.

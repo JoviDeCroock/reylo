@@ -38,6 +38,7 @@ jobs:
         run: |
           .github/scripts/build-binary.sh win32-x64 "$RUNNER_TEMP/engines"
           echo "REYLO_ENGINE_PATH=$RUNNER_TEMP/engines/engine-win32-x64/reylo.exe" >> "$GITHUB_ENV"
+          echo "REYLO_MIGRATE_WASM=$RUNNER_TEMP/engines/engine-win32-x64/reylo_migrate_wasm.wasm" >> "$GITHUB_ENV"
       - run: nub install --frozen-lockfile
       - run: nub install --frozen-lockfile
         working-directory: site

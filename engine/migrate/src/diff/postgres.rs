@@ -283,6 +283,8 @@ async fn read_in(db: &mut Db, platform: Option<&[String]>) -> Result<Schema, Err
 async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema, Error> {
     let mut s = Schema::default();
     let mut ids = Ids::default();
+    // Each cast of a user's, with its source type's oid.
+    let mut cast_sources: Vec<(String, u32)> = Vec::new();
     // Reading the platform's schemas, what is in one of them is read whoever owns it, and nothing
     // in no schema (an extension, a cast, a publication, an event trigger, a foreign server) is.
     let named = platform.map(|list| format!("array[{}]::name[]", list.iter().map(|n| literal(n)).collect::<Vec<_>>().join(", ")));
@@ -1924,7 +1926,7 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
     let user_casts = crate::catalog::user_cast(db, "c").await;
     for r in db
         .rows(&format!(
-            "select c.oid, format_type(c.castsource, null) as src, format_type(c.casttarget, null) as tgt, case when c.castfunc <> 0 then format('%s', c.castfunc::regprocedure) end as func,
+            "select c.oid, c.castsource, format_type(c.castsource, null) as src, format_type(c.casttarget, null) as tgt, case when c.castfunc <> 0 then format('%s', c.castfunc::regprocedure) end as func,
               c.castcontext as context, c.castmethod as method
             from pg_cast c where {} and {} and not {} and {}",
             user_casts,
@@ -1937,6 +1939,7 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
         let head = format!("({} as {})", r.text("src"), r.text("tgt"));
         let id = format!("cast {head}");
         ids.casts.insert(oid(&r, "oid"), id.clone());
+        cast_sources.push((id.clone(), oid(&r, "castsource")));
         let how = match (r.text("method"), r.get("func")) {
             ("f", Some(f)) => format!("with function {f}"),
             ("i", _) => "with inout".to_string(),
@@ -2396,6 +2399,112 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
                     o.deps.insert(to);
                 }
             }
+        }
+    }
+    // Each conversion a stored expression makes by a function of a user's, read from the expression's
+    // own tree, a `FuncExpr` whose form is a cast's, where the server records a dependency on the
+    // function: its printed text can't tell a cast from a call. Where a cast now converts that way,
+    // the expression converts by that cast, and is made after it; where none does, the cast it was
+    // made with has been replaced or dropped since, and its `::`, as the server prints it, would now
+    // convert by another, or by none, so it can't be made again.
+    let mut by_cast: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    if !db.is_dsql() {
+        for r in db
+            .rows(
+                r"select distinct format('%s', d.classid::regclass) as cls, d.objid, d.objsubid, format('%s', f.oid::regprocedure) as func, format_type(f.proargtypes[0], null) as src, format_type(m[1]::oid, null) as tgt,
+                  (select string_agg(c.oid::text, ',') from pg_cast c where c.castfunc = f.oid and c.casttarget = m[1]::oid) as casts,
+                  (select format('%s', c.castfunc::regprocedure) from pg_cast c where c.castsource = f.proargtypes[0] and c.casttarget = m[1]::oid and c.castfunc <> 0) as now
+                from pg_depend d join pg_proc f on d.refclassid = 'pg_proc'::regclass and f.oid = d.refobjid
+                cross join lateral regexp_matches(coalesce(case d.classid
+                    when 'pg_class'::regclass then (select coalesce(i.indexprs::text, '') || ' ' || coalesce(i.indpred::text, '') from pg_index i where i.indexrelid = d.objid)
+                    when 'pg_rewrite'::regclass then (select w.ev_action::text || ' ' || coalesce(w.ev_qual::text, '') from pg_rewrite w where w.oid = d.objid)
+                    when 'pg_attrdef'::regclass then (select a.adbin::text from pg_attrdef a where a.oid = d.objid)
+                    when 'pg_constraint'::regclass then (select k.conbin::text from pg_constraint k where k.oid = d.objid)
+                    when 'pg_policy'::regclass then (select coalesce(p.polqual::text, '') || ' ' || coalesce(p.polwithcheck::text, '') from pg_policy p where p.oid = d.objid)
+                    when 'pg_trigger'::regclass then (select t.tgqual::text from pg_trigger t where t.oid = d.objid)
+                    when 'pg_proc'::regclass then (select coalesce(g.prosqlbody::text, '') || ' ' || coalesce(g.proargdefaults::text, '') from pg_proc g where g.oid = d.objid)
+                    when 'pg_statistic_ext'::regclass then (select x.stxexprs::text from pg_statistic_ext x where x.oid = d.objid)
+                  end, ''), '\{FUNCEXPR :funcid ' || f.oid || ' :funcresulttype (\d+) [^{]*?:funcformat [12] ', 'g') m
+                where d.deptype = 'n' and d.objid >= 16384 and f.oid >= 16384",
+            )
+            .await?
+        {
+            let Some(id) = ids.of(r.text("cls"), oid(&r, "objid"), r.text("objsubid").parse().unwrap_or(0)) else { continue };
+            // One function may convert from several sources to one target, each a cast of its own, and
+            // an extension's cast is the extension's: every one there is stands for the conversion.
+            match r.get("casts") {
+                Some(casts) => {
+                    let made = casts.split(',').filter_map(|c| ids.of("pg_cast", c.parse().unwrap_or(0), 0));
+                    by_cast.entry(id).or_default().extend(made);
+                }
+                None => {
+                    let now = match r.get("now") {
+                        Some(now) => format!("which the cast between them has replaced with {now}"),
+                        None => "which no cast uses now".to_string(),
+                    };
+                    let why = format!("It converts {} to {} by {}, {now}, so made again it would convert another way", r.text("src"), r.text("tgt"), r.text("func"));
+                    if let Some(o) = s.objects.get_mut(&id) {
+                        o.unmakeable.get_or_insert(why);
+                    }
+                }
+            }
+        }
+    }
+    // What may convert by a cast of a user's is made after it ([`Object::casts`]): an expression that
+    // converts by it, as its tree shows, and, by a guess, an expression, column or function that holds
+    // a value of the cast's source type (it depends on the type, or on a column of it), as a cast
+    // with inout or no function leaves no record, nor does a function whose body is a string. Each
+    // guess is taken only where it closes no circle with the records and the edges taken before it,
+    // the conversions the trees show first, so that a guess never pushes out an edge a conversion
+    // needs, nor reverses an order the records give (a cast's function that calls a function of its
+    // source type).
+    // A source of an array type is known by its id once array types have theirs, above.
+    let cast_from: BTreeMap<String, String> = cast_sources.iter().filter_map(|(c, source)| ids.types.get(source).map(|t| (c.clone(), t.clone()))).collect();
+    let holds = |o: &Object| -> BTreeSet<String> {
+        let mut types: BTreeSet<String> = o.deps.clone();
+        for d in &o.deps {
+            if let Some(c) = s.objects.get(d).filter(|c| c.kind == Some(Kind::Column)) {
+                types.extend(c.deps.iter().cloned());
+            }
+        }
+        types
+    };
+    let mut edges: Vec<(String, String)> = by_cast.iter().flat_map(|(o, cs)| cs.iter().map(move |c| (o.clone(), c.clone()))).collect();
+    for o in s.objects.values() {
+        if matches!(o.kind, Some(Kind::Index | Kind::View | Kind::Constraint | Kind::Column | Kind::ColumnSetting | Kind::Policy | Kind::Trigger | Kind::Rule | Kind::Statistics | Kind::Function)) {
+            let held = holds(o);
+            edges.extend(cast_from.iter().filter(|(c, source)| **c != o.id && held.contains(*source)).map(|(c, _)| (o.id.clone(), c.clone())));
+        }
+    }
+    let reaches = |casts: &BTreeMap<String, BTreeSet<String>>, from: &str, to: &str| -> bool {
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        let mut next: Vec<&str> = vec![from];
+        while let Some(at) = next.pop() {
+            if at == to {
+                return true;
+            }
+            if !seen.insert(at) {
+                continue;
+            }
+            if let Some(o) = s.objects.get(at) {
+                next.extend(o.deps.iter().map(String::as_str));
+                if o.inline {
+                    next.extend(o.owner.as_deref());
+                }
+            }
+            next.extend(casts.get(at).into_iter().flatten().map(String::as_str));
+        }
+        false
+    };
+    let mut casts: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (o, c) in edges {
+        if !reaches(&casts, &c, &o) {
+            casts.entry(o).or_default().insert(c);
+        }
+    }
+    for (id, casts) in casts {
+        if let Some(o) = s.objects.get_mut(&id) {
+            o.casts = casts;
         }
     }
     // What holds a value of a relation's row type in a stored expression, as a dependency on the
@@ -3988,6 +4097,15 @@ struct Column {
     not_valid: bool,
 }
 
+/// Whether changing column `from` to `to` in place sets its default again, from its text: where the
+/// default changes, or the column's type or collation does, or the function the default calls. The
+/// alterer sets it again on these terms, and a default that can't be read again is refused on them.
+fn default_set_again(from: &Object, to: &Object) -> bool {
+    let (a, b) = (parse_column(&from.def), parse_column(&to.def));
+    let calls = |def: &str| def.split_once(CALLS).map(|(_, c)| c.to_string());
+    b.default.is_some() && (a.default != b.default || a.ty != b.ty || a.collation != b.collation || calls(&from.def) != calls(&to.def))
+}
+
 fn parse_column(def: &str) -> Column {
     let mut c = Column::default();
     let mut rest = bare(def).to_string();
@@ -4485,6 +4603,14 @@ fn type_class(ty: &str) -> TypeClass {
 }
 
 impl Alterer for PostgresAlterer {
+    fn reads_again(&self, from: &Object, to: &Object) -> bool {
+        match to.kind {
+            // A NOT NULL added leaves a column's expressions as the server stored them.
+            Some(Kind::Column) => default_set_again(from, to) || parse_column(&from.def).generated != parse_column(&to.def).generated,
+            _ => true,
+        }
+    }
+
     /// A SQL function's body is checked as it's made, against the functions, procedures and
     /// operators it calls, but the server records none of what it calls (a `begin atomic` body
     /// aside), so where the plan makes those too it can't put them first. Its bodies are checked when
@@ -4957,7 +5083,6 @@ impl Alterer for PostgresAlterer {
                 if recalls && a.generated.is_some() && a.generated == b.generated {
                     return None;
                 }
-                let reset = type_changes || recalls;
                 if a.identity.is_some() && b.identity.is_none() {
                     out.push(format!("{at} drop identity"));
                 }
@@ -5012,7 +5137,7 @@ impl Alterer for PostgresAlterer {
                     }
                     out.extend(remake);
                 }
-                if b.default.is_some() && (a.default != b.default || reset) {
+                if default_set_again(from, to) {
                     if let Some(d) = declared_default {
                         b.default = Some(d);
                     }

@@ -503,7 +503,7 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
 }
 
 fn analyze_here(sql: &str, host: &Host) -> Lazy<Analysis> {
-    crate::structured::analyze(sql, Dialect::Postgres, host, &|sql, marked| analyze_plain(sql, host, marked), &|diagnostics| bare_of(sql, Dialect::Postgres, diagnostics))
+    crate::structured::analyze(sql, Dialect::Postgres, host, &|sql, marked, _| analyze_plain(sql, host, marked), &|diagnostics| bare_of(sql, Dialect::Postgres, diagnostics))
 }
 
 /// The analysis of a statement without structured parameters; `marked` names the parameters cast
@@ -4595,21 +4595,39 @@ fn build_catalog(set_returning: &(HashSet<String>, HashSet<String>), rows: Catal
     }
     for row in rows.keys {
         if let (Some(rel), Some(parts)) = (row.first().and_then(as_str), row.get(1).and_then(as_strings)) {
+            // A part with a type is an expression, which goes by its text behind the mark no
+            // column's name holds; a host that reports no types reports no expression.
+            let types: Vec<Option<u32>> = row.get(2).and_then(Value::as_array).map(|a| a.iter().map(as_u32).collect()).unwrap_or_default();
+            let parts: Vec<String> = parts.into_iter().enumerate().map(|(k, part)| match types.get(k).copied().flatten() {
+                Some(_) => format!("{}{part}", cardinality::EXPRESSION),
+                None => part,
+            }).collect();
             // SQL/JSON's RETURNING (`JSON_VALUE(doc, '$.e' RETURNING ci_text)`) converts to its type
             // with no dependency of the index on it, at any depth, so the catalog cannot say which
             // collation the part compares under: an expression part with a collation that holds
-            // one is no key. A host that does not say which parts have one takes each to.
-            let collated: Vec<bool> = row.get(4).and_then(Value::as_array).map(|a| a.iter().map(|b| as_bool(b).unwrap_or(true)).collect()).unwrap_or_default();
-            if parts.iter().enumerate().any(|(k, part)| collated.get(k).copied().unwrap_or(true) && part.starts_with('(') && returns_sql_json(part)) {
+            // one is no key. A host that does not say which parts have one takes each to. A cast
+            // of a column to a domain under a nondeterministic one counts in the one shape whose
+            // statement must spell it node for node.
+            let known: Vec<u32> = row.get(4).and_then(Value::as_array).map(|a| a.iter().map(|k| as_u32(k).unwrap_or(1)).collect()).unwrap_or_default();
+            let no_key = |k: usize, part: &String| match (cardinality::expression(part), known.get(k)) {
+                (None, _) | (_, Some(0)) => false,
+                (Some(text), Some(2)) => !cardinality::cast_column(text),
+                (Some(text), _) => returns_sql_json(text),
+            };
+            if parts.iter().enumerate().any(|(k, part)| no_key(k, part)) {
                 continue;
             }
-            // An expression part's type goes under the part's own name (`(lower(email))`), beside
-            // the relation's columns, for the comparison with it.
-            let types: Vec<Option<u32>> = row.get(2).and_then(Value::as_array).map(|a| a.iter().map(as_u32).collect()).unwrap_or_default();
-            if let Some(known) = catalog.column_types.get_mut(rel) {
-                for (part, ty) in parts.iter().zip(types) {
-                    if let (true, Some(ty)) = (part.starts_with('('), ty) {
-                        known.insert(part.clone(), ty);
+            // A cast to a domain compares under its nondeterministic collation: equal values of it
+            // may differ, and a value beside it is compared under that collation too.
+            for (part, _) in parts.iter().zip(&known).filter(|(_, known)| **known == 2) {
+                catalog.nondeterministic.entry(rel.to_string()).or_default().insert(part.clone());
+            }
+            // An expression part's type goes under the part's own name, beside the relation's
+            // columns, for the comparison with it.
+            if let Some(columns) = catalog.column_types.get_mut(rel) {
+                for (part, ty) in parts.iter().zip(&types) {
+                    if let (Some(_), Some(ty)) = (cardinality::expression(part), ty) {
+                        columns.insert(part.clone(), *ty);
                     }
                 }
             }
@@ -6119,7 +6137,7 @@ mod tests {
                             .filter(|(_, name, _)| named(name))
                             .map(|(oid, name, definition)| vec![json!(oid), json!(name), json!(1), json!(true), if definition.is_empty() { Value::Null } else { json!(definition) }, json!("id"), json!(true)])
                             .collect(),
-                        cardinality::UNIQUE_KEYS_QUERY if named("todos") => vec![vec![json!("todos"), json!(["id"]), json!([23]), Value::Null]],
+                        cardinality::UNIQUE_KEYS_QUERY if named("todos") => vec![vec![json!("todos"), json!(["id"]), json!([null]), Value::Null]],
                         _ => vec![],
                     };
                     answers.insert(id, Answer::Rows { rows });

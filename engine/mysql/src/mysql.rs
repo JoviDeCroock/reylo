@@ -109,12 +109,12 @@ const MAY_RETURN_ROWS: &[&str] = &["analyze", "cache", "check", "checksum", "des
 /// placeholder by default and one without escapes; `"email"` is a string or a column), the mode
 /// decides, asked of the session, and both the placeholders and the parser's tree are read by it.
 pub fn analyze_text(sql: &str, host: &Host) -> Lazy<Analysis> {
-    crate::structured::analyze(sql, Dialect::Mysql, host, &|sql, marked| analyze_text_plain(sql, host, marked), &|diagnostics| crate::analysis::bare_of(sql, Dialect::Mysql, diagnostics))
+    crate::structured::analyze(sql, Dialect::Mysql, host, &|sql, marked, written| analyze_text_plain(sql, host, marked, written), &|diagnostics| crate::analysis::bare_of(sql, Dialect::Mysql, diagnostics))
 }
 
 /// The analysis of a statement without structured parameters; `marked` names the parameters cast
-/// to `nullable(…)`.
-fn analyze_text_plain(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
+/// to `nullable(…)`, and `written` is the text the expansion of a structured parameter wrote.
+fn analyze_text_plain(sql: &str, host: &Host, marked: &[String], written: &[(usize, usize)]) -> Lazy<Analysis> {
     let read = |text| lex::lex_mysql(sql, lex::Named::Dialect, text);
     let first = read(MysqlText::default());
     let alike = MysqlText::ALL.iter().all(|&text| read(text) == first);
@@ -151,7 +151,7 @@ fn analyze_text_plain(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysi
     if !repeated.is_empty() {
         return Some(crate::analysis::bare(sql, &lexed, Dialect::Mysql, repeated));
     }
-    analyze(sql, &lexed, text, host, marked).map(|analysis| Analysis { sql_mode: text.filter(|_| !alike), ..analysis })
+    analyze(sql, &lexed, text, host, marked, written).map(|analysis| Analysis { sql_mode: text.filter(|_| !alike), ..analysis })
 }
 
 /// How a session of this reading reads a statement: a backslash escapes only where it does there,
@@ -176,8 +176,9 @@ impl SessionDialect {
 }
 
 /// `text` is how the session reads its strings, `None` where it would not say and the statement
-/// turns on it; `marked` names the parameters cast to `nullable(…)`.
-pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, marked: &[String]) -> Lazy<Analysis> {
+/// turns on it; `marked` names the parameters cast to `nullable(…)`, and `written` is the text the
+/// expansion of a structured parameter wrote.
+pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, marked: &[String], written: &[(usize, usize)]) -> Lazy<Analysis> {
     let dialect = SessionDialect(text.unwrap_or_default(), true, false);
     // What the engine prints of the statement, for the probes it describes, writes its strings
     // as the session reads them back.
@@ -205,21 +206,6 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         return Some(crate::analysis::bare(sql, lexed, Dialect::Mysql, vec![Diagnostic { message, start, length: end - start, code: 10, server_code: None }]));
     }
     let rewritten = lex::rewrite(sql, lexed, Target::Question);
-    // Text MySQL would make in the connection's collation takes the database's, asked once a
-    // session (`mysql_collation`), before the prepare checks the statement as it will run.
-    let sites = crate::mysql_collation::sites(sql, &lexed.opaque);
-    let rewritten = if sites.is_empty() {
-        rewritten
-    } else {
-        let server = match host.query(crate::structured::MYSQL_SERVER_QUERY, Vec::new(), Scope::Session)? {
-            Ok(rows) => crate::structured::Server::of(&rows),
-            Err(_) => crate::structured::Server::default(),
-        };
-        match &server.collation {
-            Some((charset, collation)) if !server.mariadb && charset.eq_ignore_ascii_case("utf8mb4") => crate::mysql_collation::written(rewritten, &sites, collation),
-            _ => rewritten,
-        }
-    };
     // Asked in one round: the prepare, the mode where it decides the reading, and the columns of
     // the tables a parameter is written to.
     let raw = host.describe(&rewritten.sql);
@@ -254,7 +240,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         let cascades = crate::does::read(&rewritten.sql, dialect.options()).is_none_or(|read| read.does(kind(Some(statement))).cascades);
         crate::errors::prefetch(kind(Some(statement)), &crate::mysql_params::tables(statement), cascades, crate::mysql_params::reads_by_schema(statement), host);
     }
-    let (raw, (misread, ignore_space), pipes, _) = (raw?, misread?, pipes?, server?);
+    let (raw, (misread, ignore_space), pipes, server) = (raw?, misread?, pipes?, server?);
     let misread = misread.or_else(|| pipes.clone().err());
     // The tree again where the session reads `||` or a spaced built-in otherwise than the default.
     let session = SessionDialect(dialect.0, !matches!(pipes, Ok(false)), ignore_space);
@@ -266,7 +252,35 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     };
     // A statement that nests deeper than the engine reads is the server's to describe alone, which
     // fails nothing, since its types are still sound, but is said on the hover.
-    let notes = if past_bounds { vec![too_deep_note()] } else { Vec::new() };
+    let mut notes = if past_bounds { vec![too_deep_note()] } else { Vec::new() };
+    // A JSON_TABLE column that names no collation, where the connection's collation would decide
+    // the result (`mysql_json_collation`): refused before the prepare's own error, which can only
+    // say that two collations met, and only on some connections.
+    // Read as the session reads it, and again with IGNORE_SPACE, as the statement's tree is above.
+    let tree = match syntax::mysql::parse_tree_with(&rewritten.sql, dialect.options()) {
+        tree if tree.errors.is_empty() => tree,
+        _ => syntax::mysql::parse_tree_with(&rewritten.sql, SessionDialect(dialect.0, dialect.1, true).options()),
+    };
+    let expanded = |at: usize| written.iter().any(|&(start, end)| (start..end).contains(&rewritten.to_original(at)));
+    let refused = crate::mysql_json_collation::refusals(&tree, &expanded);
+    // A statement the engine's grammar does not read is the server's to judge: its own error, or
+    // its types from the prepare with a note that its json_table went unchecked.
+    if refused.iter().any(|r| r.unread) {
+        notes.push("The engine can't read this statement, so it couldn't check its json_table's columns: one of a character type that names no collation takes the connection's, which decides the result wherever its value is compared, sorted, grouped or deduplicated".to_string());
+    } else if let Some(r) = refused.into_iter().next() {
+        let database = match crate::structured::Server::of(server.as_deref().unwrap_or_default()).collation {
+            Some((charset, collation)) if charset.eq_ignore_ascii_case("utf8mb4") => format!(", as `collate {collation}` for the database's"),
+            _ => String::new(),
+        };
+        let message = if r.labels {
+            format!("The json_table column `{}` names no collation, so the connection's collation would decide which of its labels a value matches: write a collation after its type{database}", r.column)
+        } else {
+            format!("The json_table column `{}` names no collation, so the connection's collation would decide the result here: write the collation of what it meets after its type{database}", r.column)
+        };
+        let (start, end) = (rewritten.to_original(r.start), rewritten.to_original(r.end));
+        // Refused as the database refuses a statement: it fails the build, and nothing is typed.
+        return Some(crate::analysis::bare(sql, lexed, Dialect::Mysql, vec![Diagnostic { message, start, length: end.saturating_sub(start).max(1), code: 6, server_code: None }]));
+    }
     let raw = match raw {
         Ok(r) => r,
         Err(e) => {
@@ -2762,7 +2776,7 @@ fn vectors_as_text(rewritten: lex::Rewritten, raw: &MysqlDescribe) -> lex::Rewri
         from = re;
     }
     sql.push_str(&rewritten.sql[from..]);
-    // Each text the rewrite added (`mysql_collation`) moved with the wraps before it.
+    // Each text the rewrite added moved with the wraps before it.
     let moved = |p: usize| rewritten.spans.iter().zip(&spans).filter(|((_, _, _, re), _)| *re <= p).last().map_or(p, |((_, _, _, re), (_, _, _, new_re))| p - re + new_re);
     let inserted = rewritten.inserted.iter().map(|&(at, rs, re)| (at, moved(rs), moved(re))).collect();
     lex::Rewritten { sql, order: rewritten.order, spans, inserted }
