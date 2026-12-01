@@ -205,7 +205,7 @@ export type QueryModule<D extends Dialect = Dialect> = {
   readonly text?: string | undefined;
   /** The binding order for `text`: one name per placeholder of the rewritten statement. */
   readonly order?: readonly string[] | undefined;
-  /** Each placeholder's place in `text`, as the engine found it: where Reylo splits the statement for a driver that takes it in pieces (Slonik's tag) or writes the values into it (mysql2 on a server that refuses prepared statements, src/decode-mysql.ts). A ClickHouse placeholder carries its parameter's type, which Reylo reads at its mark to write the value (src/decode-clickhouse.ts). On MySQL and SQLite, Reylo writes a number a driver would bind as another value at its mark (`literalsAtMarks`). A build step writes them for every dialect; those two drivers, a ClickHouse statement with parameters, and such a number, refuse a query without them. */
+  /** Each placeholder's place in `text`, as the engine found it: where Reylo splits the statement for a driver that takes it in pieces (Slonik's tag) or writes the values into it (mysql2 on a server that refuses prepared statements, src/decode-mysql.ts). A ClickHouse placeholder carries its parameter's type, which Reylo reads at its mark to write the value (src/decode-clickhouse.ts). A build step writes them for every dialect; those two drivers and a ClickHouse statement with parameters refuse a query without them. */
   readonly marks?: Marks | undefined;
   /** How the MySQL session the statement was built on reads strings, where another `sql_mode` would read the statement otherwise: Reylo writes values into its text only on a session that reads it the same way (src/decode-mysql.ts). */
   readonly sqlMode?: SqlMode | undefined;
@@ -681,32 +681,6 @@ export function kindOf(query: QueryModule, name: string): Kind {
   const kind = query.inputs?.[name]?.kind;
   if (kind !== undefined) return kind;
   throw stale(query.source, `the kind of parameter "${name}"`);
-}
-
-/**
- * The statement with each value `literal` gives a text for written at its placeholder's mark as
- * that text, and left out of the values, each mark after it moved by what the text gained. A value
- * whose mark is not the placeholder `?` is bound as it is, and so is every value of a statement
- * without a mark for each.
- */
-export function literalsAtMarks({ text, values, names, marks }: Bound, literal: (v: unknown, i: number) => string | undefined): Bound {
-  if (marks?.length !== values.length) return { text, values, names, marks };
-  let written = "";
-  let at = 0;
-  const kept: Bound = { text: "", values: [], names: [], marks: [] };
-  values.forEach((v, i) => {
-    const [start, end] = marks[i]!;
-    const lit = text.slice(start, end) === "?" ? literal(v, i) : undefined;
-    if (lit === undefined) {
-      kept.values.push(v);
-      (kept.names as string[]).push(names[i]!);
-      (kept.marks as (readonly [number, number])[]).push([start - at + written.length, end - at + written.length]);
-      return;
-    }
-    written += text.slice(at, start) + lit;
-    at = end;
-  });
-  return { ...kept, text: written + text.slice(at) };
 }
 
 /** `text` as Reylo sends it: with the comment naming the query's file, where the module asks for one (src/sqlcommenter.ts). */
