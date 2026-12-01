@@ -4,16 +4,30 @@ backticked_count_subquery.sql: many () -> { id: bigint, n: bigint? }
 backticked_count_subquery_limit.sql: many () -> { id: bigint, n: bigint? }
 backticked_lower.sql: many (e: varchar) -> { id: bigint }
 backticked_max.sql: many () -> { n: bigint? }
-own_schema_table.sql: many (id: int32) -> { id: bigint }
+other_table_without_the_column.sql: many () -> { n: bigint? }
+own_schema_across_lines.sql: at_most_one (id: bigint) -> { id: bigint, n: bigint }
+own_schema_after_minus.sql: many () -> { x: bigint }
+own_schema_beside_alias.sql: many () -> { c: bigint? }
+own_schema_beside_with_query.sql: many (id: int32) -> { id: bigint }
+own_schema_column_and_star.sql: at_most_one (id: bigint) -> { id: bigint, email: varchar(≤40)?, name: varchar(≤20) }
+own_schema_delete.sql: none (id: bigint) -> {  }
+own_schema_delete_using.sql: none (id: bigint) -> {  }
+own_schema_dual.sql: many () -> { x: bigint | int }
+own_schema_function.sql: many () -> { n: bigint? }
+own_schema_insert.sql: none (id: bigint, user_id: bigint, title: varchar(≤20)) -> {  }
+own_schema_join.sql: at_most_one (id: bigint) -> { title: varchar(≤20), name: varchar(≤20)? }
+own_schema_reserved_word.sql: many (id: int32) -> { v: int }
+own_schema_table.sql: at_most_one (id: bigint) -> { id: bigint }
+own_schema_update.sql: none (name: varchar(≤20), id: bigint) -> {  }
 qualified_coalesce.sql: many () -> { o: json? }
-qualified_column.sql: many (id: int32) -> { id: bigint, name: varchar(≤20) }
+qualified_column.sql: at_most_one (id: bigint) -> { id: bigint, name: varchar(≤20) }
 qualified_count.sql: many () -> { n: bigint? }
 qualified_count_in_object.sql: many () -> { o: json { n: unknown? } }
 qualified_count_subquery.sql: many () -> { id: bigint, n: bigint? }
 qualified_json_arrayagg.sql: many () -> { o: json? }
 qualified_json_object.sql: many () -> { o: json? }
 qualified_lower.sql: many (e: varchar) -> { id: bigint }
-qualified_other_table_in_subquery.sql: many () -> { id: bigint?, n: bigint? }
+qualified_other_table_in_subquery.sql: many () -> { id: bigint, n: bigint }
 qualified_table.sql: many (id: int32) -> { id: bigint }
 qualified_table_alias.sql: many (id: int32) -> { id: bigint }
 spaced_count.sql: one () -> { n: bigint }

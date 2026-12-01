@@ -229,7 +229,7 @@ mod tests {
     /// Every system variable a query of the engine's reads, the fingerprint reads too.
     #[test]
     fn the_schema_fingerprint_reads_every_variable_the_engine_reads() {
-        for sql in [crate::mysql::SQL_MODE_QUERY, reylo_engine_core::structured::MYSQL_SERVER_QUERY] {
+        for sql in [crate::mysql::SQL_MODE_QUERY, reylo_engine_core::structured::MYSQL_SERVER_QUERY, crate::mysql_names::CURRENT_DATABASE_QUERY] {
             for (i, _) in sql.match_indices("@@") {
                 let name: String = sql[i + 2..].trim_start_matches("session.").chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
                 assert!(super::QUERY.contains(&format!("@@{name}")), "the engine reads @@{name}, which the schema's fingerprint does not");

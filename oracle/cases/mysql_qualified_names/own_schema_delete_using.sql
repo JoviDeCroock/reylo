@@ -1,0 +1,1 @@
+delete from reylo_oracle_mysql_qualified_names.posts using reylo_oracle_mysql_qualified_names.posts where reylo_oracle_mysql_qualified_names.posts.id = :id
