@@ -111,7 +111,7 @@ export function variantModule<D extends Dialect>(query: QueryModule<D>, options:
   // comment left open to the end of the text.
   // Where it doesn't (a query defined by hand), a semicolon that ends the text is one all the same:
   // a string or a name can't end it, and one in a comment ends nothing.
-  const inner = outer!.end === undefined ? base.text.replace(/(?:[ \t\n\r\f\v]*;)+[ \t\n\r\f\v]*$/, "") : base.text.slice(0, outer!.end);
+  const inner = outer!.end === undefined ? beforeSemicolons(base.text) : base.text.slice(0, outer!.end);
   const opening = "select * from (\n";
   let text = `${opening}${inner}\n) reylo_variant`;
   const marks: (readonly [number, number])[] = base.marks?.map(([start, end]) => [start + opening.length, end + opening.length] as const) ?? [];
@@ -267,6 +267,17 @@ export function variantModule<D extends Dialect>(query: QueryModule<D>, options:
   // What a variant of this one would undo: its own order and page.
   // A statement with no parameters needs no marks of its own for the variant's to hold.
   return { ...query, text, order, marks: base.marks === undefined && base.order.length ? undefined : marks, inputs, fixed, valueChecks: { ...allValueChecks, ...query.valueChecks }, ordered: false, outer: { ...(sorts.length ? { order: true as const } : {}), ...(options.take !== undefined || options.skip !== undefined ? { limit: true as const } : {}) } };
+}
+
+/** The text before the semicolons and whitespace that end it, read back from its end once; the text itself where none of them is a semicolon. */
+function beforeSemicolons(text: string): string {
+  let cut = text.length;
+  for (let at = text.length; at > 0; at--) {
+    const c = text.charCodeAt(at - 1);
+    if (c === 59) cut = at - 1;
+    else if (c !== 32 && (c < 9 || c > 13)) break;
+  }
+  return text.slice(0, cut);
 }
 
 // What a bound value's SQL is until the text is whole: a character no statement's text holds.
