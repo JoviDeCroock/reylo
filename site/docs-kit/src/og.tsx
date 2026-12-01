@@ -56,6 +56,8 @@ const evenSpaces = (text: string) => text.replace(/ /g, ' ​');
 
 function Card({ page, options }: { page: OgPage; options: OgOptions }) {
   const { titleFont, titleWeight = 600, mark } = options;
+  // Satori reads a `fontFamily` that is there but undefined as a name, and fails.
+  const font = { fontWeight: titleWeight, ...(titleFont && { fontFamily: titleFont }) };
   const color = { background: '#0e0e0e', title: '#fafafa', mark: 'rgba(251, 196, 14, 0.2)', ...options.colors };
   // A title past ten characters takes two lines in the left column, at a smaller size.
   const size = page.title.length > 10 ? 64 : 96;
@@ -69,10 +71,10 @@ function Card({ page, options }: { page: OgPage; options: OgOptions }) {
       ) : null}
       <div style={{ display: 'flex', position: 'absolute', left: PAD, top: PAD, bottom: PAD - size * 0.17, width: 470, flexDirection: 'column', justifyContent: 'space-between' }}>
         <div style={{ display: 'flex', alignItems: 'center', height: LOGO }}>
-          {options.logo?.(page) ?? <div style={{ display: 'flex', fontFamily: titleFont, fontWeight: titleWeight, fontSize: LOGO * 0.8, color: color.title }}>{page.name}</div>}
+          {options.logo?.(page) ?? <div style={{ display: 'flex', ...font, fontSize: LOGO * 0.8, color: color.title }}>{page.name}</div>}
         </div>
         {/* A capital's stem stands about 0.05em in from its box, so the title is pulled left by that to line its ink up with the logo's. */}
-        <div style={{ display: 'block', lineClamp: 2, marginLeft: -size * 0.05, fontFamily: titleFont, fontWeight: titleWeight, fontSize: size, lineHeight: 1.05, letterSpacing: -size * 0.03, color: color.title }}>{evenSpaces(page.title)}</div>
+        <div style={{ display: 'block', lineClamp: 2, marginLeft: -size * 0.05, ...font, fontSize: size, lineHeight: 1.05, letterSpacing: -size * 0.03, color: color.title }}>{evenSpaces(page.title)}</div>
       </div>
     </div>
   );
