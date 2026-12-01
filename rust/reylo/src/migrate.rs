@@ -108,6 +108,8 @@ impl Migrator {
                 files: self.files.iter().map(|(name, text)| (name.to_string(), text.to_string())).collect(),
                 lock: self.lock.map(String::from),
                 schema: self.schema.map(String::from),
+                // The macro refuses the lock's name before 0.8.0 as it compiles.
+                old_lock: false,
             })),
             exclude: serde_json::from_str(self.exclude).unwrap_or_default(),
         };
@@ -127,12 +129,12 @@ impl Migrator {
         let mysql = DB::DIALECT == Dialect::Mysql;
         let restored = Arc::new(AtomicBool::new(!mysql));
         let mut db = Db::Host(DB::session(conn, restored.clone()));
-        let kept = keep(&mut db).await.map_err(Error::of)?;
+        let kept = reylo_migrate::db::keep_session(&mut db).await.map_err(Error::of)?;
         let run = match command {
             Command::Deploy => reylo_migrate::deploy_on_host(&mut db, &options).await,
             Command::Status => reylo_migrate::status_on_host(&mut db, &options).await,
         };
-        let back = restore(&mut db, kept).await;
+        let back = reylo_migrate::db::restore_session(&mut db, kept).await;
         restored.store(back.is_ok() || !mysql, Ordering::Relaxed);
         let run = run.map_err(Error::of)?;
         back.map_err(Error::of)?;
@@ -144,40 +146,6 @@ impl Migrator {
 enum Command {
     Deploy,
     Status,
-}
-
-/// What the run changes on its connection that the app's queries on it after the run must not see:
-/// MySQL's `sql_mode` and time zone, set to the server's own for the run, and `sql_quote_show_create`,
-/// which the catalog turns on while it reads views; SQLite's `foreign_keys`, which a migration's run
-/// turns off and on.
-enum Kept {
-    Nothing,
-    Mysql { mode: String, zone: String, quote: String },
-    Sqlite { foreign_keys: String },
-}
-
-async fn keep(db: &mut Db) -> Result<Kept, reylo_migrate::Error> {
-    match db.dialect() {
-        Dialect::Postgres => Ok(Kept::Nothing),
-        Dialect::Mysql => {
-            let rows = db.rows("select @@session.sql_mode as mode, @@session.time_zone as zone, if(@@session.sql_quote_show_create, 'ON', 'OFF') as quote").await?;
-            let row = rows.first().cloned().unwrap_or_default();
-            db.exec("set session sql_mode = @@global.sql_mode, time_zone = @@global.time_zone").await?;
-            Ok(Kept::Mysql { mode: row.text("mode").to_string(), zone: row.text("zone").to_string(), quote: row.text("quote").to_string() })
-        }
-        Dialect::Sqlite => {
-            let rows = db.rows("pragma foreign_keys").await?;
-            Ok(Kept::Sqlite { foreign_keys: rows.first().and_then(Row::first).unwrap_or("0").to_string() })
-        }
-    }
-}
-
-async fn restore(db: &mut Db, kept: Kept) -> Result<(), reylo_migrate::Error> {
-    match kept {
-        Kept::Nothing => Ok(()),
-        Kept::Mysql { mode, zone, quote } => db.exec_with("set session sql_mode = ?, time_zone = ?, sql_quote_show_create = ?", &[&mode, &zone, &quote]).await,
-        Kept::Sqlite { foreign_keys } => db.exec(if foreign_keys == "1" { "pragma foreign_keys = on" } else { "pragma foreign_keys = off" }).await,
-    }
 }
 
 /// A database `reylo::migrate!()` runs on: Postgres, MySQL or SQLite, as `reylo`'s features of the
@@ -227,9 +195,22 @@ fn text(sql: &str) -> &str {
     sql
 }
 
-/// The database's message, with Postgres's detail after it, as the command line writes them.
+/// The server's code for `e`: a SQLSTATE, or MySQL's error number, which sqlx's `code` gives the
+/// SQLSTATE of instead, `HY000` for most.
+fn code_of(e: &sqlx::Error) -> Option<String> {
+    let sqlx::Error::Database(d) = e else { return None };
+    #[cfg(feature = "mysql")]
+    if let Some(mysql) = d.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>() {
+        return Some(mysql.number().to_string());
+    }
+    d.code().map(|c| c.into_owned())
+}
+
+/// The database's message, with Postgres's detail after it, as the command line writes them, and
+/// its code, by which the run tells a lock waited for from another failure.
 fn failed(e: sqlx::Error) -> reylo_migrate::Error {
-    match e {
+    let code = code_of(&e);
+    let message = match e {
         sqlx::Error::Database(d) => {
             #[allow(unused_mut)]
             let mut message = d.message().to_string();
@@ -237,10 +218,11 @@ fn failed(e: sqlx::Error) -> reylo_migrate::Error {
             if let Some(detail) = d.try_downcast_ref::<sqlx::postgres::PgDatabaseError>().and_then(|p| p.detail()) {
                 message = format!("{message} ({detail})");
             }
-            reylo_migrate::Error::new(message)
+            message
         }
-        other => reylo_migrate::Error::new(other.to_string()),
-    }
+        other => other.to_string(),
+    };
+    reylo_migrate::Error { message, code }
 }
 
 /// A row with each of its values as `value` reads the one at an index.
@@ -267,7 +249,9 @@ macro_rules! session {
                 })
             }
             fn exec<'a>(&'a mut self, sql: &'a str) -> Answer<'a, ()> {
-                Box::pin(async move { sqlx::Executor::execute(&mut *self.0, sqlx::raw_sql(text(sql))).await.map(drop).map_err(failed) })
+                Box::pin(async move {
+                    sqlx::Executor::execute(&mut *self.0, sqlx::raw_sql(text(sql))).await.map(drop).map_err(failed)
+                })
             }
             fn exec_with<'a>(&'a mut self, sql: &'a str, params: &'a [&'a str]) -> Answer<'a, ()> {
                 Box::pin(async move {

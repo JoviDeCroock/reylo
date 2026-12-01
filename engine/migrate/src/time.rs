@@ -1,9 +1,41 @@
 //! A migration's time, `YYYYMMDDHHMMSS` in UTC, to and from seconds since the epoch.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+//!
+//! Also the run's clock. A WebAssembly build has no clock of its own (`std::time` panics there), so
+//! its host gives the time, as milliseconds since the epoch, through the import `reylo_now_ms`.
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn now_ms() -> f64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64() * 1000.0)
+}
+
+#[cfg(target_family = "wasm")]
+pub(crate) fn now_ms() -> f64 {
+    #[link(wasm_import_module = "reylo")]
+    extern "C" {
+        fn reylo_now_ms() -> f64;
+    }
+    // SAFETY: the host's clock takes nothing and returns a number.
+    unsafe { reylo_now_ms() }
+}
 
 pub fn now_seconds() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+    (now_ms() / 1000.0) as i64
+}
+
+/// A point on the run's clock, for how long something took or has waited, as `std::time::Instant`
+/// measures it where there is one.
+#[derive(Clone, Copy)]
+pub(crate) struct Instant(f64);
+
+impl Instant {
+    pub(crate) fn now() -> Instant {
+        Instant(now_ms())
+    }
+    pub(crate) fn elapsed(&self) -> std::time::Duration {
+        std::time::Duration::from_secs_f64(((now_ms() - self.0) / 1000.0).max(0.0))
+    }
 }
 
 /// Days since 1970-01-01 of a civil date (Howard Hinnant's `days_from_civil`).

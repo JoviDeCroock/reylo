@@ -32,6 +32,14 @@
     "./effect": "./src/effect.ts",
     "./module": "./src/module.ts"
   },
+  "imports": {
+    "#deploy-module": {
+      "workerd": "./src/migrate-module-worker.ts",
+      "worker": "./src/migrate-module-worker.ts",
+      "edge-light": "./src/migrate-module-worker.ts",
+      "default": "./src/migrate-module.ts"
+    }
+  },
   "sideEffects": [
     "./src/cli.ts",
     "./src/d1-proxy.ts",

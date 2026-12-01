@@ -14,8 +14,9 @@
 // throw rather than failing a build that may never call it.
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { dirname, join, relative } from "node:path";
-import { anyEngine } from "./engine.ts";
+import { dirname, join, relative, sep } from "node:path";
+import { anyEngine, MissingEngine, type Engine } from "./engine.ts";
+import { projectFileReader, type DeployFiles } from "./migrate-host.ts";
 import { resolveProject } from "./project.ts";
 import type { Migration } from "./migrate.ts";
 import { canonical, normalized } from "./migration-text.ts";
@@ -142,12 +143,28 @@ export function readLock(text: string): { schema?: string; entries: LockEntry[] 
   return { ...(schema !== undefined && { schema }), entries };
 }
 
-/** A migration's file name, as `read_migrations` reads it (engine/migrate/src/commands.rs). */
-const MIGRATION = /^(init\.sql|\d{14}_[a-z0-9_]+\.sql)$/;
+/** A migration's file name, as `is_migration` reads it (engine/migrate/src/commands.rs), to which tests/migration-text.test.ts holds both. */
+// The engine's `\d` is Unicode's decimal digits, so a name with those is a migration there too.
+const MIGRATION = /^(init\.sql|\p{Nd}{14}_[a-z0-9_]+\.sql)$/u;
+
+/** Whether a file of the migrations directory is a migration, by its name. */
+export const isMigration = (name: string) => MIGRATION.test(name);
+
+/** The order of two file names by their bytes, as the engine sorts them, where a plain `<` compares UTF-16 and differs past the basic plane. */
+const compareNames = (a: string, b: string) => Buffer.compare(Buffer.from(a), Buffer.from(b));
+
+/** What reads the project file: the engine, else, where none is installed, the deploy's own module, which reads it with the same code. */
+async function projectEngine(): Promise<Pick<Engine, "call"> | MissingEngine> {
+  const engine = await anyEngine();
+  if (!(engine instanceof MissingEngine)) return engine;
+  return projectFileReader().then((reader) => reader as Pick<Engine, "call">, () => engine);
+}
 
 /** The project's migrations in the order they run, or why they can't be read; undefined for a project with none. */
 export async function projectMigrations(root: string): Promise<{ list?: Migration[]; error?: string; watched: string[] }> {
-  const project = resolveProject(await anyEngine(), root);
+  // The deploy runs on a connection its caller gives, so the project's own is never read (as in
+  // `projectFiles`): a `direct_url` that runs a command doesn't run it.
+  const project = resolveProject(await projectEngine(), root, process.env, { urlGiven: true });
   // The directory of Reylo's files, which `dir` names: the cache is `.cache/` inside it.
   const dir = dirname(project.cache);
   const shown = relative(project.root, dir) || ".";
@@ -158,6 +175,8 @@ export async function projectMigrations(root: string): Promise<{ list?: Migratio
   const oldPath = join(dir, "reylo-lock.yaml");
   const schemaPath = join(dir, "schema.sql");
   const watched = [...(project.file ? [project.file] : []), lockPath, oldPath, migrationsDir, schemaPath];
+  // A project file that couldn't be read may name another directory, whose migrations these aren't.
+  if (project.unread !== undefined) return { error: project.unread, watched };
   if (!existsSync(migrationsDir)) return { watched };
   if (existsSync(oldPath)) {
     const error = existsSync(lockPath) ? `Both ${shown}/reylo-lock.yaml and ${shown}/reylo.lock are here: ${shown}/reylo.lock is the lock, and ${shown}/reylo-lock.yaml its name before 0.8.0, so keep ${shown}/reylo.lock and delete the other, with git rm ${shown}/reylo-lock.yaml` : `The lock's old name is ${shown}/reylo-lock.yaml: rename it to ${shown}/reylo.lock, with git mv ${shown}/reylo-lock.yaml ${shown}/reylo.lock`;
@@ -169,7 +188,7 @@ export async function projectMigrations(root: string): Promise<{ list?: Migratio
   if (strays.length) {
     return { error: `${strays.length === 1 ? "Not a migration" : "Not migrations"}: ${strays.join(", ")}, in ${shown}/migrations, where a file is init.sql or <YYYYMMDDHHMMSS>_<name>.sql, the name in a-z, 0-9 and _`, watched };
   }
-  const migrations = files.sort((a, b) => (a === "init.sql" ? -1 : b === "init.sql" ? 1 : a < b ? -1 : a > b ? 1 : 0));
+  const migrations = files.sort((a, b) => (a === "init.sql" ? -1 : b === "init.sql" ? 1 : compareNames(a, b)));
   let names: string[];
   if (existsSync(lockPath)) {
     const lock = readFileSync(lockPath, "utf8");
@@ -210,9 +229,49 @@ export async function projectMigrations(root: string): Promise<{ list?: Migratio
   return { list, watched: [...watched, ...names.map((n) => join(migrationsDir, n))] };
 }
 
+/** The project's files a deploy reads, as they are, for `migrate(client)`: each entry of its migrations directory with a file's text (none for a directory, which the deploy names as a stray), its lock and its schema.sql; undefined for a project with no migrations directory. The deploy itself holds them to what it holds them to (src/migrate-host.ts). */
+export async function projectFiles(root: string, reader?: Pick<Engine, "call">): Promise<{ files?: DeployFiles; error?: string; watched: string[] }> {
+  // The deploy runs on a connection its caller gives, so the project's own is never read: a
+  // `direct_url` that runs a command doesn't run it.
+  const project = resolveProject(reader ?? (await projectEngine()), root, process.env, { urlGiven: true });
+  const dir = dirname(project.cache);
+  const migrationsDir = join(dir, "migrations");
+  const lockPath = join(dir, "reylo.lock");
+  const oldPath = join(dir, "reylo-lock.yaml");
+  const schemaPath = join(dir, "schema.sql");
+  const watched = [...(project.file ? [project.file] : []), lockPath, oldPath, migrationsDir, schemaPath];
+  // A project file that couldn't be read may name another directory, whose migrations these aren't.
+  if (project.unread !== undefined) return { watched, error: project.unread };
+  if (!existsSync(migrationsDir)) return { watched };
+  const names = readdirSync(migrationsDir).filter((name) => !name.startsWith(".")).sort(compareNames);
+  // A migration's text, a link's as what it names; one that can't be read is refused, as the command
+  // line refuses it. Any other entry's is left unread, its name alone for the deploy to name as a
+  // stray: what it holds (a secrets file, say) is no business of a bundle that carries these.
+  const files: [string, string][] = [];
+  for (const name of names) {
+    if (!isMigration(name)) {
+      files.push([name, ""]);
+      continue;
+    }
+    try {
+      files.push([name, readFileSync(join(migrationsDir, name), "utf8")]);
+    } catch (e) {
+      return { watched, error: `Cannot read ${relative(project.root, join(migrationsDir, name)).split(sep).join("/")}: ${(e as Error).message}` };
+    }
+  }
+  return {
+    files: { files, ...(existsSync(lockPath) && { lock: readFileSync(lockPath, "utf8") }), ...(existsSync(schemaPath) && { schema: readFileSync(schemaPath, "utf8") }), ...(existsSync(oldPath) && { oldLock: true }), ...(project.exclude !== undefined && { exclude: project.exclude }) },
+    watched: [...watched, ...names.map((name) => join(migrationsDir, name))],
+  };
+}
+
 /** The module that replaces src/embedded-migrations.ts in a bundle of the project at `root`, and what the build watches. */
 export async function embeddedModule(root: string): Promise<{ code: string; watched: string[] }> {
   const { list, error, watched } = await projectMigrations(root);
+  const raw = await projectFiles(root);
   const value = error !== undefined ? { error } : list;
-  return { code: `export const embedded = ${value === undefined ? "undefined" : JSON.stringify(value)};\n`, watched };
+  return {
+    code: `export const embedded = ${value === undefined ? "undefined" : JSON.stringify(value)};\nexport const files = ${raw.error !== undefined ? JSON.stringify({ error: raw.error }) : raw.files === undefined ? "undefined" : JSON.stringify(raw.files)};\n`,
+    watched: [...new Set([...watched, ...raw.watched])],
+  };
 }

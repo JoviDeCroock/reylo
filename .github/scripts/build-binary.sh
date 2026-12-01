@@ -111,3 +111,11 @@ case "$target" in
     ;;
 esac
 ls -l "$bin"
+
+# Reylo Migrate's deploy as WebAssembly, the same module whichever platform builds it: the release's
+# package takes linux-x64's, and windows.yml's tests win32-x64's.
+case "$platform" in
+  linux-x64 | win32-x64)
+    "$(dirname "$0")/build-migrate-wasm.sh" "$out/engine-$platform/reylo_migrate_wasm.wasm"
+    ;;
+esac

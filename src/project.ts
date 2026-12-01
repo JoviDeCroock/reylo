@@ -34,6 +34,8 @@ export type ProjectFile = {
   /** The directory of the project's own files, `reylo` beside the project file when absent. */
   dir?: string;
   js?: { codecs?: Codecs };
+  /** Reylo Migrate's settings, which its own code reads. */
+  migrate?: { exclude?: unknown };
 };
 
 export type ResolvedProject = {
@@ -67,6 +69,10 @@ export type ResolvedProject = {
   watched: string[];
   /** Why the project cannot be used, already placed (`.reylo.yaml:3:1: ...`); every transform reports it. */
   error: string | undefined;
+  /** Why the project file couldn't be read, which leaves every setting at its default, the directory included. */
+  unread?: string | undefined;
+  /** The project file's `migrate.exclude`, as the engine read it, for Reylo Migrate's own code. */
+  exclude?: unknown;
   /** That the file sets `url`, which Reylo does not read, and no `direct_url`: said once per project, never an error. */
   notice: string | undefined;
   /** What the project is told when it has no connection: where to set one. */
@@ -377,7 +383,7 @@ export const ANALYSIS_URL = "REYLO_ANALYSIS_URL";
  * With `urlGiven`, a caller has named its own database, so the project's connection is left unread,
  * and neither a command in `direct_url` nor a variable it names can fail.
  */
-export function resolveProject(engine: Engine | MissingEngine, projectDir: string, env: Record<string, string | undefined> = process.env, options: { urlGiven?: boolean } = {}): ResolvedProject {
+export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, projectDir: string, env: Record<string, string | undefined> = process.env, options: { urlGiven?: boolean } = {}): ResolvedProject {
   const file = findProjectFile(projectDir, env);
   const root = file ? dirname(file) : packageDir(projectDir, env);
   const shown = (path: string) => (isAbsolute(path) ? relative(projectDir, path).split(sep).join("/") || path : path);
@@ -406,6 +412,7 @@ export function resolveProject(engine: Engine | MissingEngine, projectDir: strin
   // Both names beside one package.json: whichever were read, edits to the other would do nothing.
   const both = PROJECT_FILES.map((name) => join(root, name));
   if (!env.REYLO_CONFIG && both.every((path) => existsSync(path))) error = `${both.map(shown).join(" and ")} are both project files; keep one.`;
+  const unread = error;
   const envFiles = (config.env ?? DEFAULT_ENV_FILES).map((f) => resolve(root, f));
   // The process environment wins; among the files, the first that sets a variable does.
   const lookup = (name: string): { value: string; source: string } | undefined => {
@@ -507,7 +514,7 @@ export function resolveProject(engine: Engine | MissingEngine, projectDir: strin
   const cache = join(resolve(root, config.dir ?? "reylo"), ".cache");
   const cached = url ? [] : cachedDialects(cache);
   if (cached.length === 1) dialect = cached[0];
-  return { file, root, cache, dialect: dialect ?? "postgres", strictParams: !(config.allow_untyped_params ?? false), allowNestedArrays: config.allow_nested_arrays ?? false, sqlcommenter: config.sqlcommenter ?? true, codecs: config.js?.codecs ?? {}, url, urlSource, refreshUrl, watched, error, notice, missingUrl };
+  return { file, root, cache, dialect: dialect ?? "postgres", strictParams: !(config.allow_untyped_params ?? false), allowNestedArrays: config.allow_nested_arrays ?? false, sqlcommenter: config.sqlcommenter ?? true, codecs: config.js?.codecs ?? {}, url, urlSource, refreshUrl, watched, error, unread, ...(config.migrate?.exclude !== undefined && { exclude: config.migrate.exclude }), notice, missingUrl };
 }
 
 /**

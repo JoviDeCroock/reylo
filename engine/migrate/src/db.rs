@@ -86,6 +86,44 @@ pub enum Db {
     Host(Box<dyn Session>),
 }
 
+/// What a hosted run changes on the host's connection that the app's queries on it after the run must
+/// not see, which [`keep_session`] reads before the run and [`restore_session`] sets back after it:
+/// MySQL's `sql_mode` and time zone, set to the server's own for the run, and `sql_quote_show_create`,
+/// which the catalog turns on while it reads views; SQLite's `foreign_keys`, which a migration's run
+/// turns off and on.
+pub enum Kept {
+    Nothing,
+    Mysql { mode: String, zone: String, quote: String, wait: u64 },
+    Sqlite { foreign_keys: String },
+}
+
+pub async fn keep_session(db: &mut Db) -> Result<Kept, Error> {
+    match db.dialect() {
+        Dialect::Postgres => Ok(Kept::Nothing),
+        Dialect::Mysql => {
+            // The lock wait too, which the run limits for each migration and sets back to the server's.
+            let rows = db.rows("select @@session.sql_mode as mode, @@session.time_zone as zone, if(@@session.sql_quote_show_create, 'ON', 'OFF') as quote, @@session.lock_wait_timeout as wait").await?;
+            let row = rows.first().cloned().unwrap_or_default();
+            let wait = row.text("wait").parse::<u64>().map_err(|_| Error::new("cannot read the session's lock_wait_timeout".into()))?;
+            db.exec("set session sql_mode = @@global.sql_mode, time_zone = @@global.time_zone").await?;
+            Ok(Kept::Mysql { mode: row.text("mode").to_string(), zone: row.text("zone").to_string(), quote: row.text("quote").to_string(), wait })
+        }
+        Dialect::Sqlite => {
+            let rows = db.rows("pragma foreign_keys").await?;
+            Ok(Kept::Sqlite { foreign_keys: rows.first().and_then(Row::first).unwrap_or("0").to_string() })
+        }
+    }
+}
+
+pub async fn restore_session(db: &mut Db, kept: Kept) -> Result<(), Error> {
+    match kept {
+        Kept::Nothing => Ok(()),
+        // A number, which the variable takes and a bound text isn't.
+        Kept::Mysql { mode, zone, quote, wait } => db.exec_with(&format!("set session sql_mode = ?, time_zone = ?, sql_quote_show_create = ?, lock_wait_timeout = {wait}"), &[&mode, &zone, &quote]).await,
+        Kept::Sqlite { foreign_keys } => db.exec(if foreign_keys == "1" { "pragma foreign_keys = on" } else { "pragma foreign_keys = off" }).await,
+    }
+}
+
 /// A future a [`Session`] answers with.
 pub type Answer<'a, T> = Pin<Box<dyn Future<Output = Result<T, Error>> + Send + 'a>>;
 
@@ -100,6 +138,14 @@ pub trait Session: Send {
     fn exec<'a>(&'a mut self, sql: &'a str) -> Answer<'a, ()>;
     /// Runs one statement with text parameters, `$1` on Postgres and `?` elsewhere.
     fn exec_with<'a>(&'a mut self, sql: &'a str, params: &'a [&'a str]) -> Answer<'a, ()>;
+    /// Waits `ms` milliseconds, between a run's tries for a lock. A host with no timer of the run's
+    /// own (a WebAssembly build) waits on its own.
+    fn sleep<'a>(&'a mut self, ms: u64) -> Answer<'a, ()> {
+        Box::pin(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            Ok(())
+        })
+    }
     /// Runs one statement, and gives its columns and its first `keep` rows where it returns any, as
     /// `reylo run` shows them; None from a host that doesn't say.
     fn table<'a>(&'a mut self, _sql: &'a str, _keep: usize) -> Answer<'a, Option<Table>> {
@@ -562,6 +608,18 @@ impl Db {
         }
     }
 
+    /// Waits between a run's tries: on the host's timer where the host keeps one.
+    pub async fn sleep(&mut self, wait: std::time::Duration) -> Result<(), Error> {
+        match self {
+            Db::Host(session) => session.sleep(wait.as_millis() as u64).await,
+            #[cfg(feature = "cli")]
+            _ => {
+                tokio::time::sleep(wait).await;
+                Ok(())
+            }
+        }
+    }
+
     /// The rows of the statements in `sql`, run as written (Postgres's simple protocol, MySQL's text
     /// protocol), every value as text.
     pub async fn rows(&mut self, sql: &str) -> Result<Vec<Row>, Error> {
@@ -830,6 +888,13 @@ impl Db {
                 }
                 Ok(())
             }
+            Db::Host(_) => match self.script(sql).await {
+                // A statement that gave up waiting for a lock changed nothing, and runs again after a
+                // pause, as the command line runs it: by its code, which the host gives with its error.
+                Err(e) if e.waited_for_a_lock() => Err(Ran::Waited(e)),
+                ran => ran.map_err(Ran::Failed),
+            },
+            #[cfg(feature = "cli")]
             _ => self.script(sql).await.map_err(Ran::Failed),
         }
     }
@@ -1057,7 +1122,7 @@ pub fn database_of(url: &str) -> String {
 pub(crate) fn random_name() -> String {
     use std::hash::{BuildHasher, Hasher};
     let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
-    hasher.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+    hasher.write_u128((crate::time::now_ms() * 1e6) as u128);
     hasher.write_u32(std::process::id());
     format!("{SHADOW_PREFIX}{:010x}", hasher.finish() & 0xff_ffff_ffff)
 }

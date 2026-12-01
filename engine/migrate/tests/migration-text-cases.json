@@ -1,5 +1,5 @@
 {
-  "about": "How the lock and a Durable Object compare a migration's text: canonical in engine/migrate/src/lock.rs and its port in src/migration-text.ts, and normalized beside each. Both test suites read every case here, so the two can't drift apart.",
+  "about": "How the lock and a Durable Object compare a migration's text, and which names are migrations: canonical in engine/migrate/src/lock.rs and its port in src/migration-text.ts, and normalized beside each. Both test suites read every case here, so the two can't drift apart.",
   "canonical": [
     {
       "why": "Quoted text is kept as written.",
@@ -167,5 +167,20 @@
       "sql": "select 1 as x\u00a0",
       "normalized": "select 1 as x\u00a0"
     }
+  ],
+  "names": [
+    { "name": "init.sql", "migration": true },
+    { "name": "20261129215000_users.sql", "migration": true },
+    {
+      "why": "The timestamp's digits are Unicode's: Arabic-Indic ones are digits.",
+      "name": "٢٠٩٩٠١٠٢٠٠٠٠٠٠_later.sql",
+      "migration": true
+    },
+    { "name": "20261129_users.sql", "migration": false },
+    { "name": "20261129215000_Users.sql", "migration": false },
+    { "name": "20261129215000_users.SQL", "migration": false },
+    { "name": "20261129215000_users.sql~", "migration": false },
+    { "name": "README.md", "migration": false },
+    { "name": ".env", "migration": false }
   ]
 }

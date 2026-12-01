@@ -18,6 +18,7 @@ members = [
   "engine/syntax",
   "engine/native",
   "engine/migrate",
+  "engine/migrate-wasm",
   "engine/cli",
   "engine/postgres",
   "engine/sqlite",
@@ -72,6 +73,13 @@ opt-level = 3
 lto = true
 codegen-units = 1
 panic = "abort"
+
+# Reylo Migrate's deploy as WebAssembly (engine/migrate-wasm), which reylo's package carries in an
+# app's bundle: for size, as release otherwise builds (.github/scripts/build-migrate-wasm.sh).
+[profile.wasm]
+inherits = "release"
+opt-level = "s"
+strip = "symbols"
 
 [profile.dev]
 debug = 1

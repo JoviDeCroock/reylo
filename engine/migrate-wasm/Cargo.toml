@@ -1,0 +1,18 @@
+[package]
+name = "reylo-migrate-wasm"
+version.workspace = true
+edition = "2021"
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Reylo Migrate's deploy and status as a WebAssembly module a host drives, running each statement on the app's own connection."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+reylo-migrate.workspace = true
+# The project file, read as the engine reads it (`reylo_config`).
+reylo-engine-core.workspace = true
+serde_json = { version = "1", features = ["preserve_order", "unbounded_depth"] }

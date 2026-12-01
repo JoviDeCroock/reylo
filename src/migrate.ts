@@ -11,7 +11,9 @@
 // what runs; the Durable Object drives it synchronously, inside `transactionSync`, and a connection
 // drives it through its own `begin` and `commit`, awaiting each answer.
 import { buildTime, type MigrateOptions } from "./build-time.ts";
-import { embedded } from "./embedded-migrations.ts";
+import { embedded, files as embeddedFiles } from "./embedded-migrations.ts";
+import { isServerClient, take } from "./migrate-client.ts";
+import { deployModule, runOnHost, type DeployFiles } from "./migrate-host.ts";
 import { sameMigration, transactionControl, turnsForeignKeysOn } from "./migration-text.ts";
 
 /** A Durable Object's storage, `ctx.storage`, as far as `migrate` uses it. */
@@ -327,13 +329,30 @@ export function migrate(storage: MigrationStorage): string[];
  */
 export function migrate(db: MigrationConnection): Promise<string[]>;
 /**
+ * Runs the project's migrations on the app's own Postgres or MySQL client: `pg`'s Pool or Client,
+ * postgres.js's `sql`, or a `mysql2` pool or connection. It runs `reylo migrate deploy` itself, the
+ * command's own code built to WebAssembly, on one session of the client's, so the app needs no
+ * engine in its install: each locked migration the database hasn't run, in the lock's order, each
+ * with its row in `__reylo_migrations`. Resolves to the names it ran. Call it as the app starts,
+ * before it serves requests.
+ *
+ * It holds the database's migration lock while it runs, so instances of the app starting at once
+ * run each migration once. It rejects, running nothing, where the command would: a migration the
+ * lock doesn't list, one edited since the database ran it, a database changed by hand since the
+ * last deploy, and a connection through a transaction pooler, which can't hold the lock.
+ *
+ * The migrations are those in the bundle, where Reylo's Vite or esbuild plugin built it, else the
+ * project's, from the working directory.
+ */
+export function migrate(client: ServerClient): Promise<string[]>;
+/**
  * Runs `reylo migrate deploy` on the project's database, or the one `url` names, as the command line
  * does, and resolves to the names of the migrations it ran. Rejects with the deploy's problems where
  * it refuses, as on a draft or a database changed by hand. It runs on Node and Bun, from the
  * project's directory.
  */
 export function migrate(options?: MigrateOptions): Promise<string[]>;
-export function migrate(arg?: MigrationStorage | MigrationConnection | MigrateOptions): string[] | Promise<string[]> {
+export function migrate(arg?: MigrationStorage | MigrationConnection | ServerClient | MigrateOptions): string[] | Promise<string[]> {
   if (isStorage(arg)) {
     if (embedded === undefined) throw new Error("reylo: this bundle holds no migrations for migrate: build it with reylo/vite or reylo/esbuild, in a project whose migrations are in reylo/migrations");
     if ("error" in embedded) throw new Error(`reylo: ${embedded.error}`);
@@ -341,7 +360,58 @@ export function migrate(arg?: MigrationStorage | MigrationConnection | MigrateOp
   }
   // A promise that rejects, never a throw, where the build-time half can't be loaded.
   if (isConnection(arg)) return Promise.resolve().then(projectMigrations).then((list) => runMigrationsOn(arg, list));
+  if (isServerClient(arg)) return Promise.resolve().then(() => deployOnClient(arg));
   // Anything else but options, as a client with no exec or prepare, would deploy to the project's database instead.
-  if (arg !== undefined && (typeof arg !== "object" || arg === null || Object.keys(arg).some((key) => key !== "url"))) return Promise.reject(new TypeError("reylo: migrate takes a Durable Object's ctx.storage, an app's own SQLite connection with exec(sql) and prepare(sql), as Turso's @tursodatabase/database gives, or { url }"));
+  if (arg !== undefined && (typeof arg !== "object" || arg === null || Object.keys(arg).some((key) => key !== "url"))) return Promise.reject(new TypeError("reylo: migrate takes a Durable Object's ctx.storage, an app's own SQLite connection with exec(sql) and prepare(sql), as Turso's @tursodatabase/database gives, a Postgres or MySQL client (pg, postgres.js, mysql2), or { url }"));
   return Promise.resolve(arg ?? {}).then((options) => buildTime().migrate(options));
+}
+
+/** A Postgres or MySQL client `migrate` runs the deploy on: `pg`'s Pool or Client, postgres.js's `sql`, or a `mysql2` pool or connection. */
+export type ServerClient =
+  | { query(...args: any[]): unknown; connect(...args: any[]): unknown }
+  | { unsafe(...args: any[]): unknown; reserve(...args: any[]): unknown }
+  | { query(...args: any[]): unknown; execute(...args: any[]): unknown };
+
+/** The project's files a deploy reads: those Reylo's bundler plugin put in the bundle, else those in the project's directory. */
+async function deployFiles(): Promise<DeployFiles> {
+  if (embeddedFiles !== undefined) {
+    if ("error" in embeddedFiles) throw new Error(`reylo: ${embeddedFiles.error}`);
+    return embeddedFiles as DeployFiles;
+  }
+  const { files, error } = await buildTime().migrationFiles();
+  if (error !== undefined || files === undefined) throw new Error(`reylo: ${error ?? "no migrations"}`);
+  return files;
+}
+
+// The run under way on each client. A Postgres session holds its lock twice over, so two runs on one
+// connection of the app's would both hold it: a client's runs go one after another.
+const running = new WeakMap<object, Promise<unknown>>();
+
+/** `reylo migrate deploy`, run on one session of the app's client, after any run already on it, and its outcome as `migrate` answers it. */
+function deployOnClient(client: object): Promise<string[]> {
+  const run = (running.get(client) ?? Promise.resolve()).catch(() => undefined).then(() => deployOn(client));
+  running.set(client, run);
+  return run;
+}
+
+async function deployOn(client: object): Promise<string[]> {
+  // Before anything else, so that a runtime that can't compile it says so, and takes no session.
+  await deployModule();
+  const files = await deployFiles();
+  const taken = await take(client);
+  if (!taken) throw new TypeError("reylo: migrate takes a Postgres or MySQL client it can run statements on: pg's Pool or Client, postgres.js's sql, or a mysql2 pool or connection");
+  let run;
+  try {
+    run = await runOnHost(taken.connection, files);
+  } finally {
+    await taken.done();
+  }
+  const listed = run.result?.migrations ?? [];
+  const applied = listed.filter((m) => m.state === "applied").map((m) => m.name);
+  if (run.code === 0) return applied;
+  // A migration that failed leads, with its error, then what the command printed before it.
+  const failed = listed.find((m) => m.state === "failed");
+  const lead = failed ? `reylo migrate deploy failed: ${failed.name}: ${failed.error ?? "failed"}` : "reylo migrate deploy refused:";
+  const lines = run.lines.slice(run.lines.findIndex((l) => l !== ""));
+  throw Object.assign(new Error([lead, ...lines].join("\n")), { problems: run.problems, applied });
 }

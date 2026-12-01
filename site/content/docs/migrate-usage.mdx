@@ -818,12 +818,33 @@ It resolves to the names of the migrations it ran, and rejects with the deploy's
 await migrate({ url: process.env.PRODUCTION_URL });
 ```
 
-Where your app holds its SQLite file, as on [Turso's own engine](/docs/turso#turso-engine), pass the connection. The migrations run on it, without the command line:
+Pass your app's own client, and the migrations run on it, without the command line in your install:
 
-```ts
+```ts tab="postgres.js"
+// postgres.js 4 or later
+const sql = postgres(process.env.DATABASE_URL!);
+await migrate(sql);
+```
+
+```ts tab="pg"
+const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+await migrate(pool);
+```
+
+```ts tab="mysql2"
+const pool = mysql.createPool(process.env.DATABASE_URL!);
+await migrate(pool);
+```
+
+```ts tab="SQLite"
+// Turso's own engine, better-sqlite3, node:sqlite or bun:sqlite
 const db = await connect("app.db");
 await migrate(db);
 ```
+
+On Postgres and MySQL it's the same deploy the command line runs, built to WebAssembly, and it runs on Node, Bun and Deno. A run holds a session, so connect directly, never through a transaction pooler. Neon's `-pooler` hosts and Supabase's port 6543 are refused.
+
+Reylo's Vite, Rollup, Rolldown and esbuild plugins bundle your migration files with your app. Every other setup, including Next.js and plain Node, reads them from `reylo/` or [`dir`](/docs/configuration#dir) at run time. Ship that directory with your deploy and start the app from the project root. This applies to Postgres, MySQL and SQLite alike.
 
 <Rust>
 In Rust, `.run()` returns the same names, or an error with the deploy's problems. Its `.applied()` lists the migrations that ran before one failed. The macro compiles your migrations into the crate, so the app runs the migrations it was built with. To check the database without changing it, call `.status()`:
