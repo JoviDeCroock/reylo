@@ -70,6 +70,7 @@ export function HomeLanding({ stars, agentPrompt }: { stars?: number; agentPromp
       <div className="ml rh rh-home">
         <Nav stars={stars} />
         <Hero agentPrompt={agentPrompt} />
+        <Pillars />
         <Logos />
         <section id="reylo" className="rh-part">
           <PartHead chip="Inference engine" title="Import SQL into TypeScript, fully typed">
@@ -356,6 +357,66 @@ function Hero({ agentPrompt }: { agentPrompt?: string }) {
         </div>
       </div>
     </header>
+  );
+}
+
+/**
+ * Two half-width pillar cards directly under the hero so visitors see both parts of the toolkit
+ * immediately: Reylo (scrolls down to `#reylo`) and Reylo Migrate (opens `/migrate`).
+ */
+function Pillars() {
+  return (
+    <section className="rh-pillars" aria-label="Reylo tools">
+      <a className="rh-pillar" href="#reylo">
+        <span className="rh-pillar-chip">Inference engine</span>
+        <h2 className="rh-pillar-title">Reylo</h2>
+        <p className="rh-pillar-body">
+          Import <code>.sql</code> files into TypeScript with types inferred from your live database. Postgres, MySQL, SQLite, and ClickHouse (preview).
+        </p>
+        <pre className="rh-pillar-code" aria-hidden="true">
+          <span className="rh-pillar-line">
+            <span className="rh-pk-kw">import</span> getAuthor <span className="rh-pk-kw">from</span> <span className="rh-pk-str">&quot;./get_author.sql&quot;</span>;
+          </span>
+          <span className="rh-pillar-line">
+            <span className="rh-pk-kw">const</span> author = <span className="rh-pk-kw">await</span> getAuthor.<span className="rh-pk-fn">run</span>(db, {'{'} id: 1 {'}'});
+          </span>
+          <span className="rh-pillar-line rh-pk-mu">
+            {'// ^? { id: number; name: string; post_count: number } | null'}
+          </span>
+        </pre>
+        <span className="rh-pillar-cta">
+          Explore query typing
+          <svg className="rh-pillar-arrow rh-pillar-arrow-down" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M8 2.5v11M3.5 9 8 13.5 12.5 9" />
+          </svg>
+        </span>
+      </a>
+
+      <a className="rh-pillar" href="/migrate">
+        <span className="rh-pillar-chip">Migration engine</span>
+        <h2 className="rh-pillar-title">Reylo Migrate</h2>
+        <p className="rh-pillar-body">
+          Model your schema in <code>schema.sql</code> and generate editable SQL migrations checked on shadow databases. Postgres, MySQL, and SQLite.
+        </p>
+        <pre className="rh-pillar-code" aria-hidden="true">
+          <span className="rh-pillar-line">
+            <span className="rh-pk-mu">$</span> reylo migrate new add_bio
+          </span>
+          <span className="rh-pillar-line">
+            <span className="rh-pk-ok">✓</span> Wrote reylo/migrations/20261104_add_bio.sql
+          </span>
+          <span className="rh-pillar-line">
+            <span className="rh-pk-ok">✓</span> Applied 1 migration · reylo.lock updated
+          </span>
+        </pre>
+        <span className="rh-pillar-cta">
+          Explore Reylo Migrate
+          <svg className="rh-pillar-arrow" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M2.5 8h11M9 3.5 13.5 8 9 12.5" />
+          </svg>
+        </span>
+      </a>
+    </section>
   );
 }
 
