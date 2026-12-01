@@ -686,8 +686,7 @@ pub fn shaped(sql: &str, host: &Host) -> Lazy<Result<ShapedStatement, DbError>> 
 /// it says of the overloads of the others: one session-scoped query. A server that refuses it
 /// leaves every name shadowed.
 pub fn trust(host: &Host) -> Lazy<Trust> {
-    let mut operators: Vec<&str> = infer::POSTGRES_OPERATORS.to_vec();
-    operators.extend(infer::POSTGRES_STRICT_OPERATORS.iter().filter(|o| !infer::POSTGRES_OPERATORS.contains(o)));
+    let operators = infer::postgres_operator_names();
     let functions = infer::postgres_function_names();
     let rows = host.query(TRUST_QUERY, vec![json!(operators), json!(functions)], Scope::Session)?;
     let asked: HashSet<String> = operators.iter().chain(&functions).map(|n| n.to_string()).collect();
