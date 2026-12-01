@@ -422,7 +422,7 @@ fn call_here<D: Database>(request: &str) -> String {
                     Response::Analysis { mut analysis } => {
                         analysis.comment = crate::comment::prose(&sql, D::DIALECT);
                         if let Some(outer) = analysis.outer.as_mut() {
-                            outer.end = crate::lex::body_end(&analysis.rewritten.sql, D::DIALECT);
+                            outer.end = crate::lex::body_end(&analysis.rewritten.sql, D::DIALECT, analysis.sql_mode);
                         }
                         Response::Analysis { analysis }
                     }

@@ -265,6 +265,12 @@ test("a variant's placeholders are marked where it wrote them, not inside a colu
   assert.equal(v.sql, 'select * from (\nselect id, "cost$9" from posts where team_id = $1\n) reylo_variant where (reylo_variant."cost$9" > $2) and (reylo_variant."id" = $3)');
   const marks = (v as unknown as Record<symbol, { marks: [number, number][] }>)[Symbol.for("reylo.module")]!.marks;
   assert.deepEqual(marks.map(([start, end]) => v.sql.slice(start, end)), ["$1", "$2", "$3"]);
+  // A query defined by hand that ends with a semicolon runs inside a variant too.
+  const db = new DatabaseSync(":memory:");
+  for (const statement of SETUP) db.exec(statement);
+  const ended = defineQuery<{}, Post, "many", "sqlite">({ dialect: "sqlite", sql: "select id, title, points, author from posts ;  ;\n", params: [], columns: [["id", "int"], ["title", "text"], ["points", "int"], ["author", "text"]], cardinality: "many", outer: {} });
+  assert.deepEqual(variant(ended, { where: { id: 3 } }).runSync(db).map((r) => r.title), ["gamma"]);
+  db.close();
   // Two columns whose names differ by case alone are one name to MySQL and SQLite.
   const my = defineQuery<{}, { a: number; A: number }, "many", "sqlite">({ dialect: "sqlite", sql: "select 1 as a, 2 as A", params: [], columns: [["a", "int"], ["A", "int"]], cardinality: "many", outer: {} });
   assert.throws(() => variant(my, {}), /returns two named "a" and "A": name one with `as`\./);

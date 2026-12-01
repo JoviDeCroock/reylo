@@ -477,15 +477,18 @@ pub enum Named {
 
 /// Where a statement's last token ends, as a byte offset: before the whitespace, comments and
 /// semicolons that follow it, which the lexer's spans tell from a string or a name that holds the
-/// same characters. None where only whitespace follows it, or where the statement does not lex.
-pub fn body_end(sql: &str, dialect: Dialect) -> Option<usize> {
-    let lexed = lex(sql, dialect).ok()?;
+/// same characters, read as the session the statement was analyzed on reads its strings (`text`,
+/// MySQL's alone). None where only whitespace follows it, or where the statement does not lex.
+/// Whitespace is ASCII's with the vertical tab, as every dialect here reads it and the loader trims it.
+pub fn body_end(sql: &str, dialect: Dialect, text: Option<MysqlText>) -> Option<usize> {
+    let lexed = lex_text(sql, dialect, Named::Dialect, text.unwrap_or_default()).ok()?;
     let b = sql.as_bytes();
-    let trimmed = sql.trim_end_matches(|c: char| c.is_ascii_whitespace()).len();
+    let space = |c: u8| c.is_ascii_whitespace() || c == 0x0b;
+    let trimmed = sql.trim_end_matches(|c: char| c.is_ascii() && space(c as u8)).len();
     let comment = |text: &str| text.starts_with("--") || text.starts_with("/*") || (dialect == Dialect::Mysql && text.starts_with('#'));
     let mut end = trimmed;
     loop {
-        while end > 0 && b[end - 1].is_ascii_whitespace() {
+        while end > 0 && space(b[end - 1]) {
             end -= 1;
         }
         if end > 0 && b[end - 1] == b';' {
@@ -1789,7 +1792,7 @@ mod tests {
     #[test]
     fn a_statement_ends_at_its_last_token_before_semicolons_and_comments() {
         fn end(sql: &str, dialect: Dialect) -> Option<&str> {
-            body_end(sql, dialect).map(|at| &sql[..at])
+            body_end(sql, dialect, None).map(|at| &sql[..at])
         }
         assert_eq!(end("select 1", Dialect::Postgres), None);
         assert_eq!(end("select 1  \n", Dialect::Postgres), None);
@@ -1803,5 +1806,9 @@ mod tests {
         assert_eq!(end("select ';' as t; -- x", Dialect::Sqlite), Some("select ';' as t"));
         // SQLite reads a block comment left open to the end of the text.
         assert_eq!(end("select 1 /* a note  ", Dialect::Sqlite), Some("select 1"));
+        assert_eq!(end("select 1;\x0b", Dialect::Postgres), Some("select 1"));
+        // A string ending in a backslash ends there where the session's mode has NO_BACKSLASH_ESCAPES.
+        let plain = MysqlText { backslash_escapes: false, ansi_quotes: false };
+        assert_eq!(body_end("select '\\' as t;", Dialect::Mysql, Some(plain)).map(|at| &"select '\\' as t;"[..at]), Some("select '\\' as t"));
     }
 }

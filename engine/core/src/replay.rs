@@ -162,7 +162,7 @@ fn round<Db: Database>(sql: &str, answers: &mut Answers<Db::Describe>) -> Result
         Response::Analysis { mut analysis } => {
             analysis.comment = crate::comment::prose(sql, Db::DIALECT);
             if let Some(outer) = analysis.outer.as_mut() {
-                outer.end = crate::lex::body_end(&analysis.rewritten.sql, Db::DIALECT);
+                outer.end = crate::lex::body_end(&analysis.rewritten.sql, Db::DIALECT, analysis.sql_mode);
             }
             Ok(Round::Done(Box::new(analysis)))
         }

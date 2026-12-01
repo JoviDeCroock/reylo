@@ -109,7 +109,9 @@ export function variantModule<D extends Dialect>(query: QueryModule<D>, options:
   // The statement up to its last token, where the engine found one followed by semicolons or
   // comments: a semicolon can't stand inside the parentheses around it, and SQLite reads a block
   // comment left open to the end of the text.
-  const inner = outer!.end === undefined ? base.text : base.text.slice(0, outer!.end);
+  // Where it doesn't (a query defined by hand), a semicolon that ends the text is one all the same:
+  // a string or a name can't end it, and one in a comment ends nothing.
+  const inner = outer!.end === undefined ? base.text.replace(/(?:[ \t\n\r\f\v]*;)+[ \t\n\r\f\v]*$/, "") : base.text.slice(0, outer!.end);
   const opening = "select * from (\n";
   let text = `${opening}${inner}\n) reylo_variant`;
   const marks: (readonly [number, number])[] = base.marks?.map(([start, end]) => [start + opening.length, end + opening.length] as const) ?? [];
