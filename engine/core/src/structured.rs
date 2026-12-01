@@ -1320,6 +1320,31 @@ fn text_member(m: &Member) -> bool {
     m.schema.is_none() && matches!(base, "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" | "enum" | "set")
 }
 
+/// Whether a MySQL text member's type says more than its name and length or labels: a character
+/// set, or a word that stands for one or for its binary collation (`ascii`, `unicode`, `binary`),
+/// which the expansion keeps as written.
+fn text_qualified(m: &Member) -> bool {
+    let t = mysql_type(&m.ty);
+    let head = t.find(['(', ' ']).unwrap_or(t.len());
+    let mut rest = &t[head..];
+    if rest.starts_with('(') {
+        // The length or the labels, whose quotes may hold a parenthesis or a space.
+        let (mut quoted, mut end) = (false, rest.len());
+        for (i, c) in rest.char_indices() {
+            match c {
+                '\'' => quoted = !quoted,
+                ')' if !quoted => {
+                    end = i + 1;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        rest = &rest[end..];
+    }
+    !rest.trim().is_empty()
+}
+
 /// What the expansion writes for `found`, standing where the author put it.
 pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server) -> Lowered {
     // A typed JSON parameter is the dialect's JSON parameter, its schema left out: Postgres
@@ -1504,7 +1529,15 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
         Dialect::Clickhouse => unreachable!("ClickHouse's parameters carry their types, so its engine never runs this pass"),
         Dialect::Mysql => {
             // A binary member is read as its hexadecimal text and decoded with UNHEX().
-            let table = |w: &mut Writer, ordinal: bool, alias: &str| {
+            // A text member a read selects is declared in the database's character set, so that a
+            // character the set lacks is an error rather than a `?` (a column with none takes the
+            // connection's), and in its collation, which picks an ENUM's or a SET's label; one whose
+            // type names its own set is kept as written.
+            let own = |m: &Member| match &server.collation {
+                Some((charset, collation)) if text_member(m) && !text_qualified(m) && !server.mariadb => Some((charset, collation)),
+                _ => None,
+            };
+            let table = |w: &mut Writer, ordinal: bool, alias: &str, read: bool| {
                 w.push("JSON_TABLE(");
                 w.placeholder(placeholder);
                 w.push(if found.one { ", '$' COLUMNS (" } else { ", '$[*]' COLUMNS (" });
@@ -1515,7 +1548,15 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
                     if k > 0 {
                         w.push(", ");
                     }
-                    let ty = if m.schema.is_some() { json_type(m, dialect) } else if binary(m, dialect) { "longtext".to_string() } else { m.ty.clone() };
+                    let ty = if m.schema.is_some() {
+                        json_type(m, dialect)
+                    } else if binary(m, dialect) {
+                        "longtext".to_string()
+                    } else if let Some((charset, collation)) = own(m).filter(|_| read) {
+                        format!("{} CHARACTER SET {charset} COLLATE {collation}", m.ty)
+                    } else {
+                        m.ty.clone()
+                    };
                     w.member(k, &format!("{} {ty} PATH {} ERROR ON ERROR", q(&m.name), path(&m.name)));
                 }
                 w.push(&format!(")) AS {alias}"));
@@ -1539,7 +1580,7 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
                 w.push(") SELECT ");
                 w.list(ms.iter().map(|m| value(m, &alias)).collect(), &mut lists);
                 w.push(" FROM ");
-                table(&mut w, !found.one, &alias);
+                table(&mut w, !found.one, &alias, false);
                 if !found.one {
                     w.push(&format!(" ORDER BY {alias}.`reylo.n`"));
                 }
@@ -1548,21 +1589,21 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
                 // a locking clause over a query that reads a table function ("Table r appears in
                 // multiple locking clauses") and LATERAL before one. A text member is given the
                 // database's collation explicitly, so that it compares with a column of any
-                // collation, a literal and a parameter; the JSON_TABLE's own column has the
-                // connection's (docs/structured-params.md, Positions).
+                // collation of its character set, a literal and a parameter, and keeps a lookup
+                // on an index (docs/structured-params.md, Positions).
                 w.push("(SELECT ");
                 for (k, m) in ms.iter().enumerate() {
                     if k > 0 {
                         w.push(", ");
                     }
-                    let read = match &server.collation {
-                        Some((charset, collation)) if text_member(m) && !server.mariadb => format!("CONVERT(`reylo.j`.{} USING {charset}) COLLATE {collation}", q(&m.name)),
-                        _ => value(m, "`reylo.j`"),
+                    let read = match own(m) {
+                        Some((_, collation)) => format!("`reylo.j`.{} COLLATE {collation}", q(&m.name)),
+                        None => value(m, "`reylo.j`"),
                     };
                     w.member(k, &format!("{read} AS {}", q(&m.name)));
                 }
                 w.push(" FROM ");
-                table(&mut w, false, "`reylo.j`");
+                table(&mut w, false, "`reylo.j`", true);
                 w.push(&format!(") AS {alias}"));
             }
         }
@@ -2652,8 +2693,20 @@ mod tests {
         let my = |server: &Server| expand(sql, find(sql, Dialect::Mysql, server).unwrap(), Dialect::Mysql, server).sql;
         assert_eq!(
             my(&mysql_8()),
-            "select t.id from t join (SELECT `reylo.j`.`id` AS `id`, CONVERT(`reylo.j`.`x` USING utf8mb4) COLLATE utf8mb4_0900_ai_ci AS `x`, UNHEX(`reylo.j`.`data`) AS `data` FROM JSON_TABLE(:p, '$[*]' COLUMNS (`id` bigint PATH '$.\"id\"' ERROR ON ERROR, `x` varchar(32) PATH '$.\"x\"' ERROR ON ERROR, `data` longtext PATH '$.\"data\"' ERROR ON ERROR)) AS `reylo.j`) AS r on r.x = t.x for update"
+            "select t.id from t join (SELECT `reylo.j`.`id` AS `id`, `reylo.j`.`x` COLLATE utf8mb4_0900_ai_ci AS `x`, UNHEX(`reylo.j`.`data`) AS `data` FROM JSON_TABLE(:p, '$[*]' COLUMNS (`id` bigint PATH '$.\"id\"' ERROR ON ERROR, `x` varchar(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci PATH '$.\"x\"' ERROR ON ERROR, `data` longtext PATH '$.\"data\"' ERROR ON ERROR)) AS `reylo.j`) AS r on r.x = t.x for update"
         );
+        // In a database of another character set, the member is declared in it, so that a character it lacks is an error, and compares in its collation.
+        let latin1 = Server::of(&[vec![serde_json::json!("8.4.11"), serde_json::json!("latin1"), serde_json::json!("latin1_swedish_ci")]]);
+        assert!(my(&latin1).contains("`reylo.j`.`x` COLLATE latin1_swedish_ci AS `x`") && my(&latin1).contains("`x` varchar(32) CHARACTER SET latin1 COLLATE latin1_swedish_ci PATH"), "{}", my(&latin1));
+        // A member whose type names its character set, or `binary` for its binary collation, is read as written.
+        let sql = "select r.y from :p::rows(y varchar(8) character set utf8mb4, z enum('a (b)', 'c d'), w char(2) binary) r";
+        let written = expand(sql, find(sql, Dialect::Mysql, &latin1).unwrap(), Dialect::Mysql, &latin1).sql;
+        assert!(written.contains("`reylo.j`.`y` AS `y`") && written.contains("`y` varchar(8) character set utf8mb4 PATH"), "{written}");
+        assert!(written.contains("`reylo.j`.`z` COLLATE latin1_swedish_ci AS `z`") && written.contains("CHARACTER SET latin1 COLLATE latin1_swedish_ci PATH '$.\"z\"'"), "{written}");
+        assert!(written.contains("`reylo.j`.`w` AS `w`"), "{written}");
+        // An insert's members take the target columns' character sets when stored, so they are declared as written.
+        let sql = "insert into t :p::rows(x varchar(32) not null)";
+        assert!(!expand(sql, find(sql, Dialect::Mysql, &latin1).unwrap(), Dialect::Mysql, &latin1).sql.contains("CHARACTER SET"));
         // Without the collation (a server that did not say), the column as it is.
         assert!(my(&Server::default()).contains("(SELECT `reylo.j`.`id` AS `id`, `reylo.j`.`x` AS `x`, "));
         // MariaDB compares its JSON_TABLE's text with any column already, and reads a JSON null as SQL NULL.
