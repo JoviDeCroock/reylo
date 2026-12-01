@@ -45,6 +45,14 @@ async function checks(q: Query<{ team_id: number }, Post, "many", "postgres" | "
   assert.equal(await total(count(q, { where: { points: { gt: 7 } } })), 2);
   assert.equal(await total(count(q, { where: { author: null, title: { startsWith: "b" } } })), 1);
   assert.throws(() => count(q, { take: 1 } as never), /A count takes where, and no option "take"/);
+  // A count reads its where alone, even from an object whose class has a page.
+  class Filters {
+    where = { points: { gt: 7 } };
+    get skip() {
+      return 1;
+    }
+  }
+  assert.equal(await total(count(q, new Filters() as never)), 2);
   assert.deepEqual(ids(await run(variant(q, {}))), [1, 2, 3, 5]);
   assert.deepEqual((await run(variant(q, { where: { points: { gt: 7 } }, orderBy: { points: "desc" } }))).map((r) => r.id), [3, 2]);
   assert.deepEqual(ids(await run(variant(q, { where: { author: null } }))), [2]);

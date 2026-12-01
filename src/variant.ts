@@ -80,7 +80,9 @@ export function countModule<D extends Dialect>(query: QueryModule<D>, options: C
 
 // A variant and a count write the same query around the statement, and refuse the same queries:
 // the count takes its where alone, and counts the rows it keeps.
-function around<D extends Dialect>(query: QueryModule<D>, options: VariantOptions<Record<string, unknown>>, mode: "rows" | "count"): QueryModule<D> {
+function around<D extends Dialect>(query: QueryModule<D>, given: VariantOptions<Record<string, unknown>>, mode: "rows" | "count"): QueryModule<D> {
+  // A count reads its where and nothing else, whatever else the object holds or inherits.
+  const options: VariantOptions<Record<string, unknown>> = mode === "rows" ? given : { where: given.where };
   const where = query.source ? `${query.source}: ` : "";
   const say = (why: string) => (mode === "count" ? why.replace(/^A variant\b/, "A count") : why);
   // A query a variant can't wrap is the code's error; an option it can't take may be a request's.
@@ -119,7 +121,7 @@ function around<D extends Dialect>(query: QueryModule<D>, options: VariantOption
     seen.set(folded, name);
     kinds.set(name, kind);
   }
-  for (const key of Object.keys(options)) if (!(mode === "rows" ? OPTIONS : COUNT_OPTIONS).has(key)) reject(`A variant takes ${mode === "rows" ? "where, orderBy, take and skip" : "where"}, and no option "${key}".`);
+  for (const key of Object.keys(given)) if (!(mode === "rows" ? OPTIONS : COUNT_OPTIONS).has(key)) reject(`A variant takes ${mode === "rows" ? "where, orderBy, take and skip" : "where"}, and no option "${key}".`);
   const base = compile(query);
   const quote = dialect === "mysql" ? (n: string) => `\`${n.replaceAll("`", "``")}\`` : (n: string) => `"${n.replaceAll('"', '""')}"`;
   // The statement up to its last token, where the engine found one followed by semicolons or
