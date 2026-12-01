@@ -1788,7 +1788,9 @@ mod tests {
 
     #[test]
     fn a_statement_ends_at_its_last_token_before_semicolons_and_comments() {
-        let end = |sql: &str, dialect| body_end(sql, dialect).map(|at| &sql[..at]);
+        fn end(sql: &str, dialect: Dialect) -> Option<&str> {
+            body_end(sql, dialect).map(|at| &sql[..at])
+        }
         assert_eq!(end("select 1", Dialect::Postgres), None);
         assert_eq!(end("select 1  \n", Dialect::Postgres), None);
         assert_eq!(end("select 1;", Dialect::Postgres), Some("select 1"));

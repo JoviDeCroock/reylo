@@ -162,7 +162,7 @@ async function builtRefusals(url: string, extra: Record<string, string | undefin
       const v = variant(q, { where: { id: 1 }, take: 2, skip: 1 });
       // The statement is the file's up to its last token: a semicolon or comment after it is left out, one in a string kept.
       if (raw.includes("';--'")) assert.ok(v.sql.includes("';--' as title"), v.sql);
-      assert.ok(!/;\s*(?:--[^\n]*)?\n\) reylo_variant/.test(v.sql), v.sql);
+      assert.ok(!/;\s*(?:-- a note|# a note)?\n\) reylo_variant/.test(v.sql), v.sql);
     }
     else assert.throws(() => variant(q, { where: { id: 1 } }), (e: Error) => e.message.includes(refused), raw);
   }
