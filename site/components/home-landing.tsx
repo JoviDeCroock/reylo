@@ -70,8 +70,8 @@ export function HomeLanding({ stars, agentPrompt }: { stars?: number; agentPromp
       <div className="ml rh rh-home">
         <Nav stars={stars} />
         <Hero agentPrompt={agentPrompt} />
-        <Pillars />
         <Logos />
+        <Pillars />
         <section id="reylo" className="rh-part">
           <PartHead chip="Inference engine" title="Import SQL into TypeScript, fully typed">
             Reylo infers type information from SQL queries, against a live database.
@@ -662,25 +662,36 @@ function Drivers() {
 
 /* ── The parts between sections, the call to action and the foot ────────── */
 
-/** Under the hero, the databases and hosts Reylo works with: databases on the first row, hosts on the second (2×4 grid on phones). */
+/** The databases and hosts in two even desktop rows (6 + 5); on phones, CSS collapses them into a 3-up database row over a 2×4 host grid. */
+const LOGOS = [
+  ...DATABASES.map((logo) => ({ logo, kind: 'db' as const })),
+  ...HOSTS.map((logo) => ({ logo, kind: 'host' as const })),
+];
+const LOGO_ROWS = [LOGOS.slice(0, Math.ceil(LOGOS.length / 2)), LOGOS.slice(Math.ceil(LOGOS.length / 2))];
+
+/** Under the hero, the databases and hosts Reylo works with, under a small title that says so. */
 function Logos() {
-  const renderLogo = (t: (typeof DATABASES)[number]) => (
-    <span key={t.name} title={t.name}>
-      <svg viewBox={t.viewBox} fill="currentColor" aria-hidden="true">
-        {t.paths.map((d) => (
-          <path key={d} d={d} />
-        ))}
-      </svg>
-      {t.name.replace(/ and Aurora$/, '')}
-    </span>
-  );
   return (
     <section className="rh-logos" aria-labelledby="rh-works-with">
       <h2 id="rh-works-with" className="rh-logos-title">
         Works with
       </h2>
-      <div className="rh-logos-row rh-logos-dbs">{DATABASES.map(renderLogo)}</div>
-      <div className="rh-logos-row rh-logos-hosts">{HOSTS.map(renderLogo)}</div>
+      <div className="rh-logos-rows">
+        {LOGO_ROWS.map((row, i) => (
+          <div key={i} className="rh-logos-row">
+            {row.map(({ logo: t, kind }) => (
+              <span key={t.name} className={kind === 'db' ? 'rh-logo-db' : 'rh-logo-host'} title={t.name}>
+                <svg viewBox={t.viewBox} fill="currentColor" aria-hidden="true">
+                  {t.paths.map((d) => (
+                    <path key={d} d={d} />
+                  ))}
+                </svg>
+                {t.name.replace(/ and Aurora$/, '')}
+              </span>
+            ))}
+          </div>
+        ))}
+      </div>
     </section>
   );
 }

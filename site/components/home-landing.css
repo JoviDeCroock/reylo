@@ -263,8 +263,8 @@
   padding-bottom: 6rem;
 }
 
-/* On a wide window, the Migrate hero fills the window under the 4rem nav; the homepage hero stays
-   tighter so the two pillar cards sit right below it without a long gap. */
+/* On a wide window, the hero fills the window under the 4rem nav, its content centred, up to 60rem
+   tall, so a tall window doesn't spread it out. */
 @media (min-width: 1024px) {
   .rh-hero-split {
     min-height: min(calc(100svh - 4rem), 60rem);
@@ -272,15 +272,9 @@
     padding-bottom: 4rem;
     align-content: center;
   }
-
-  .rh-home .rh-hero-split {
-    min-height: 0;
-    padding-top: 4.5rem;
-    padding-bottom: 3.5rem;
-  }
 }
 
-/* ── Two-pillar cards under the homepage hero ──
+/* ── Two-pillar cards under the logo rows ──
    Half-width side by side on desktop, stacked full-width on narrow screens, each with a 3-line
    dark code peek so visitors see query typing vs schema migrations immediately. */
 .rh-pillars {
@@ -289,7 +283,7 @@
   gap: 1.5rem;
   max-width: 1280px;
   margin: 0 auto;
-  padding: 0 3rem 4.5rem;
+  padding: 0 3rem 1rem;
 }
 
 .rh-pillar {
@@ -758,6 +752,11 @@
   color: var(--color-fd-muted-foreground);
 }
 
+.rh-logos-rows {
+  display: grid;
+  gap: 1.25rem;
+}
+
 .rh-logos-row {
   display: flex;
   flex-wrap: wrap;
@@ -1015,15 +1014,22 @@
     font-size: 0.8125rem;
   }
 
-  .rh-logos-dbs {
-    gap: 0.75rem 1.5rem;
+  .rh-logos-rows {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 0.875rem 0.5rem;
+    justify-items: center;
   }
 
-  .rh-logos-hosts {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 0.875rem 0.75rem;
-    justify-items: center;
+  .rh-logos-row {
+    display: contents;
+  }
+
+  .rh-logo-db {
+    grid-column: span 2;
+  }
+
+  .rh-logo-host {
+    grid-column: span 3;
   }
 
   .rh-logos svg {
