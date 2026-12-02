@@ -1763,7 +1763,7 @@ fn type_class(def: &str) -> super::TypeClass {
         // A timestamp is a moment, kept in UTC; a datetime is a wall-clock time.
         "datetime" => TypeClass::Timestamp { zone: false, precision: p.unwrap_or(0) },
         "timestamp" => TypeClass::Timestamp { zone: true, precision: p.unwrap_or(0) },
-        "time" => TypeClass::Time { precision: p.unwrap_or(0) },
+        "time" => TypeClass::Time { zone: false, precision: p.unwrap_or(0) },
         "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" => TypeClass::Text,
         "json" => TypeClass::Jsonb,
         _ => TypeClass::Other,

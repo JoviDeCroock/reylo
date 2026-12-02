@@ -6092,7 +6092,8 @@ fn losses(before: &crate::diff::Schema, after: &crate::diff::Schema, alterer: &d
             lost.push(id.clone());
         }
     }
-    (lost, plan.narrowings)
+    // A conversion through text is the plan's own: the migration wrote its own.
+    (lost, plan.narrowings.into_iter().filter(|(_, why)| !why.ends_with(crate::diff::NO_CAST) && !why.ends_with(crate::diff::THROUGH_TEXT)).collect())
 }
 
 /// A table as a statement names it: its schema where it says one, and its name, each as the

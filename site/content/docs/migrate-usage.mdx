@@ -633,6 +633,8 @@ $ reylo migrate new dates_only --drop events.price,events.starts_at --blocking
 
 A change that fails on an existing value, such as a shorter `varchar`, isn't asked about. The migration fails on that row instead. On SQLite, only a change from text to a number loses values.
 
+Changing between Postgres types with no cast (like `integer` to `interval`) is refused too. Without a cast, values convert through text. One enum to another still converts by label.
+
 ### Partitioned tables
 
 Postgres can't partition a table in place:

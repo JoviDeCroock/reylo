@@ -22,7 +22,7 @@ alter table t alter column f type double precision;
 alter table t alter column g type timestamp without time zone using g::timestamp without time zone;
 alter table t alter column h type jsonb using h::jsonb;
 alter table t alter column i type jsonb;
-alter table t alter column j type interval day using j::text::interval day;
+alter table t alter column j type interval day;
 alter table t alter column k type timestamp without time zone;
 alter table t alter column l type time(0) without time zone;
 alter table t alter column m type timestamp(2) without time zone;

@@ -4249,7 +4249,7 @@ fn carried_over(from: &Object, to: &Object) -> (Vec<String>, Vec<String>) {
         }
         moved
     };
-    let (domains_before, domains_after) = domains_moved(from, to, &both);
+    let (domains_before, domains_after) = domains_moved(from, to, &both, &Moved::through_text);
     before.extend(domains_before);
     after.extend(domains_after);
     before.extend(attributes_moved(from, to));
@@ -4272,6 +4272,11 @@ impl Moved {
         self.had_default.then(|| format!("alter table {} alter column {} drop default", self.table, self.column))
     }
 
+    /// The column moved to its type again through its text: an enum's labels, or a type's own text.
+    fn through_text(&self) -> String {
+        format!("alter table {} alter column {} type {} using {}::text::{}", self.table, self.column, self.ty, self.column, self.ty)
+    }
+
     fn default_back(&self) -> Option<String> {
         (!self.default.is_empty()).then(|| format!("alter table {} alter column {} set default {}", self.table, self.column, self.default))
     }
@@ -4285,7 +4290,7 @@ fn carried(o: &Object, what: &str) -> Vec<Vec<String>> {
 /// The domains over a type made again that `from` and `to` both carry, made again as the target
 /// has them (the old set aside and dropped at the end), with their grants and comment, and their
 /// columns moved to them: the statements before the old type is dropped, and the drops.
-fn domains_moved(from: &Object, to: &Object, both: &dyn Fn(&[String], &[String]) -> Vec<Moved>) -> (Vec<String>, Vec<String>) {
+fn domains_moved(from: &Object, to: &Object, both: &dyn Fn(&[String], &[String]) -> Vec<Moved>, moving: &dyn Fn(&Moved) -> String) -> (Vec<String>, Vec<String>) {
     let (mut before, mut after) = (Vec::new(), Vec::new());
     let had = carried(from, DOMAIN);
     for d in carried(to, DOMAIN) {
@@ -4298,7 +4303,7 @@ fn domains_moved(from: &Object, to: &Object, both: &dyn Fn(&[String], &[String])
         before.extend(metadata.split(";\n").filter(|m| !m.is_empty()).map(String::from));
         for m in both(had_users, users) {
             before.extend(m.defaultless());
-            before.push(format!("alter table {} alter column {} type {} using {}::text::{}", m.table, m.column, m.ty, m.column, m.ty));
+            before.push(moving(&m));
             before.extend(m.default_back());
         }
         after.push(format!("drop domain {}", if schema.is_empty() { set_aside } else { format!("{schema}.{set_aside}") }));
@@ -4330,6 +4335,11 @@ fn attribute_columns(from: &Object, to: &Object) -> Vec<Moved> {
 /// The columns of its own a domain carries, as fields.
 fn columns_of(o: &Object) -> Vec<String> {
     o.extra.iter().find_map(|l| l.strip_prefix(COLUMNS_OF)).map(|l| l.split(SEP).map(String::from).collect()).unwrap_or_default()
+}
+
+/// A domain's base type, without its collation.
+fn domain_base(o: &Object) -> String {
+    o.extra.iter().find_map(|l| l.strip_prefix("base ")).map(|b| b.split(" collate ").next().unwrap_or(b).to_string()).unwrap_or_default()
 }
 
 /// Whether a domain's base type changes, which makes it again.
@@ -4536,26 +4546,93 @@ pub struct PostgresAlterer {
     pub strings: BTreeSet<String>,
     /// Every other cast the server has, made only when written (`::`).
     pub explicit: BTreeSet<(String, String)>,
+    /// The enums and domains of the schema a plan starts from and of the one it reaches.
+    pub types: std::cell::RefCell<[BTreeMap<String, TypeOf>; 2]>,
+}
+
+/// What a type a column's values convert by is: an enum, whose values convert to another enum's by
+/// their labels, or a domain, whose values are those of its base type.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TypeOf {
+    Enum,
+    Domain(String),
+}
+
+/// How a column's values of one type become another's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Conversion {
+    /// The server converts them itself, in assignment: no `using`.
+    Assigned,
+    /// By a cast the server has, written.
+    Cast,
+    /// Through their text, which the server has no cast for: kept only from one enum to another,
+    /// by its labels; any other pair `narrows` refuses, since the text of a value need not mean
+    /// the same as the other type (an integer of milliseconds read as seconds of an interval).
+    Text,
 }
 
 impl PostgresAlterer {
-    /// The casts the server behind `db` makes in assignment.
+    /// The casts the server behind `db` makes in assignment, named as the schema's columns name
+    /// their types: read under an empty search_path, which qualifies every type outside pg_catalog.
     pub async fn read(db: &mut Db, version: i64) -> Result<PostgresAlterer, Error> {
-        let rows = db.rows("select format_type(castsource, null) as s, format_type(casttarget, null) as t, castcontext as c from pg_cast").await?;
+        db.exec("set search_path = ''").await?;
+        let read = async {
+            let rows = db.rows("select format_type(castsource, null) as s, format_type(casttarget, null) as t, castcontext as c from pg_cast").await?;
+            let strings = db.rows("select format_type(oid, null) as t from pg_type where typcategory = 'S'").await?;
+            Ok::<_, Error>((rows, strings))
+        }
+        .await;
+        db.exec("reset search_path").await?;
+        let (rows, strings) = read?;
         let assignment = rows.iter().filter(|r| r.text("c") != "e").map(|r| (r.text("s").to_string(), r.text("t").to_string())).collect();
         let explicit = rows.iter().filter(|r| r.text("c") == "e").map(|r| (r.text("s").to_string(), r.text("t").to_string())).collect();
-        let strings = db.rows("select format_type(oid, null) as t from pg_type where typcategory = 'S'").await?.iter().map(|r| r.text("t").to_string()).collect();
-        Ok(PostgresAlterer { version, assignment, strings, explicit })
+        let strings = strings.iter().map(|r| r.text("t").to_string()).collect();
+        Ok(PostgresAlterer { version, assignment, strings, explicit, types: Default::default() })
     }
 
-    /// Whether a written cast takes a value of type `from` to `to`: one the server has, or the
-    /// conversion of a string type's text into any type.
-    fn casts(&self, from: &str, to: &str) -> bool {
-        static MODIFIER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\(\d+(,\d+)?\)").expect("a valid pattern"));
-        let bare = |t: &str| MODIFIER.replace_all(t, "").into_owned();
-        let (from, to) = (bare(from), bare(to));
+    /// A type as its values are, with whether it is an enum: a domain as the type under it, as far
+    /// down as domains go, in the schema the plan starts from or (`target`) the one it reaches.
+    fn underlying(&self, ty: &str, target: bool) -> (String, bool) {
+        let types = self.types.borrow();
+        let known = &types[usize::from(target)];
+        let (mut element, mut array) = (ty.to_string(), false);
+        let mut is_enum = false;
+        for _ in 0..=known.len() {
+            // A domain over an array is an array of the array's element.
+            if let Some(e) = element.strip_suffix("[]") {
+                element = e.to_string();
+                array = true;
+            }
+            match known.get(&element) {
+                Some(TypeOf::Domain(base)) => element = base.clone(),
+                Some(TypeOf::Enum) => {
+                    is_enum = true;
+                    break;
+                }
+                None => break,
+            }
+        }
+        if array {
+            element.push_str("[]");
+        }
+        (element, is_enum)
+    }
+
+    /// How a column's values of type `from` become `to`. The same type with another modifier
+    /// (`varchar(10)`, PostGIS's `geometry(Point,4326)`, an interval's fields) is assigned, the server
+    /// checking each value against it.
+    fn conversion(&self, from: &str, to: &str) -> Conversion {
+        let ((from, _), (to, _)) = (self.underlying(from, false), self.underlying(to, true));
+        let (from, to) = (unmodified(&from), unmodified(&to));
         let (from_elem, to_elem) = (from.trim_end_matches("[]"), to.trim_end_matches("[]"));
-        self.assigns(&from, &to) || self.strings.contains(from_elem) || self.explicit.contains(&(from_elem.to_string(), to_elem.to_string()))
+        let assigns = from.ends_with("[]") == to.ends_with("[]") && (from_elem == to_elem || self.strings.contains(to_elem) || self.assignment.contains(&(from_elem.to_string(), to_elem.to_string())));
+        if assigns {
+            Conversion::Assigned
+        } else if self.strings.contains(from_elem) || self.explicit.contains(&(from_elem.to_string(), to_elem.to_string())) || self.assignment.contains(&(from_elem.to_string(), to_elem.to_string())) {
+            Conversion::Cast
+        } else {
+            Conversion::Text
+        }
     }
 
     /// Whether a column of type `from` becomes `to` without an explicit cast: the same type with
@@ -4563,15 +4640,39 @@ impl PostgresAlterer {
     /// That conversion refuses a value the new type cannot hold (a string too long for its
     /// `varchar(n)`, an integer out of range), where an explicit cast would cut it to fit.
     fn assigns(&self, from: &str, to: &str) -> bool {
-        static MODIFIER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\(\d+(,\d+)?\)").expect("a valid pattern"));
-        let bare = |t: &str| MODIFIER.replace_all(t, "").into_owned();
-        let (from, to) = (bare(from), bare(to));
-        let (from_elem, to_elem) = (from.trim_end_matches("[]"), to.trim_end_matches("[]"));
-        if from.ends_with("[]") != to.ends_with("[]") {
-            return false;
-        }
-        from_elem == to_elem || self.strings.contains(to_elem) || self.assignment.contains(&(from_elem.to_string(), to_elem.to_string()))
+        self.conversion(from, to) == Conversion::Assigned
     }
+
+    /// Where the server has no cast from `from` to `to`, and the values would go through their text
+    /// with no meaning to keep, what that loses, as `narrows` says it. One enum's labels go to
+    /// another's: a value with no label there fails the change.
+    fn no_cast(&self, from: &str, to: &str) -> Option<String> {
+        let ((x, x_enum), (y, y_enum)) = (self.underlying(from, false), self.underlying(to, true));
+        let enums = x_enum && y_enum && x.ends_with("[]") == y.ends_with("[]");
+        (self.conversion(from, to) == Conversion::Text && !enums).then(|| super::NO_CAST.to_string())
+    }
+
+    /// What a change of a column's values from `from` to `to` loses without failing, written after
+    /// the types: a narrower type (a domain's base type's), or their text with no cast.
+    fn loss(&self, from: &str, to: &str) -> Option<String> {
+        let (x, y) = (self.underlying(from, false).0, self.underlying(to, true).0);
+        super::narrowing(&type_class(&x), &type_class(&y)).map(|why| format!("which {why}")).or_else(|| self.no_cast(from, to))
+    }
+}
+
+/// A type without its modifier, as `pg_cast` names it: `numeric(10,2)` as `numeric`, PostGIS's
+/// `geometry(Point,4326)` as `geometry`, `timestamp(3) with time zone` as `timestamp with time zone`,
+/// and an interval of some fields (`interval day`, `interval second(3)`) as `interval`.
+fn unmodified(ty: &str) -> String {
+    static MODIFIER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\([^()]*\)").expect("a valid pattern"));
+    static INTERVAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^interval [a-z ]+").expect("a valid pattern"));
+    let ty = MODIFIER.replace_all(ty, "").into_owned();
+    let array = if ty.ends_with("[]") { "[]" } else { "" };
+    let element = ty.trim_end_matches("[]");
+    if INTERVAL.is_match(element) {
+        return format!("interval{array}");
+    }
+    ty
 }
 
 /// A Postgres column type, as format_type writes it, for a change that may lose values.
@@ -4592,7 +4693,7 @@ fn type_class(ty: &str) -> TypeClass {
         "numeric" => TypeClass::Numeric(params.map(|(_, s)| s.unwrap_or(0))),
         "date" => TypeClass::Date,
         "timestamp with time zone" | "timestamp without time zone" => TypeClass::Timestamp { zone: base.ends_with("with time zone"), precision: params.map_or(6, |(p, _)| p) },
-        "time with time zone" | "time without time zone" => TypeClass::Time { precision: params.map_or(6, |(p, _)| p) },
+        "time with time zone" | "time without time zone" => TypeClass::Time { zone: base.ends_with("with time zone"), precision: params.map_or(6, |(p, _)| p) },
         "text" | "character varying" | "character" | "name" | "citext" | "\"char\"" => TypeClass::Text,
         "json" => TypeClass::Json,
         "jsonb" => TypeClass::Jsonb,
@@ -4645,15 +4746,86 @@ impl Alterer for PostgresAlterer {
 
     fn narrows(&self, from: &Object, to: &Object) -> Option<String> {
         let (a, b) = (parse_column(&from.def).ty, parse_column(&to.def).ty);
+        // A domain's values are its base type's, an array's or not.
+        let (ua, ub) = (self.underlying(&a, false).0, self.underlying(&b, true).0);
         // An array's elements change as values of their type do, a value made an array of one
         // among them.
-        if a.ends_with("[]") && !b.ends_with("[]") {
+        if ua.ends_with("[]") && !ub.ends_with("[]") {
             return Some(format!("changes from {a} to {b}, which keeps only each array's first element"));
         }
         let element = |t: &str| t.strip_suffix("[]").unwrap_or(t).to_string();
-        let (x, y) = if b.ends_with("[]") { (element(&a), element(&b)) } else { (a.clone(), b.clone()) };
-        let why = super::narrowing(&type_class(&x), &type_class(&y))?;
-        Some(format!("changes from {a} to {b}, which {why}"))
+        let (x, y) = if ub.ends_with("[]") { (element(&ua), element(&ub)) } else { (ua, ub) };
+        let why = self.loss(&x, &y)?;
+        Some(format!("changes from {a} to {b}, {why}"))
+    }
+
+    fn narrows_columns(&self, from: &Object, to: &Object) -> Vec<(String, String)> {
+        // A domain's base type changing converts its columns' values as theirs would.
+        if !domain_rebased(from, to) {
+            return Vec::new();
+        }
+        let (a, b) = (domain_base(from), domain_base(to));
+        let name = to.id.strip_prefix("type ").unwrap_or(&to.id);
+        // The columns that held its values, by their names before the change (one the change also
+        // renames is the planner's to follow): its own and those of the domains over it, which move
+        // as its values convert, and those of the composite types with an attribute of it, which
+        // move through their text, so that even a cast the server has isn't what converts them.
+        let names = |l: &[String]| -> Vec<String> { l.chunks(4).filter(|c| c.len() == 4).map(|c| format!("column {}.{}", c[0], c[1])).collect() };
+        let mut converted = names(&columns_of(from));
+        let remade = carried(to, DOMAIN);
+        for h in carried(from, DOMAIN) {
+            if let [domain, _, _, users @ ..] = &h[..] {
+                if remade.iter().any(|d| d.first() == Some(domain)) {
+                    converted.extend(names(users));
+                }
+            }
+        }
+        let attributes = carried(to, ATTRIBUTE);
+        let in_text: Vec<String> = carried(from, ATTRIBUTE).iter().filter(|h| attributes.iter().any(|a| a.get(..2) == h.get(..2))).flat_map(|h| names(h.get(3..).unwrap_or_default())).collect();
+        let why = self.loss(&a, &b);
+        // Through text, a new base type reads the old one's text with its own input, which needn't
+        // take it (money's `$12.34` as numeric) or mean the same (a real's shortest decimal read as
+        // a double, a time's offset dropped): it does from one enum's labels to another's, and for
+        // the widenings whose text the wider type reads exactly, which are the ones taken.
+        let ((x, x_enum), (y, y_enum)) = (self.underlying(&a, false), self.underlying(&b, true));
+        let strings = ["text", "character varying"];
+        // A length or a scale on the new type cuts what its input reads (`'abc '` as `varchar(3)`).
+        let widens = unmodified(&y) == y && match (type_class(&x), type_class(&y)) {
+            (TypeClass::Int(p), TypeClass::Int(q)) => p <= q,
+            (TypeClass::Int(_) | TypeClass::Numeric(_), TypeClass::Numeric(_)) => true,
+            (TypeClass::Text, TypeClass::Text) => strings.contains(&unmodified(&x).as_str()) && strings.contains(&unmodified(&y).as_str()),
+            _ => false,
+        };
+        let keeps = x == y || (x_enum && y_enum && x.ends_with("[]") == y.ends_with("[]")) || widens;
+        let why_in_text = why.clone().or_else(|| (!keeps).then(|| super::THROUGH_TEXT.to_string()));
+        let mut out: Vec<(String, String)> = Vec::new();
+        for (columns, why) in [(converted, why), (in_text, why_in_text)] {
+            let Some(why) = why else { continue };
+            for id in columns {
+                if !out.iter().any(|(c, _)| *c == id) {
+                    out.push((id, format!("changes from {a} to {b} with its domain {name}, {why}")));
+                }
+            }
+        }
+        out
+    }
+
+    fn know(&self, from: &Schema, to: &Schema) {
+        let types = |s: &Schema| -> BTreeMap<String, TypeOf> {
+            s.objects
+                .values()
+                .filter(|o| o.kind == Some(Kind::Type))
+                .filter_map(|o| {
+                    let name = o.id.strip_prefix("type ")?.to_string();
+                    if o.def.starts_with("enum (") {
+                        return Some((name, TypeOf::Enum));
+                    }
+                    let base = o.def.starts_with("domain ").then(|| o.extra.iter().find_map(|l| l.strip_prefix("base ")))??;
+                    Some((name, TypeOf::Domain(base.split(" collate ").next().unwrap_or(base).to_string())))
+                })
+                .collect()
+        };
+        *self.types.borrow_mut() = [types(from), types(to)];
     }
 
     fn remakes(&self, from: &Object, to: &Object) -> bool {
@@ -4960,7 +5132,7 @@ impl Alterer for PostgresAlterer {
                 let a = parse_column(&from.def);
                 let tables: Vec<&str> = to.extra.iter().filter_map(|l| l.strip_prefix(TYPED_TABLE)?.split_once(SEP)).map(|(t, _)| t).filter(|t| from.extra.iter().any(|l| l.strip_prefix(TYPED_TABLE).is_some_and(|f| f.split(SEP).next() == Some(*t)))).collect();
                 if !cascade.is_empty() && !tables.is_empty() && a.ty != b.ty && !self.assigns(&a.ty, &b.ty) {
-                    let value = if self.casts(&a.ty, &b.ty) { format!("{name}::{}", b.ty) } else { format!("{name}::text::{}", b.ty) };
+                    let value = if self.conversion(&a.ty, &b.ty) == Conversion::Cast { format!("{name}::{}", b.ty) } else { format!("{name}::text::{}", b.ty) };
                     let mut out: Vec<String> = tables.iter().map(|t| format!("alter table {t} not of")).collect();
                     // Its default, which the conversion takes no `using` to, goes first: the column's
                     // own change sets the target's after.
@@ -5101,39 +5273,40 @@ impl Alterer for PostgresAlterer {
                 if type_changes {
                     out.extend(unmake);
                     let collate = b.collation.as_deref().map(|c| format!(" collate {c}")).unwrap_or_default();
-                    let element = b.ty.strip_suffix("[]").filter(|_| !a.ty.ends_with("[]"));
-                    let first = a.ty.strip_suffix("[]").filter(|_| !b.ty.ends_with("[]"));
+                    // A domain's values are its base type's, an array's or not.
+                    let (ua, ub) = (self.underlying(&a.ty, false).0, self.underlying(&b.ty, true).0);
+                    let element = ub.strip_suffix("[]").filter(|_| !ua.ends_with("[]"));
+                    let first = ua.strip_suffix("[]").filter(|_| !ub.ends_with("[]"));
                     if let Some(from_element) = first {
                         // An array becomes its first element, which `narrows` says loses the rest.
                         let first = first_element(&name);
-                        let value = if self.assigns(from_element, &b.ty) {
-                            first
-                        } else if self.casts(from_element, &b.ty) {
-                            format!("({first})::{}", b.ty)
-                        } else {
-                            format!("({first})::text::{}", b.ty)
+                        let value = match self.conversion(from_element, &b.ty) {
+                            Conversion::Assigned => first,
+                            Conversion::Cast => format!("({first})::{}", b.ty),
+                            Conversion::Text => format!("({first})::text::{}", b.ty),
                         };
                         out.push(format!("{at} type {}{collate} using {value}", b.ty));
                     } else if let Some(element) = element {
                         // A value becomes an array of one element, and a null stays null. Where the
                         // server converts the value in assignment, it does here too, refusing one
                         // the element's type can't hold rather than cutting it to fit.
-                        let value = if self.assigns(&a.ty, element) {
-                            name.clone()
-                        } else if self.casts(&a.ty, element) {
-                            format!("{name}::{element}")
-                        } else {
-                            format!("{name}::text::{element}")
+                        let value = match self.conversion(&a.ty, element) {
+                            Conversion::Assigned => name.clone(),
+                            Conversion::Cast => format!("{name}::{element}"),
+                            Conversion::Text => format!("{name}::text::{element}"),
                         };
                         out.push(format!("{at} type {}{collate} using case when {} then null else array[{value}] end", b.ty, null_test(&name)));
-                    } else if self.assigns(&a.ty, &b.ty) {
-                        out.push(format!("{at} type {}{collate}", b.ty));
-                    } else if self.casts(&a.ty, &b.ty) {
-                        out.push(format!("{at} type {}{collate} using {name}::{}", b.ty, b.ty));
                     } else {
-                        // No cast between them (one enum to another): through their text.
-                        let text = if b.ty.ends_with("[]") { "text[]" } else { "text" };
-                        out.push(format!("{at} type {}{collate} using {name}::{text}::{}", b.ty, b.ty));
+                        match self.conversion(&a.ty, &b.ty) {
+                            Conversion::Assigned => out.push(format!("{at} type {}{collate}", b.ty)),
+                            Conversion::Cast => out.push(format!("{at} type {}{collate} using {name}::{}", b.ty, b.ty)),
+                            // No cast between them: through their text, by an enum's labels (any
+                            // other pair `narrows` refuses until accepted).
+                            Conversion::Text => {
+                                let text = if b.ty.ends_with("[]") { "text[]" } else { "text" };
+                                out.push(format!("{at} type {}{collate} using {name}::{text}::{}", b.ty, b.ty));
+                            }
+                        }
                     }
                     out.extend(remake);
                 }
@@ -5378,20 +5551,30 @@ impl Alterer for PostgresAlterer {
                 // A domain's default, NOT NULL and checks change in place; its base type does not.
                 let part = |o: &Object, what: &str| o.extra.iter().find_map(|l| l.strip_prefix(what)).map(String::from);
                 let name = to.id.strip_prefix("type ")?;
-                // Its base type changes by making it again under its name, its columns moved to the
-                // new one through their text, and its grants and comment set again.
+                // Its base type changes by making it again under its name, its columns (and those of
+                // the domains over it) moved to the new one as the old base type's values become the
+                // new one's, and its grants and comment set again.
                 if part(from, "base ") != part(to, "base ") {
+                    let (old_base, new_base) = (domain_base(from), domain_base(to));
+                    let conversion = self.conversion(&old_base, &new_base);
+                    let moving = |m: &Moved| match conversion {
+                        Conversion::Assigned => format!("alter table {} alter column {} type {}", m.table, m.column, m.ty),
+                        // The server casts the old domain's values to the new one through their base
+                        // types, whatever arrays and domains over it the column's type wraps them in.
+                        Conversion::Cast => format!("alter table {} alter column {} type {} using {}::{}", m.table, m.column, m.ty, m.column, m.ty),
+                        Conversion::Text => m.through_text(),
+                    };
                     let (schema, bare) = split_last(name);
                     let aside = if bare.ends_with('"') { format!("{}__old\"", bare.trim_end_matches('"')) } else { format!("{bare}__old") };
                     let mut out = vec![format!("alter domain {name} rename to {aside}")];
                     out.extend(to.create.iter().cloned());
                     out.extend(to.extra.iter().filter_map(|l| l.strip_prefix(AGAIN)).map(String::from));
-                    let (domains_before, domains_after) = domains_moved(from, to, &columns_both);
+                    let (domains_before, domains_after) = domains_moved(from, to, &columns_both, &moving);
                     out.extend(domains_before);
                     out.extend(attributes_moved(from, to));
                     for m in columns_both(&columns_of(from), &columns_of(to)) {
                         out.extend(m.defaultless());
-                        out.push(format!("alter table {} alter column {} type {} using {}::text::{}", m.table, m.column, m.ty, m.column, m.ty));
+                        out.push(moving(&m));
                         out.extend(m.default_back());
                     }
                     out.extend(domains_after);
@@ -5938,7 +6121,7 @@ mod tests {
 
     #[test]
     fn a_value_made_an_array_narrows_as_its_element_does() {
-        let alterer = PostgresAlterer { version: 180000, assignment: BTreeSet::new(), strings: BTreeSet::new(), explicit: BTreeSet::new() };
+        let alterer = PostgresAlterer { version: 180000, assignment: BTreeSet::new(), strings: BTreeSet::new(), explicit: BTreeSet::new(), types: Default::default() };
         let column = |def: &str| Object { id: "column public.t.c".into(), kind: Some(Kind::Column), def: def.into(), ..Object::default() };
         let narrows = |a: &str, b: &str| alterer.narrows(&column(a), &column(b));
         assert!(narrows("timestamp without time zone", "date[]").is_some_and(|w| w.contains("keeps only the date")));
@@ -5947,5 +6130,113 @@ mod tests {
         assert_eq!(narrows("integer", "integer[]"), None);
         assert!(narrows("integer[]", "integer").is_some_and(|w| w.contains("first element")));
         assert_eq!(narrows("bytea", "bytea[]"), None);
+    }
+
+    #[test]
+    fn a_type_without_its_modifier_is_the_one_pg_cast_names() {
+        assert_eq!(unmodified("numeric(10,2)"), "numeric");
+        assert_eq!(unmodified("public.geometry(Point,4326)"), "public.geometry");
+        assert_eq!(unmodified("timestamp(3) with time zone"), "timestamp with time zone");
+        assert_eq!(unmodified("interval day"), "interval");
+        assert_eq!(unmodified("interval second(3)[]"), "interval[]");
+        assert_eq!(unmodified("character varying(20)[]"), "character varying[]");
+    }
+
+    #[test]
+    fn a_type_change_with_no_cast_narrows_but_from_one_enum_to_another() {
+        let pair = |s: &str, t: &str| (s.to_string(), t.to_string());
+        let alterer = PostgresAlterer {
+            version: 180000,
+            assignment: [pair("integer", "bigint"), pair("numeric", "integer"), pair("real", "double precision"), pair("public.geometry", "public.geography")].into_iter().collect(),
+            strings: ["text".to_string(), "character varying".to_string()].into_iter().collect(),
+            explicit: [pair("integer", "bytea")].into_iter().collect(),
+            types: Default::default(),
+        };
+        let typed = |id: &str, def: &str, extra: &[&str]| Object { id: id.into(), kind: Some(Kind::Type), def: def.into(), extra: extra.iter().map(|l| l.to_string()).collect(), ..Object::default() };
+        let mut from = Schema::default();
+        let mut to = Schema::default();
+        for (s, extra) in [(&mut from, "base integer"), (&mut to, "base interval")] {
+            for o in [
+                typed("type public.a", "enum ('x')", &[]),
+                typed("type public.b", "enum ('x', 'y')", &[]),
+                typed("type public.cents", "domain not null", &["base numeric(10,2)"]),
+                typed("type public.d", "domain not null", &[extra]),
+                typed("type public.tags", "domain not null", &["base text[]"]),
+                typed("type public.moods", "domain not null", &["base public.a[]"]),
+            ] {
+                s.objects.insert(o.id.clone(), o);
+            }
+        }
+        alterer.know(&from, &to);
+        let column = |def: &str| Object { id: "column public.t.c".into(), kind: Some(Kind::Column), def: def.into(), ..Object::default() };
+        let narrows = |a: &str, b: &str| alterer.narrows(&column(a), &column(b));
+        assert!(narrows("integer", "interval").is_some_and(|w| w.ends_with("which Postgres has no cast for")));
+        assert!(narrows("uuid", "bytea").is_some_and(|w| w.ends_with("which Postgres has no cast for")));
+        assert!(narrows("integer", "interval[]").is_some_and(|w| w.ends_with("which Postgres has no cast for")));
+        assert_eq!(narrows("public.a", "public.b"), None);
+        assert_eq!(narrows("public.a[]", "public.b[]"), None);
+        assert_eq!(narrows("integer", "bytea"), None);
+        assert_eq!(narrows("integer", "bigint"), None);
+        assert_eq!(narrows("public.geometry(Point,4326)", "public.geometry(Point,3857)"), None);
+        assert_eq!(narrows("public.geometry(Point,4326)", "public.geography(Point,4326)"), None);
+        assert_eq!(narrows("interval", "interval day"), Some("changes from interval to interval day, which keeps only the day of each interval".to_string()));
+        assert!(narrows("public.cents", "integer").is_some_and(|w| w.ends_with("which rounds to whole numbers")));
+        assert!(narrows("time(6) with time zone", "time(6) without time zone").is_some_and(|w| w.ends_with("which keeps the local time, not its offset")));
+        assert_eq!(alterer.conversion("public.geometry(Point,4326)", "public.geometry(Point,3857)"), Conversion::Assigned);
+        assert_eq!(alterer.conversion("public.cents", "integer"), Conversion::Assigned);
+        assert_eq!(alterer.conversion("public.a", "public.b"), Conversion::Text);
+        // A domain over an array is an array.
+        assert_eq!(alterer.conversion("public.tags", "text[]"), Conversion::Assigned);
+        assert_eq!(narrows("public.tags", "text[]"), None);
+        assert_eq!(narrows("text[]", "public.tags"), None);
+        assert!(narrows("public.tags", "text").is_some_and(|w| w.contains("first element")));
+        assert_eq!(narrows("public.moods", "public.b[]"), None);
+        // A domain's base type changing converts its columns as their own type would.
+        let mut d_from = from.objects["type public.d"].clone();
+        let mut d_to = to.objects["type public.d"].clone();
+        // Its own columns, a domain over it's, and a composite type's with an attribute of it.
+        for d in [&mut d_from, &mut d_to] {
+            d.extra.push(format!("{COLUMNS_OF}public.t{SEP}c{SEP}public.d{SEP}"));
+            d.extra.push(format!("{DOMAIN}public.child{SEP}create domain public.child as public.d{SEP}{SEP}public.t{SEP}e{SEP}public.child{SEP}"));
+            d.extra.push(format!("{ATTRIBUTE}public.job{SEP}wait{SEP}public.d{SEP}public.q{SEP}j{SEP}public.job{SEP}"));
+        }
+        let why = |c: &str| (format!("column {c}"), "changes from integer to interval with its domain public.d, which Postgres has no cast for".to_string());
+        assert_eq!(alterer.narrows_columns(&d_from, &d_to), vec![why("public.t.c"), why("public.t.e"), why("public.q.j")]);
+        // A cast the server has converts the domain's own columns, but a composite's go through its text.
+        let b = d_to.extra.iter().position(|l| l.starts_with("base ")).unwrap();
+        d_to.extra[b] = "base bytea".into();
+        assert_eq!(alterer.narrows_columns(&d_from, &d_to), vec![("column public.q.j".to_string(), "changes from integer to bytea with its domain public.d, which converts each value through its text".to_string())]);
+        // A widening whose text the wider type reads exactly goes through text intact.
+        d_to.extra[b] = "base bigint".into();
+        assert_eq!(alterer.narrows_columns(&d_from, &d_to), vec![]);
+        // But not to a type with a length or a scale.
+        d_from.extra[b] = "base text".into();
+        d_to.extra[b] = "base character varying(3)".into();
+        assert_eq!(alterer.narrows_columns(&d_from, &d_to).len(), 1);
+        d_to.extra[b] = "base character varying".into();
+        assert_eq!(alterer.narrows_columns(&d_from, &d_to), vec![]);
+        // And a real's shortest decimal isn't the double it widens to.
+        d_from.extra[b] = "base real".into();
+        d_to.extra[b] = "base double precision".into();
+        assert_eq!(alterer.narrows_columns(&d_from, &d_to).len(), 1);
+        // But not one between types of their own text forms (PostGIS's geometry to geography).
+        d_from.extra[b] = "base public.geometry".into();
+        d_to.extra[b] = "base public.geography".into();
+        assert_eq!(alterer.narrows_columns(&d_from, &d_to), vec![("column public.q.j".to_string(), "changes from public.geometry to public.geography with its domain public.d, which converts each value through its text".to_string())]);
+        d_from.extra[b] = "base integer".into();
+        // Nor from one enum to another, by their labels.
+        d_from.extra[b] = "base public.a".into();
+        d_to.extra[b] = "base public.b".into();
+        assert_eq!(alterer.narrows_columns(&d_from, &d_to), vec![]);
+        // But not from one enum to an array of another.
+        d_to.extra[b] = "base public.b[]".into();
+        assert_eq!(alterer.narrows_columns(&d_from, &d_to).len(), 3);
+        // A new modifier converts its own columns in assignment, but a composite's through text,
+        // which reads the old text with the new modifier's cuts (`12345` as `numeric(5,-2)`).
+        d_from.extra[b] = "base numeric(10,2)".into();
+        d_to.extra[b] = "base numeric(12,2)".into();
+        assert_eq!(alterer.narrows_columns(&d_from, &d_to).len(), 1);
+        d_to.extra[b] = "base numeric".into();
+        assert_eq!(alterer.narrows_columns(&d_from, &d_to), vec![]);
     }
 }

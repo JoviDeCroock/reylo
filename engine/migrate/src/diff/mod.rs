@@ -235,6 +235,17 @@ pub trait Alterer: Send {
         let _ = (from, to);
         None
     }
+    /// The columns whose values a change of another object converts so that they can be lost (a
+    /// domain whose base type changes), each the column's id and what it loses, as `narrows` says it.
+    fn narrows_columns(&self, from: &Object, to: &Object) -> Vec<(String, String)> {
+        let _ = (from, to);
+        Vec::new()
+    }
+    /// The schemas a plan goes between, given before it asks anything else: the types a column's
+    /// values convert by (an enum, a domain's base type) are theirs.
+    fn know(&self, from: &Schema, to: &Schema) {
+        let _ = (from, to);
+    }
     /// What a change of `from` to `to` in place drops with its rows, beside the objects the plan
     /// drops: a MySQL partition taken out of its table, `partition measurements.p2026`.
     fn loses(&self, from: &Object, to: &Object) -> Vec<String> {
@@ -354,7 +365,7 @@ pub enum TypeClass {
     Numeric(Option<u32>),
     Date,
     Timestamp { zone: bool, precision: u32 },
-    Time { precision: u32 },
+    Time { zone: bool, precision: u32 },
     /// An interval, with the fields it keeps (`day`, `hour to minute`), or all of them.
     Interval(Option<String>),
     /// Text: a string type, or SQLite's text or no affinity, for which numbers are kept as written.
@@ -373,6 +384,17 @@ pub const GENERATED: &str = "generated";
 /// full-text index, which holds only an index of its content table's rows, made again from them.
 pub const ROWS_ELSEWHERE: &str = "its rows are another table's";
 
+/// Why a change of a column's type through its values' text is refused: the database has no cast
+/// between the types, so what the text means to the new type need not be what it meant (an integer
+/// of milliseconds read as seconds of an interval). A conversion the migration writes itself is
+/// its own, so a check of a written migration leaves this out.
+pub const NO_CAST: &str = "which Postgres has no cast for";
+
+/// Why a change that moves a column through its text is refused where a cast the database has
+/// would convert its values differently: a composite type's column, around a change of its
+/// attribute's type, goes through the composite's text.
+pub const THROUGH_TEXT: &str = "which converts each value through its text";
+
 /// What a change of a column's values from one type to another loses without failing, written
 /// after "which": None where every value is kept or the change fails on one it can't hold.
 pub fn narrowing(from: &TypeClass, to: &TypeClass) -> Option<String> {
@@ -383,7 +405,8 @@ pub fn narrowing(from: &TypeClass, to: &TypeClass) -> Option<String> {
         (Timestamp { .. }, Date) => Some("keeps only the date".into()),
         (Timestamp { .. }, Time { .. }) => Some("keeps only the time of day".into()),
         (Timestamp { zone: true, .. }, Timestamp { zone: false, .. }) => Some("keeps the local time, not the moment".into()),
-        (Timestamp { precision: a, .. }, Timestamp { precision: b, .. }) | (Time { precision: a }, Time { precision: b }) if b < a => Some(places(*b)),
+        (Timestamp { precision: a, .. }, Timestamp { precision: b, .. }) | (Time { precision: a, .. }, Time { precision: b, .. }) if b < a => Some(places(*b)),
+        (Time { zone: true, .. }, Time { zone: false, .. }) => Some("keeps the local time, not its offset".into()),
         (Numeric(a), Numeric(Some(b))) if a.is_none_or(|a| *b < a) => Some(if *b == 0 { "rounds to whole numbers".into() } else { format!("rounds to {b} decimal places") }),
         (Float(_), Numeric(Some(b))) => Some(if *b == 0 { "rounds to whole numbers".into() } else { format!("rounds to {b} decimal places") }),
         (Numeric(s), Int(_)) if *s != Some(0) => Some("rounds to whole numbers".into()),
@@ -949,6 +972,7 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
         let without = |s: &Schema| Schema { objects: s.objects.iter().filter(|(_, o)| o.kind != Some(Kind::Grant)).map(|(k, o)| (k.clone(), o.clone())).collect(), grants_unread: false, ..s.clone() };
         return plan_with(&without(from), &without(to), alterer, renames_stated, dropped);
     }
+    alterer.know(from, to);
     // The renames are decided first, once, for this planner and for the alterer, whose table
     // statements (MySQL's alter table, SQLite's rebuild) write them. A column that goes while one of
     // the same definition comes, alone in its table with that definition, is renamed, keeping its
@@ -2209,6 +2233,15 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
         if a.def != b.def && !(drops.contains(id) && creates.contains(id)) {
             if let Some(why) = alterer.narrows(a, b) {
                 plan.narrowings.push((id.clone(), why));
+            }
+        }
+    }
+    // And one whose values another object's change converts, the column itself kept as it is.
+    for (id, a) in from.objects.iter().filter(|(id, o)| o.kind != Some(Kind::Column) && alters.contains_key(*id)) {
+        let Some(b) = to.objects.get(id) else { continue };
+        for (column, why) in alterer.narrows_columns(a, b) {
+            if !drops.contains(&column) && !plan.narrowings.iter().any(|(c, _)| *c == column) {
+                plan.narrowings.push((column, why));
             }
         }
     }
