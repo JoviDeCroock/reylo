@@ -28,6 +28,11 @@ Start the database, apply the migrations, and run `tsc --noEmit --runExternalCod
 [Turn each Prisma Client call into a `.sql` file](/docs/prisma#queries), and move your migrations to [Reylo Migrate](/docs/prisma#moving-to-reylo-migrate). Prisma Migrate works too, if you [keep it](/docs/prisma#keeping-prisma-migrate).
 
 </Accordion>
+<Accordion title="How do I move a project from Drizzle?" id="faq-drizzle">
+
+[Turn each Drizzle call into a `.sql` file](/docs/drizzle#queries), keeping your Drizzle connection for `.run()` as long as you want. Move migrations to [Reylo Migrate](/docs/drizzle#moving-to-reylo-migrate), or [keep Drizzle Kit](/docs/drizzle#keeping-drizzle-kit).
+
+</Accordion>
 <Accordion title="What is the reylo directory, and should I commit it?" id="faq-reylo-directory">
 
 It holds your [migrations](/docs/migrate), which you commit, and Reylo's cache of each query's analysis in `reylo/.cache/`. The cache has its own `.gitignore`, so git skips it: don't commit it.

@@ -22,6 +22,7 @@
 /docs/configuration
 /docs/d1
 /docs/deployment
+/docs/drizzle
 /docs/durable-objects
 /docs/faq
 /docs/fly
@@ -48,6 +49,7 @@
 /docs/typedefs
 /docs/typescript
 /docs/vercel
+/drizzle
 /duckdb
 /durable-objects
 /faq
