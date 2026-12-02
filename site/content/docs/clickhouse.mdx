@@ -1,25 +1,25 @@
 ---
 title: ClickHouse
-description: How Reylo infers types from SQL queries on ClickHouse. Each column's type in TypeScript, null values, row counts, parameters, the official client and limits.
+description: Infer TypeScript types directly from ClickHouse SQL queries. Covers setup, clients, data types, nullability, cardinality, parameters, writes and limits.
 ---
 
 <p className="dk-subheader">How Reylo types queries on ClickHouse</p>
 
 <Callout title="Preview">
 
-ClickHouse support is in preview. Its types and parameter syntax may still change.
+ClickHouse support is in preview, so its types and parameter syntax may still change.
 
 </Callout>
 
-[Reylo](/) is an engine that infers the types of SQL queries from your live database, for TypeScript.
+[Reylo](/) infers TypeScript types for ClickHouse SQL queries directly from your live server:
 
 | | |
 | --- | --- |
 | ClickHouse versions | 25.11 or later |
-| Connection | A `clickhouse+http://` or `clickhouse+https://` URL, the server's HTTP interface, in `DATABASE_URL` or [`direct_url`](/docs/configuration#direct_url) |
+| Connection | `clickhouse+http://` or `clickhouse+https://` in `DATABASE_URL` or [`direct_url`](/docs/configuration#direct_url) |
 | Client | `@clickhouse/client` or `@clickhouse/client-web` ([Client](#client)) |
-| Type checking | Reylo's engine asks ClickHouse itself, over HTTP, so your project needs no client for it |
-| Example | [clickhouse](https://github.com/reylosql/reylo/tree/main/examples/clickhouse), a Node project on `@clickhouse/client` with a lookup, a join, an insert and a delete |
+| Type checking | Reylo queries ClickHouse directly over HTTP, requiring no client package at build time |
+| Example | [clickhouse](https://github.com/reylosql/reylo/tree/main/examples/clickhouse), a Node app on `@clickhouse/client` with a lookup, join, insert and delete |
 
 The examples on this page use this schema:
 
@@ -34,9 +34,7 @@ CREATE TABLE users (
   tags Array(String),
   created_at DateTime64(3, 'UTC')
 ) ENGINE = MergeTree ORDER BY id;
-```
 
-```sql file="schema.sql" dialect="clickhouse"
 CREATE TABLE orders (
   id UInt64,
   user_id UInt64,
@@ -53,43 +51,61 @@ CREATE TABLE orders (
 
 ## Connection
 
-Name the database with the URL of ClickHouse's HTTP interface, after `clickhouse+`:
+Point Reylo at ClickHouse's HTTP interface by prefixing the URL with `clickhouse+`:
 
 ```sh title=".env"
+# local HTTP
 DATABASE_URL="clickhouse+http://default:secret@localhost:8123/app"
-```
 
-After `clickhouse+`, the URL reads as `@clickhouse/client` reads one. A server behind TLS takes `clickhouse+https://`, as ClickHouse Cloud does on port 8443:
-
-```sh title=".env"
+# ClickHouse Cloud (HTTPS)
 DATABASE_URL="clickhouse+https://default:secret@abc123.us-east-1.aws.clickhouse.cloud:8443/default"
 ```
 
-Your client takes the URL without the prefix, `http://` or `https://`.
+Drop the `clickhouse+` prefix when passing the URL to `@clickhouse/client`. Add query parameters to configure the type-check session:
 
-| In the URL | What it sets |
+| URL parameter | Effect |
 | --- | --- |
-| `clickhouse_setting_<name>=`, or `ch_<name>=` | A setting of the session, as `ch_join_use_nulls=1` |
-| `role=` | A role for the type check to run as. Your client takes its role as an option, so leave it out of the client's URL |
-| `access_token=` | A bearer token, in place of a user and password |
-| `http_header_<name>=` | A header on every request |
-| `pathname=` | A path in front of the interface, behind a proxy |
+| `clickhouse_setting_<name>=` or `ch_<name>=` | Sets a session setting, such as `ch_join_use_nulls=1` |
+| `role=` | Sets the role for type checking (pass roles as client options at runtime instead) |
+| `access_token=` | Sends a bearer token instead of a username and password |
+| `http_header_<name>=` | Sends a custom HTTP header on every request |
+| `pathname=` | Prepends a base path when ClickHouse sits behind a proxy |
 
-The type check sets the format it reads and the settings the URL names, and no other. A user who can only read is enough for a `SELECT`, a `DELETE` and an `UPDATE`. An `INSERT` needs a user who may insert, since ClickHouse builds one to check it.
+A read-only user is enough to type-check `SELECT`, `DELETE` and `UPDATE` statements. Checking an `INSERT` requires insert privileges, because ClickHouse builds an insert pipeline to validate it.
 
 Behind a load balancer, the type check keeps an analysis only once every replica that answered it has shown the schema it was made for. It tells replicas apart by their `display_name`, the host's name by default, so give each replica its own. It types faster where a connection stays on one replica, as with ClickHouse Cloud's [replica-aware routing](https://clickhouse.com/docs/products/cloud/features/infrastructure/replica-aware-routing), which its requests ask for.
 
+## Client
+
+Reylo executes queries on your app's own client. Use `@clickhouse/client` in Node.js, or `@clickhouse/client-web` in browsers and edge runtimes:
+
+```ts twoslash tab="main.ts"
+import { createClient } from "@clickhouse/client";
+import getUser from "./ch_get_user.sql";
+
+const db = createClient({ url: process.env.CLICKHOUSE_URL });
+
+const user = await getUser.run(db, { id: 1 });
+```
+
+How Reylo uses your client:
+
+- Reylo decodes binary results directly, ignoring your client's JSON and format settings without mutating them.
+- Parameters travel as native ClickHouse query parameters and are never interpolated into SQL text.
+- Your client's session settings apply to Reylo queries too. Reylo adds only the output format and parameters, which read-only users may send.
+- ClickHouse has no multi-statement transactions, so each query runs on its own.
+
 ## Where types come from [#sources]
 
-Reylo types each query from ClickHouse's own description of it.
+Reylo asks your live ClickHouse server to [`DESCRIBE`](https://clickhouse.com/docs/sql-reference/statements/describe-table) each query and reads every column's exact type without executing it. Scalar subqueries are the one exception, since ClickHouse evaluates them while describing the query.
 
-Reylo asks the live database to [`DESCRIBE`](https://clickhouse.com/docs/sql-reference/statements/describe-table) the query, which gives each column's exact type without running it. A scalar subquery is the exception: ClickHouse computes one as it reads the query. ClickHouse's types say everything a result can hold: a column can be null only where its type is `Nullable`. Reylo adds how many rows the query returns, from [`EXPLAIN QUERY TREE`](https://clickhouse.com/docs/sql-reference/statements/explain).
+ClickHouse's type system determines nullability directly: a column can be null only when typed `Nullable` or `Variant`. Reylo infers row cardinality separately using [`EXPLAIN QUERY TREE`](https://clickhouse.com/docs/sql-reference/statements/explain).
 
 ## Data types
 
-Each ClickHouse type has one TypeScript type:
+Each ClickHouse type maps to one TypeScript type:
 
-| SQL type | TypeScript | The value `.run()` returns |
+| SQL type | TypeScript | Value returned by `.run()` |
 | --- | --- | --- |
 | `Int8`, `Int16`, `Int32`, `UInt8`, `UInt16`, `UInt32` | `number` | `2026` |
 | `Int64` to `Int256`, `UInt64` to `UInt256`, `count()` | `bigint` | `9007199254740993n` |
@@ -100,19 +116,19 @@ Each ClickHouse type has one TypeScript type:
 | `UUID` | `string` | `"6f9619ff-8b86-d011-b42d-00c04fc964ff"` |
 | `IPv4`, `IPv6` | `string` | `"203.0.113.7"` |
 | `Date`, `Date32` | `string` | `"2026-10-20"` |
-| `DateTime`, `DateTime64` | `string`, the instant in UTC | `"2026-10-20T08:00:00.123Z"` |
-| `Enum8`, `Enum16` | the union of its labels | `"admin"` |
-| `Array(T)` | an array of its element type | `["a", "b"]` |
-| `Tuple(T1, T2)` | a tuple | `[1, "a"]` |
-| `Tuple(x T1, y T2)`, a tuple with names | an object of its fields | `{ x: 1, y: "a" }` |
-| `Map(K, V)` | an array of its pairs, since a map's keys can repeat | `[{ key: "color", value: "red" }]` |
-| `Nested(…)`, read by its name | an array of objects | `[{ sku: "A1", quantity: 2 }]` |
+| `DateTime`, `DateTime64` | `string` (UTC instant) | `"2026-10-20T08:00:00.123Z"` |
+| `Enum8`, `Enum16` | union of labels | `"admin"` |
+| `Array(T)` | array of `T` | `["a", "b"]` |
+| `Tuple(T1, T2)` | tuple | `[1, "a"]` |
+| `Tuple(x T1, y T2)` (named tuple) | object | `{ x: 1, y: "a" }` |
+| `Map(K, V)` | array of `{ key, value }` pairs (keys can repeat) | `[{ key: "color", value: "red" }]` |
+| `Nested(…)` | array of objects | `[{ sku: "A1", quantity: 2 }]` |
 | `Nullable(T)` | `T \| null` | `null` |
-| `LowCardinality(T)` | the type of `T` | `"pro"` |
-| `Variant(T1, T2)` | the union of its types, or `null` | `7` |
-| `Point`, `Ring`, `Polygon` and the other geometric types | the tuples and arrays they stand for | `[1.5, 2.5]` |
+| `LowCardinality(T)` | type of `T` | `"pro"` |
+| `Variant(T1, T2)` | union of member types or `null` | `7` |
+| `Point`, `Ring`, `Polygon` and other geometric types | corresponding tuples and arrays | `[1.5, 2.5]` |
 
-How each type comes back:
+See how these types come back from a query:
 
 ```ts twoslash tab="main.ts"
 import getOrder from "./ch_get_order.sql";
@@ -128,13 +144,13 @@ WHERE id = {id:UInt64}
 LIMIT 1
 ```
 
-Reylo reads every result in ClickHouse's `RowBinaryWithNamesAndTypes` format, whatever JSON settings your client has. A `UInt64` past 2^53 keeps every digit, and a `Float64` can be `NaN` or `Infinity`.
+Reylo reads every result in `RowBinaryWithNamesAndTypes` format, regardless of your client's JSON settings. A `UInt64` past 2^53 keeps every digit as a `bigint`, and `Float64` preserves `NaN` and `Infinity`.
 
-A `Float32` is the number it stores, as a `Float32Array` gives one: `0.1` kept in a `Float32` column reads `0.10000000149011612`, where ClickHouse prints `0.1`. A `FixedString(4)` that holds `ab` reads `"ab\0\0"`, with the null bytes ClickHouse fills it with.
+Values reflect ClickHouse's binary representation: `0.1` stored in a `Float32` reads as `0.10000000149011612`. A `FixedString(4)` holding `ab` reads as `"ab\0\0"`, preserving ClickHouse's trailing null bytes.
 
 ### Decimals
 
-A `Decimal` comes back as its exact text, without trailing zeros:
+Decimal columns come back as exact strings without trailing zeros:
 
 ```ts twoslash tab="main.ts"
 import totals from "./ch_totals.sql";
@@ -151,7 +167,7 @@ GROUP BY user_id
 
 ### Dates and times
 
-A `DateTime` or a `DateTime64` comes back as its instant in UTC, whatever time zone the column names. A `Date` is its ISO 8601 text:
+A `DateTime` or `DateTime64` comes back as a UTC ISO 8601 string, regardless of the column's time zone. A `Date` or `Date32` returns an ISO date string:
 
 ```ts twoslash tab="main.ts"
 import recentOrders from "./ch_recent_orders.sql";
@@ -166,29 +182,27 @@ FROM orders
 WHERE placed_at >= {since:DateTime64(3, 'UTC')}
 ```
 
-An instant has as many fraction digits as its type keeps. Pass one as the same text, with `Z` or an offset: Reylo refuses one that names no zone.
+Fractional seconds match the column's scale. Pass timestamp parameters in the same format with `Z` or an offset, since Reylo rejects zoneless timestamps.
 
-### Types Reylo doesn't read yet [#unread-types]
+### Unsupported types [#unread-types]
 
-A column of one of these types is an error at the type check, which says what to select instead:
+Selecting one of these types raises a type-check error suggesting an alternative:
 
 | SQL type | Instead |
 | --- | --- |
-| `JSON`, `Dynamic` | `toJSONString(x)`, or one path as its own type, `x.price::Float64` |
-| `AggregateFunction` | The finished value, `finalizeAggregation(x)`, or an aggregate with `-Merge` |
-| An interval, `Time`, `Time64` | `toString(x)`, or the number it counts, `toInt64(x)` |
+| `JSON`, `Dynamic` | `toJSONString(x)`, or extract a typed path like `x.price::Float64` |
+| `AggregateFunction` | `finalizeAggregation(x)` or an aggregate with `-Merge` |
+| Intervals, `Time`, `Time64` | `toString(x)` or `toInt64(x)` |
 
 ## Nullability
 
-A column can be null only where ClickHouse says its type is `Nullable`, or a `Variant`.
+A column can be null only when ClickHouse types it as `Nullable` or `Variant`. ClickHouse uses default values instead of `NULL` in several places where other SQL databases don't:
 
-ClickHouse doesn't make a value `NULL` the way other databases do, and Reylo reads each case from the server:
-
-- **A `LEFT JOIN`'s missing row** holds each column's default value, `0` or `''`, not `NULL`. With the setting `join_use_nulls`, its columns are `Nullable` instead. An array or a map can't be, and stays empty.
-- **An aggregate over no rows**, such as `max(total)`, returns the type's default value. Its `-OrNull` form, `maxOrNull(total)`, returns `NULL`.
+- **A `LEFT JOIN`'s missing row** fills non-nullable columns with default values like `0` or `''`. Enable `join_use_nulls` to make them `Nullable` instead (arrays and maps stay empty).
+- **An aggregate over no rows** like `max(total)` returns the type's default value. Use its `-OrNull` combinator (`maxOrNull(total)`) to return `NULL`.
 - **A scalar subquery or anything computed from it** is typed nullable, even when ClickHouse describes it as non-nullable.
 
-How a left join's missing row comes back:
+A default left join returns non-null columns from the joined table:
 
 ```ts twoslash tab="main.ts"
 import usersWithOrders from "./ch_users_with_orders.sql";
@@ -203,7 +217,7 @@ FROM users u
 LEFT JOIN orders o ON o.user_id = u.id
 ```
 
-A setting such as `join_use_nulls` or `group_by_use_nulls` changes a result's types. Write it in the query's own `SETTINGS` clause, so the type check and your app read the same types:
+Put type-changing settings like `join_use_nulls` or `group_by_use_nulls` in the query's `SETTINGS` clause so type checking and runtime agree:
 
 ```ts twoslash tab="main.ts"
 import usersWithOrders from "./ch_users_with_orders_nulls.sql";
@@ -219,19 +233,17 @@ LEFT JOIN orders o ON o.user_id = u.id
 SETTINGS join_use_nulls = 1
 ```
 
-A setting in the profile of the user both connections sign in as works the same way.
-
-Every result names its columns' types beside its rows, and `.run()` holds them against the types the type check read. A difference throws before any row is returned, and names the column. It means your client's session has a setting the type check's lacks, or the table changed after the build.
+Settings on a shared user profile apply to both connections too. At runtime, `.run()` verifies the server's column types against the build's types and throws before returning rows if they differ. A mismatch usually means your client sets a different session option, or the table changed after the build.
 
 ## Cardinality
 
-Reylo infers how many rows a query returns from its aggregates and its `LIMIT`:
+Reylo infers how many rows a query returns from its aggregates and `LIMIT`:
 
-- **An aggregate** with no `GROUP BY` returns exactly one row.
-- **A `LIMIT 1`**, written as a number, returns at most one row.
-- **Everything else** returns any number of rows. ClickHouse enforces no unique key. A table's primary key is the order its rows are stored in, and two rows can share it. So `WHERE id = {id:UInt64}` can return several rows, and a lookup by key says `LIMIT 1`.
+- **An aggregate without `GROUP BY`** returns exactly one row.
+- **A literal `LIMIT 1`** returns at most one row (`Row | null`).
+- **Everything else** returns an array (`Row[]`). ClickHouse does not enforce primary-key uniqueness, so add `LIMIT 1` for single-row lookups.
 
-How a lookup and an aggregate come back:
+Compare a key lookup with an aggregate:
 
 ```ts twoslash tab="main.ts"
 import getUser from "./ch_get_user.sql";
@@ -257,53 +269,53 @@ FROM orders
 WHERE user_id = {user:UInt64}
 ```
 
-An aggregate returns at most one row where something can drop its row:
+An aggregate without `GROUP BY` becomes `Row | null` when a clause or setting can drop its row:
 
-| Where | What drops the row |
+| Source | What can drop the row |
 | --- | --- |
-| The query | `HAVING`, `QUALIFY`, `OFFSET`, `LIMIT BY`, `WITH TIES`, a `LIMIT` of 0 or of a parameter |
-| The session's settings | `limit`, `offset`, `empty_result_for_aggregation_by_empty_set`, `additional_result_filter` |
+| Query clauses | `HAVING`, `QUALIFY`, `OFFSET`, `LIMIT BY`, `WITH TIES`, or a `LIMIT` of `0` or a parameter |
+| Session settings | `limit`, `offset`, `empty_result_for_aggregation_by_empty_set`, `additional_result_filter` |
 
 ## Parameters
 
-ClickHouse requires every parameter to declare its own type in the query, and Reylo validates values against those types before sending them.
+ClickHouse requires every parameter to declare its type in SQL, and Reylo validates inputs against those types before sending.
 
 ### Placeholders
 
-Write parameters as `{name:Type}`, as ClickHouse does, and pass `.run()` an object with those names:
+Write parameters in ClickHouse's `{name:Type}` syntax and pass an object with those keys to `.run()`:
 
 ```sql tab="ch_by_email.sql" dialect="clickhouse"
 SELECT id, name FROM users WHERE email = {email:String}
 ```
 
-ClickHouse deduces no parameter's type, so each one declares its own. Reylo's `:name` works with a cast that gives the type, `:email::String`, but one statement uses one of the two forms. A name used twice declares the same type each time.
+You can also use Reylo's `:name::Type` syntax, as long as each file uses only one style. Repeated parameter names must declare the same type:
 
 ```sql tab="ch_by_email_cast.sql" dialect="clickhouse"
 SELECT id, name FROM users WHERE email = :email::String
 ```
 
-Write a type by any name ClickHouse knows it by: `int` for `Int32`, `text` for `String`.
+Any ClickHouse type alias works, such as `int` for `Int32` or `text` for `String`.
 
-### What a parameter takes
+### Accepted values
 
-A parameter accepts the same values `.run()` returns for its type:
+Parameters accept the same TypeScript types that `.run()` returns:
 
-| SQL type | A parameter takes |
+| SQL type | Parameter type |
 | --- | --- |
 | `Int8` to `Int32`, `UInt8` to `UInt32` | `number` |
-| `Int64` to `Int256`, `UInt64` to `UInt256` | `number` or `bigint` |
+| `Int64` to `Int256`, `UInt64` to `UInt256` | `number \| bigint` |
 | `Float32`, `Float64`, `BFloat16` | `number` |
 | `Decimal` | `string` |
 | `Bool` | `boolean` |
 | `String`, `FixedString`, `UUID`, `IPv4`, `IPv6` | `string` |
 | `Date`, `Date32`, `DateTime`, `DateTime64` | `string` |
-| `Enum8`, `Enum16` | the union of its labels |
-| `Array(T)` | an array |
-| `Tuple(…)` | a tuple, or an object where the tuple has names |
-| `Map(K, V)` | an array of `{ key, value }` pairs |
-| `Nullable(T)` | what `T` takes, or `null`; such a parameter can be left out |
+| `Enum8`, `Enum16` | union of labels |
+| `Array(T)` | array of `T` |
+| `Tuple(…)` | tuple, or object for a named tuple |
+| `Map(K, V)` | array of `{ key, value }` pairs |
+| `Nullable(T)` | `T \| null` (may be omitted) |
 
-How arrays go in:
+Passing arrays as parameters:
 
 ```ts twoslash tab="main.ts"
 import usersIn from "./ch_users_in.sql";
@@ -319,46 +331,44 @@ WHERE id IN {ids:Array(UInt64)}
   AND role IN {roles:Array(Enum8('admin' = 1, 'member' = 2))}
 ```
 
-Reylo checks each value against its type before the query runs. ClickHouse doesn't always: it reads `300` for a `UInt8` as `44`. Each of these throws, and names the parameter:
+Reylo validates every value before sending the query, preventing silent ClickHouse overflows like `300` wrapping to `44` in a `UInt8`. These invalid inputs throw and name the parameter:
 
-- a number outside its type's range
-- a `number` past 2^53 - 1 where the type is wider (pass a `bigint`)
-- a decimal with more digits than its type holds
-- a date or a time outside its type's range (1900 through 2299 for a `DateTime64`)
-- a date that isn't on the calendar, such as 30 February
-- a string that holds half of a surrogate pair
-- a named tuple with a member missing, or one the type doesn't have
-- a `null`, or an empty slot of an array, where the type isn't `Nullable`
+- Numbers outside the SQL type's range
+- A `number` past 2^53 - 1 for 64-bit or wider integers, where you must pass a `bigint`
+- Decimals with more digits than the type holds
+- Dates or timestamps outside the type's range (1900 to 2299 for `DateTime64`)
+- Invalid calendar dates like February 30
+- Strings containing unpaired UTF-16 surrogates
+- Named tuples with missing or extra keys
+- Any `null` or sparse array hole for a non-`Nullable` type
 
-### Where a parameter can't go [#constant-positions]
+### Constant positions [#constant-positions]
 
-A parameter can't stand where its value would change the query's types.
+ClickHouse substitutes parameters before planning, so some functions read a parameter as part of the output type. Reylo refuses parameters in positions that change result types:
 
-ClickHouse writes a parameter's value into the query before it reads it. So some functions read one as part of the query:
-
-| Function | What it reads from the query |
+| Function | Type-affecting argument |
 | --- | --- |
-| `toDateTime64` | its scale |
-| `CAST` | the type it names |
-| `toTimeZone` | its zone |
-| `tupleElement` | which element |
+| `toDateTime64` | scale |
+| `CAST` | target type name |
+| `toTimeZone` | time zone |
+| `tupleElement` | element index or name |
 
-Such a query has no one type, so the type check refuses the parameter where it stands:
+Passing the scale to `toDateTime64` fails type checking:
 
 ```sql tab="ch_rounded.sql" dialect="clickhouse" errors
 SELECT toDateTime64(placed_at, {scale:UInt8}) AS placed
 FROM orders
 ```
 
-A parameter works where ClickHouse needs a constant whose value changes no type:
+Parameters work in constant positions that never change result types:
 
-- a `LIMIT`
-- the right side of an `IN`
-- the format of `formatDateTime`
-- the unit of `dateDiff`
-- an aggregate's own parameter
+- A `LIMIT` count
+- The right side of an `IN` list
+- The format of `formatDateTime`
+- The unit of `dateDiff`
+- An aggregate's own parameter
 
-Reylo checks that by describing the query with several values of it:
+Reylo verifies this by describing the query with multiple probe values:
 
 ```ts twoslash tab="main.ts"
 import spentBy from "./ch_spent_by.sql";
@@ -374,7 +384,7 @@ FROM orders
 GROUP BY period
 ```
 
-ClickHouse also computes with a constant as it reads the query. So the type check describes each query with values it can compute with. For a `String`, those are texts a query commonly reads, such as a date or a time zone. Where the query takes none of them, declare the parameter as the type the query converts it to:
+ClickHouse evaluates constant expressions during analysis, so Reylo probes `String` parameters with common formats like dates and time zones. If ClickHouse rejects those probes, declare the parameter with its target type directly:
 
 ```sql tab="ch_since.sql" dialect="clickhouse"
 SELECT id, total
@@ -382,11 +392,15 @@ FROM orders
 WHERE placed_at >= {since:DateTime64(3, 'UTC')}
 ```
 
-A parameter of the type `Identifier` stands for a table or a column, and is always refused. Write the name in the query.
+Parameters typed as `Identifier` represent table or column names and are always refused. Write those names directly in the query.
 
 ## Writes
 
-An `INSERT`, a `DELETE` or an `UPDATE` returns nothing, and its parameters are typed as a query's are:
+Insert, update and delete statements return `void` and type-check their parameters against the target table's columns.
+
+### Inserts, updates and deletes
+
+Run writes through `.run()` just like reads:
 
 ```ts twoslash tab="main.ts"
 import addOrder from "./ch_add_order.sql";
@@ -399,58 +413,62 @@ INSERT INTO orders (id, user_id, total, placed_at)
 VALUES ({id:UInt64}, {user:UInt64}, {total:Decimal(12, 2)}, now64(3))
 ```
 
-The type check has ClickHouse check each write without running it:
+ClickHouse validates every write during type checking without modifying data:
 
-- **An `INSERT`** is built, each row of its `VALUES` as the `SELECT` of its values. A table, a column or a value that doesn't fit is an error.
-- **A `DELETE` or an `UPDATE`** is checked as the `SELECT` of the rows it changes and the values it writes. So are `ALTER TABLE … UPDATE` and `ALTER TABLE … DELETE`. A value its column doesn't take is an error.
+- **An `INSERT`** builds its insert pipeline and checks every `VALUES` row as a `SELECT`. Missing tables, unknown columns and incompatible values fail the type check.
+- **A `DELETE` or `UPDATE`** checks both the filter and assigned values as a `SELECT`, including `ALTER TABLE … UPDATE` and `ALTER TABLE … DELETE`.
 
-ClickHouse converts whatever a query writes to its column's type, and says nothing where that changes the value. A `UInt64` of 300 goes into a `UInt8` column as 44. So a value written with a parameter needs a type its column keeps:
+### Column types and casts
+
+ClickHouse silently coerces mismatched write values, such as storing `300` as `44` in a `UInt8` column. Reylo rejects parameters whose types the target column cannot hold without loss:
 
 ```sql tab="ch_add_wide.sql" dialect="clickhouse" errors
 INSERT INTO orders (id, user_id, total, placed_at)
 VALUES ({id:UInt64}, {user:UInt64}, {total:Decimal(18, 4)}, now64(3))
 ```
 
-A value computed from a parameter has the type ClickHouse gives it:
+Expressions computed from parameters are checked by the type ClickHouse infers for them:
 
 ```sql tab="ch_add_taxed.sql" dialect="clickhouse" errors
 INSERT INTO orders (id, user_id, total, placed_at)
 VALUES ({id:UInt64}, {user:UInt64}, {total:Decimal(12, 2)} * 1.2, now64(3))
 ```
 
-A sum or a product has a wider type than its operands. It passes where the column keeps each operand's type:
+A sum or product produces a wider type than its operands, and passes when the column accepts each operand's type:
 
 ```sql tab="ch_add_scaled.sql" dialect="clickhouse"
 INSERT INTO orders (id, user_id, total, placed_at)
 VALUES ({id:UInt64}, {user:UInt64}, {total:Decimal(12, 2)} * {rate:Decimal(12, 2)}, now64(3))
 ```
 
-That holds in `VALUES`, in an `INSERT … SELECT` and in an `UPDATE`'s assignment. A column keeps its own type, and each type it holds every value of:
+These checks apply to `VALUES`, `INSERT … SELECT` and `UPDATE` assignments. A column accepts its exact type plus lossless widenings:
 
-- a whole number of fewer bits, as a `UInt8` in a `UInt64` column
-- a whole number in a float or a decimal that holds it exactly, as a `UInt32` in a `Float64` column
-- a `Float32` in a `Float64` column, and a decimal with no more digits on either side of the point
-- a `Bool` in a whole number, and a `Date` in a `Date32`
-- a `DateTime` in a `DateTime64`, and a `DateTime64` in one of a finer tick, short of nanoseconds
-- an enum whose labels the column's enum has, at the same numbers
-- a type that takes no null, in a `Nullable` column
-- any type, in a `Dynamic` column
+- Narrower integers into wider ones, such as `UInt8` into `UInt64`
+- Integers into floats or decimals that represent them exactly, such as `UInt32` into `Float64`
+- A `Float32` into `Float64`, and decimals with no extra digits on either side of the point
+- A `Bool` into integer columns, and `Date` into `Date32`
+- A `DateTime` into `DateTime64`, and `DateTime64` into finer scales short of nanoseconds
+- Enums whose labels match the target enum at the same numeric values
+- Non-nullable types into `Nullable` columns
+- Any type into a `Dynamic` column
 
-To write a value of another type, convert it in the query:
+Cast explicitly in SQL when writing from another type:
 
 ```sql tab="ch_add_placed.sql" dialect="clickhouse"
 INSERT INTO orders (id, user_id, total, placed_at)
 VALUES ({id:UInt64}, {user:UInt64}, {total:Decimal(12, 2)}, {placed:String}::DateTime64(3, 'UTC'))
 ```
 
-An enum column takes a choice between its labels:
+Enum columns accept conditional expressions when every branch returns a valid label:
 
 ```sql tab="ch_set_role.sql" dialect="clickhouse"
 UPDATE users SET role = if({admin:Bool}, 'admin', 'member')
 WHERE id = {id:UInt64}
 ```
 
-To insert many rows in one query, pass them as one array of tuples:
+### Bulk inserts
+
+Pass an array of tuples with `arrayJoin` to insert many rows in one typed query:
 
 ```sql tab="ch_add_orders.sql" dialect="clickhouse"
 INSERT INTO orders (id, user_id, total, placed_at)
@@ -458,18 +476,18 @@ SELECT row.1, row.2, row.3, now64(3)
 FROM (SELECT arrayJoin({rows:Array(Tuple(UInt64, UInt64, Decimal(12, 2)))}) AS row)
 ```
 
-An `INSERT … FORMAT` takes its rows from the request's body, which a typed query doesn't have. For a bulk load, use your client's own `insert()`.
+Queries using `INSERT … FORMAT` read rows from the HTTP request body, which typed queries do not support. Use your client's `insert()` method for bulk loads.
 
 ## Database errors
 
-With [`.try()`](/docs/typescript#try), an error ClickHouse raised comes back as `{ error }`:
+Use [`.try()`](/docs/typescript#try) to catch ClickHouse server errors as a typed `{ error }` object:
 
-| Field | What it holds |
+| Field | Contents |
 | --- | --- |
-| `number` | The error's number, as `469`: its name is `clickhouseErrors[number]`, imported from `reylo` |
-| `message` | The server's message |
+| `number` | Numeric error code, such as `469`: its name is `clickhouseErrors[number]`, imported from `reylo` |
+| `message` | Server error message |
 
-An insert a constraint refuses:
+Catching a constraint violation on insert:
 
 ```ts twoslash tab="main.ts"
 import addOrder from "./ch_add_order.sql";
@@ -482,64 +500,68 @@ if (result.error?.number === 469) {
 }
 ```
 
-ClickHouse can fail a query after it has sent its first rows, when a later row raises the error. Reylo reads that error from the end of the result. So `.run()` throws it and `.try()` returns it, and no partial result comes back.
-
-## Client
-
-Reylo runs each query on your app's own client. Use `@clickhouse/client` in Node.js, and `@clickhouse/client-web` in a browser or on an edge runtime:
-
-```ts twoslash tab="main.ts"
-import { createClient } from "@clickhouse/client";
-import getUser from "./ch_get_user.sql";
-
-const db = createClient({ url: process.env.CLICKHOUSE_URL });
-
-const user = await getUser.run(db, { id: 1 });
-```
-
-How Reylo uses your client:
-
-- Reylo decodes results itself. Your client's format and JSON settings don't apply to Reylo's queries, and Reylo's don't change yours.
-- Each parameter goes to the server as ClickHouse's own query parameter, never written into the query's text.
-- The settings your client is made with apply to every query it runs, Reylo's included. Reylo adds only the format it reads and each parameter, which a read-only user may send too.
-- ClickHouse has no transactions across statements. Each query is its own.
+ClickHouse can stream initial rows and fail on a later row mid-response. Reylo reads the trailing exception marker so `.run()` throws and `.try()` returns the error instead of partial results.
 
 ## Migrations
 
-[Reylo Migrate](/docs/migrate) doesn't support ClickHouse yet. Keep your schema with the tool you use today: the type check reads whatever the database holds.
+[Reylo Migrate](/docs/migrate) does not support ClickHouse yet. Keep managing your schema with your current tool, and Reylo will type-check against whatever schema the server holds.
 
 ## Limits
 
-What Reylo can't type on ClickHouse, and what to do instead:
+ClickHouse features Reylo cannot type directly, along with what to do instead.
 
-| Limit | Instead |
+### Types and queries
+
+These column types and statement forms require an explicit projection or your raw client:
+
+| Limit | Workaround |
 | --- | --- |
-| A `JSON`, `Dynamic`, `AggregateFunction`, interval, `Time` or `Time64` column | Select it as a type Reylo reads ([above](#unread-types)) |
-| A `String` or `FixedString` value that isn't UTF-8 text, such as a hash's bytes | Select it as text: `hex(x)` or `base64Encode(x)` |
-| A `Tuple` with no elements, as `tuple()` returns | Leave it out of the result |
-| A parameter whose value changes the result's types, one that is a partition's id, or one of the type `Identifier` or `Variant` | Write the value in the query, or declare the parameter with one type |
-| A `DateTime64` parameter given an instant within the second before 1970, which ClickHouse reads as one after it unless the type names UTC | Declare the parameter with the zone, as `DateTime64(3, 'UTC')` |
-| A parameter whose text is over 128 KiB, such as an array of several thousand ids | Send fewer values at a time, or raise the server's `http_max_field_value_size` |
-| A bare `:name`, which declares no type | `{name:Type}`, or `:name::Type` |
-| A write that quotes a name with an escape or a control character in it, such as `` `a\x41` `` | Write the name without the escape |
-| A column with no name of its own, such as `count()` beside another column | Give it an alias: `count() AS orders` |
-| An `INSERT … FORMAT`, whose rows are the request's body | `VALUES` with parameters, or your client's `insert()` |
-| A row of `VALUES` past the 32nd, or one that writes `DEFAULT` or a map in braces | None: its values with parameters are held to their columns, and the rest is checked when the query runs |
-| A parameter inside a map that `VALUES` writes in braces, as `{'k': {v:UInt8}}` | Write the map with `map('k', {v:UInt8})` |
-| A value with a parameter written to a column the query doesn't name, in an `INSERT` whose column list is a `*` or a `COLUMNS(…)` | Name the columns |
-| A value with a parameter written into a table function | None: insert into a table |
-| A parameter that `VALUES` writes to a `Dynamic` column alone, or in a value that opens with a parenthesis or a bracket: ClickHouse may store the placeholder's own text | Convert the value, as `CAST(…, 'Dynamic')` does, or write the row as an `INSERT … SELECT` |
-| A `String` value with a parameter written to a `Dynamic` column while the setting `cast_string_to_dynamic_use_inference` is on, which has ClickHouse read the text as another type | Turn the setting off |
-| A `String` value with a parameter written to a `Variant` of several types, which ClickHouse reads as any of them | Convert it by way of the text alone: `CAST(CAST({v:String} AS Variant(String)) AS Variant(String, UInt64))` |
-| A value computed with a parameter that ClickHouse reads as a constant, such as a time zone's name: its type may change with the parameter's value | Convert the value in the query, as `CAST(… AS DateTime64(3))` does |
-| A parameter passed to a parameterized view, which ClickHouse converts to the type the view declares | Declare the parameter with the view's type |
-| What only running a write shows, such as a table whose engine takes no `UPDATE`, or an update of a key column | None: the type check runs no write |
-| An `ALTER TABLE` with several commands | One statement for each command |
-| `WITH TOTALS` and the `extremes` setting, whose extra rows a typed result has no place for | `WITH ROLLUP`, whose totals are rows, or a second query |
-| A `SETTINGS` clause that names the result's format, `default_format` | Leave it out: Reylo asks for the format it reads |
+| `JSON`, `Dynamic`, `AggregateFunction`, intervals, `Time` or `Time64` columns | Select a supported type ([Unsupported types](#unread-types)) |
+| Non-UTF-8 bytes in `String` or `FixedString` columns, such as hashes | Encode as text with `hex(x)` or `base64Encode(x)` |
+| Empty tuples returned by `tuple()` | Omit them from the `SELECT` list |
+| Unnamed expression columns beside other columns, like `count()` | Add an alias: `count() AS orders` |
+| `WITH TOTALS` and the `extremes` setting | Use `WITH ROLLUP` or a second query |
+| Statements outside `SELECT`, `INSERT`, `DELETE` and `UPDATE` (such as `CREATE TABLE` or `SHOW TABLES`) | Run them directly on your client |
+
+### Parameters [#parameter-limits]
+
+These parameter forms are refused or require explicit typing:
+
+| Limit | Workaround |
+| --- | --- |
+| Bare `:name` placeholders without a type | Declare `{name:Type}` or `:name::Type` |
+| Parameters that change result types, partition IDs, `Identifier` or `Variant` parameters | Inline the literal or declare a concrete single type |
+| `DateTime64` parameters in the second before 1970 without an explicit UTC zone | Include the zone, as `DateTime64(3, 'UTC')` |
+| Serialized parameter values over 128 KiB (such as huge arrays) | Send smaller batches or raise `http_max_field_value_size` |
+| Expressions using a parameter ClickHouse reads as a constant (like a time zone) | Cast explicitly in SQL, such as `CAST(… AS DateTime64(3))` |
+| Parameters passed to parameterized views | Declare the parameter with the view's exact type |
+
+### Writes [#write-limits]
+
+These write forms are restricted or checked only at runtime:
+
+| Limit | Workaround |
+| --- | --- |
+| `INSERT … FORMAT` reading rows from the request body | Use parameterized `VALUES` or your client's `insert()` |
+| Quoted identifiers containing escapes or control characters, such as `` `a\x41` `` | Write the identifier without escapes |
+| `VALUES` rows past the 32nd, or rows using `DEFAULT` or braced map literals | Parameterized values still check against columns; remaining values check at runtime |
+| Parameters inside braced map literals in `VALUES`, like `{'k': {v:UInt8}}` | Write `map('k', {v:UInt8})` instead |
+| Parameterized values in `INSERT` with `*` or `COLUMNS(…)` column lists | List the target columns explicitly |
+| Parameterized inserts into table functions | Insert into a table directly |
+| Bare or parenthesized parameters in `VALUES` targeting a `Dynamic` column | Wrap in `CAST(…, 'Dynamic')` or use `INSERT … SELECT` |
+| `String` parameters to a `Dynamic` column with `cast_string_to_dynamic_use_inference` enabled | Turn off `cast_string_to_dynamic_use_inference` |
+| `String` parameters written to a multi-type `Variant` column | Cast through `Variant(String)`: `CAST(CAST({v:String} AS Variant(String)) AS Variant(String, UInt64))` |
+| Runtime-only write failures, like updating a key column or an engine without `UPDATE` | Checked at runtime only, since type checking runs no writes |
+| `ALTER TABLE` statements with multiple commands | Split into one statement per command |
+
+### Server and connection
+
+These server settings, TLS setups and versions are not supported:
+
+| Limit | Workaround |
+| --- | --- |
+| A `SETTINGS` clause setting `default_format` | Remove it so Reylo can request its binary format |
 | A `SETTINGS` clause that sets `limit` or `offset`, which ClickHouse drops from its query tree | Write `LIMIT` and `OFFSET` in the query instead |
-| A statement other than a `SELECT`, an `INSERT`, a `DELETE` or an `UPDATE`, such as `CREATE TABLE`, `SHOW TABLES` or an `ALTER` that changes the table | Run it on your client |
-| A `clickhouse+https://` server whose certificate no public authority signed, such as a self-signed one | None: the type check verifies the certificate against Mozilla's roots |
-| A server before 25.11, or a proxy that drops the `X-ClickHouse-Exception-Tag` header, where an error that ends a result isn't marked | None: the type check stops at an older server, and `.run()` refuses the result |
+| `clickhouse+https://` servers with self-signed or private certificates | None: type checking verifies certificates against Mozilla's roots |
+| Servers before 25.11, or proxies stripping `X-ClickHouse-Exception-Tag` | None: type checking stops on older servers and `.run()` refuses the response |
 | A proxy that drops the `X-ClickHouse-Server-Display-Name` header, which tells replicas apart | None: the type check keeps no analysis in `reylo/.cache/` |
-| The Rust crate | None: sqlx has no ClickHouse driver |
