@@ -234,6 +234,8 @@ Applying to postgres://db.example.com/app
 
 On MySQL, a table's change runs in strict mode, whatever the server's `sql_mode`. A value its new type can't hold fails the migration, and the row is kept. A column made `AUTO_INCREMENT` keeps the 0s it holds, rather than renumbering them, and a NULL in it fails the migration.
 
+On Postgres, `deploy` runs `analyze <table> (<columns>)` after any migration that changes a column's type. Type changes drop that column's planner statistics, and `analyze` refreshes them without blocking reads or writes.
+
 It needs no shadow database. It refuses to run:
 
 - **On an edited schema file.** A `schema.sql` that doesn't match the lock's checksum.
