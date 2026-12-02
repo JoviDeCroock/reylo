@@ -143,6 +143,9 @@ export function readLock(text: string): { schema?: string; entries: LockEntry[] 
   return { ...(schema !== undefined && { schema }), entries };
 }
 
+/** A merge's conflict markers, by the rule of `conflicted` in engine/migrate/src/lock.rs: a line of seven or more `<` or `>` alone or before a space, which git and jj lengthen past a line in the file that starts like one. */
+const CONFLICT = /^(<{7,}|>{7,})( |\r?$)/m;
+
 /** A migration's file name, as `is_migration` reads it (engine/migrate/src/commands.rs), to which tests/migration-text.test.ts holds both. */
 // The engine's `\d` is Unicode's decimal digits, so a name with those is a migration there too.
 const MIGRATION = /^(init\.sql|\p{Nd}{14}_[a-z0-9_]+\.sql)$/u;
@@ -179,7 +182,7 @@ export async function projectMigrations(root: string): Promise<{ list?: Migratio
   if (project.unread !== undefined) return { error: project.unread, watched };
   if (!existsSync(migrationsDir)) return { watched };
   if (existsSync(oldPath)) {
-    const error = existsSync(lockPath) ? `Both ${shown}/reylo-lock.yaml and ${shown}/reylo.lock are here: ${shown}/reylo.lock is the lock, and ${shown}/reylo-lock.yaml its name before 0.8.0, so keep ${shown}/reylo.lock and delete the other, with git rm ${shown}/reylo-lock.yaml` : `The lock's old name is ${shown}/reylo-lock.yaml: rename it to ${shown}/reylo.lock, with git mv ${shown}/reylo-lock.yaml ${shown}/reylo.lock`;
+    const error = existsSync(lockPath) ? `Both ${shown}/reylo-lock.yaml and ${shown}/reylo.lock are here: ${shown}/reylo.lock is the lock, and ${shown}/reylo-lock.yaml its name before 0.8.0, so keep ${shown}/reylo.lock and delete the other, with git rm ${shown}/reylo-lock.yaml, or rm ${shown}/reylo-lock.yaml in jj` : `The lock's old name is ${shown}/reylo-lock.yaml: rename it to ${shown}/reylo.lock, with git mv ${shown}/reylo-lock.yaml ${shown}/reylo.lock, or mv ${shown}/reylo-lock.yaml ${shown}/reylo.lock in jj`;
     return { error, watched };
   }
   // Every other entry but a hidden one is refused, lock or not (`stray_problem`).
@@ -192,8 +195,8 @@ export async function projectMigrations(root: string): Promise<{ list?: Migratio
   let names: string[];
   if (existsSync(lockPath)) {
     const lock = readFileSync(lockPath, "utf8");
-    // Two branches that each added a migration leave git's markers in the lock.
-    if (/^(<{7}|={7}|>{7})( |$)/m.test(lock)) return { error: `The lock has a merge conflict, in ${shown}/reylo.lock: keep main's lines, then run reylo migrate dev, which adds this branch's migrations back`, watched };
+    // Two branches that each added a migration leave a merge's conflict markers in the lock.
+    if (CONFLICT.test(lock)) return { error: `The lock has a merge conflict, in ${shown}/reylo.lock: keep main's lines, then run reylo migrate dev, which adds this branch's migrations back`, watched };
     const read = readLock(lock);
     if ("newer" in read) return { error: `A newer Reylo wrote ${shown}/reylo.lock: it is a lock of version ${read.newer}, and this reylo reads version ${LOCK_VERSION} and older, so upgrade reylo to read it`, watched };
     if ("error" in read) return { error: `Reylo can't read ${shown}/reylo.lock as a lock, since ${read.error}: write it again from a database that ran its migrations, with reylo migrate history pull`, watched };

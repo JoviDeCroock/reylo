@@ -87,7 +87,7 @@ test("a file that isn't a migration, or a schema.sql the lock's checksum isn't o
   assert.deepEqual(await names(root), [users]);
 });
 
-test("a lock with git's conflict markers, or one that lists a file the folder lacks, gives migrate the error to throw", async () => {
+test("a lock with a merge's conflict markers, or one that lists a file the folder lacks, gives migrate the error to throw", async () => {
   const root = project();
   await change(root, "users", "create table users (id integer primary key, name text not null);\n");
   migrate(root, "lock");
@@ -97,6 +97,9 @@ test("a lock with git's conflict markers, or one that lists a file the folder la
   writeFileSync(lock, text.replace(/^migrations:\n/m, "migrations:\n<<<<<<< HEAD\n  - name: 20261110000000_a.sql\n    checksum: 0123abcd\n=======\n  - name: 20261110000000_b.sql\n    checksum: 4567cdef\n>>>>>>> branch\n"));
   assert.match((await projectMigrations(root)).error ?? "", /^The lock has a merge conflict, in reylo\/reylo\.lock: keep main's lines, then run reylo migrate dev/);
   assert.match((await embeddedModule(root)).code, /^export const embedded = \{"error":"The lock has a merge conflict, in reylo\/reylo\.lock/);
+  // jj's markers, lengthened past a line in the file that starts like one.
+  writeFileSync(lock, text.replace(/^migrations:\n/m, "migrations:\n<<<<<<<<<<< conflict 1 of 1\n+++++++++++ side #1\n  - name: 20261110000000_a.sql\n    checksum: 0123abcd\n>>>>>>>>>>> conflict 1 of 1 ends\n"));
+  assert.match((await projectMigrations(root)).error ?? "", /^The lock has a merge conflict, in reylo\/reylo\.lock/);
   writeFileSync(lock, text);
   renameSync(join(root, "reylo", "migrations", users!), join(root, "aside.sql"));
   assert.match((await projectMigrations(root)).error ?? "", new RegExp(`^The lock lists ${users!.replace(".", "\\.")}, which reylo/migrations doesn't have: write it back from a database that ran it, with reylo migrate history pull`));
@@ -221,11 +224,11 @@ test("the lock under its old name, alone or beside the lock, gives migrate the e
   const old = join(root, "reylo", "reylo-lock.yaml");
   const text = readFileSync(lock, "utf8");
   renameSync(lock, old);
-  assert.equal((await projectMigrations(root)).error, "The lock's old name is reylo/reylo-lock.yaml: rename it to reylo/reylo.lock, with git mv reylo/reylo-lock.yaml reylo/reylo.lock");
+  assert.equal((await projectMigrations(root)).error, "The lock's old name is reylo/reylo-lock.yaml: rename it to reylo/reylo.lock, with git mv reylo/reylo-lock.yaml reylo/reylo.lock, or mv reylo/reylo-lock.yaml reylo/reylo.lock in jj");
   assert.match((await embeddedModule(root)).code, /^export const embedded = \{"error":"The lock's old name is reylo\/reylo-lock\.yaml/);
   assert.ok((await embeddedModule(root)).watched.includes(old));
   writeFileSync(lock, text);
-  assert.match((await projectMigrations(root)).error ?? "", /^Both reylo\/reylo-lock\.yaml and reylo\/reylo\.lock are here: .* with git rm reylo\/reylo-lock\.yaml$/);
+  assert.match((await projectMigrations(root)).error ?? "", /^Both reylo\/reylo-lock\.yaml and reylo\/reylo\.lock are here: .* with git rm reylo\/reylo-lock\.yaml, or rm reylo\/reylo-lock\.yaml in jj$/);
   rmSync(old);
   assert.equal((await projectMigrations(root)).error, undefined);
 });

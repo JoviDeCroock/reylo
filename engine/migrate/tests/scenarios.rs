@@ -956,15 +956,15 @@ async fn db_reset_refuses_what_dev_refuses_before_it_drops_anything(mut p: P) {
         assert_has!(&out, r"Nothing was changed\.");
         assert!(!has(&out, r"Resetting|Emptied the history"), "{out}");
     };
-    // A migration left with git's conflict markers in it.
+    // A migration left with a merge's conflict markers in it.
     p.file("20261027110000_tags.sql", &format!("<<<<<<< HEAD\ncreate table tags (id {int});\n=======\ncreate table labels (id {int});\n>>>>>>> main\n"));
     p.output();
     assert_eq!(p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await, 1);
-    assert_has!(p.peek(), r"Git's conflict markers are still in \S*20261027110000_tags\.sql");
+    assert_has!(p.peek(), r"A merge's conflict markers are still in \S*20261027110000_tags\.sql");
     kept(&mut p);
     assert_eq!(p.rows("select name from users").await.len(), 1);
     assert_eq!(p.history().await, ["20261027100000_users.sql"]);
-    // A lock left with git's conflict markers in it.
+    // A lock left with a merge's conflict markers in it.
     std::fs::remove_file(p.dir.join("migrations").join("20261027110000_tags.sql")).unwrap();
     let lock = p.dir.join(reylo_migrate::lock::LOCK);
     let text = std::fs::read_to_string(&lock).unwrap();
@@ -1007,9 +1007,13 @@ async fn a_merge_conflict_left_in_a_file_is_refused(mut p: P) {
     p.schema(&format!("create table a (id {int});\n<<<<<<< HEAD\ncreate table b (id {int});\n=======\ncreate table c (id {int});\n>>>>>>> main\n"));
     p.file("20261027100000_a.sql", &format!("create table a (id {int});"));
     assert_eq!(p.dev().await, 1);
-    assert_has!(p.output(), r"Git's conflict markers are still in \S*schema\.sql");
+    assert_has!(p.output(), r"A merge's conflict markers are still in \S*schema\.sql");
     assert_eq!(p.status().await, 1);
-    assert_has!(p.output(), r"✗ Git's conflict markers are still in \S*schema\.sql");
+    assert_has!(p.output(), r"✗ A merge's conflict markers are still in \S*schema\.sql");
+    // jj's, lengthened past a comment of dashes in the file.
+    p.schema(&format!("--------------------\ncreate table a (id {int});\n<<<<<<<<<<<<<<<<<<<<<<<< conflict 1 of 1\n%%%%%%%%%%%%%%%%%%%%%%%% diff from: base\n+create table b (id {int});\n++++++++++++++++++++++++ side #2\ncreate table c (id {int});\n>>>>>>>>>>>>>>>>>>>>>>>> conflict 1 of 1 ends\n"));
+    assert_eq!(p.status().await, 1);
+    assert_has!(p.output(), r"✗ A merge's conflict markers are still in \S*schema\.sql");
 }
 
 async fn new_without_schema_sql_writes_what_the_database_has(mut p: P) {

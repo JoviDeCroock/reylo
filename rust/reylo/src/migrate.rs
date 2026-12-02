@@ -45,7 +45,7 @@ impl Migrator {
     /// names of those it ran, none where it had run them all.
     ///
     /// It refuses, running nothing, where the command would: a migration the lock doesn't list
-    /// (a draft), one edited or deleted since the database ran it, a lock git left conflicted, and a
+    /// (a draft), one edited or deleted since the database ran it, a lock a merge left conflicted, and a
     /// database whose schema was changed by hand since the last deploy. A migration that fails rolls
     /// back with its row, and those before it stay applied ([`Error::applied`]). The error says why,
     /// as the command prints it, and [`problems`](Error::problems) lists each refusal with its fix.

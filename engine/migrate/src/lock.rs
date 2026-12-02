@@ -1,6 +1,6 @@
 //! `reylo.lock`, the project's lock: the migrations in the order they run, each its name and a checksum chained to the entry before, and
 //! the checksum of `schema.sql` from the last time the migrations were proven to reach it. Two
-//! branches that each add a migration both append to it, so git conflicts on it when the second one
+//! branches that each add a migration both append to it, so a merge conflicts on it when the second one
 //! merges, which is the point: before anything is deployed, one branch's migrations must move after
 //! the other's (keep main's lines, then `reylo migrate dev`). The chain makes an edit, a
 //! deletion or a reordering visible without a database: a wrong "accept both" breaks it at the
@@ -57,7 +57,7 @@ pub enum State {
     Missing,
     /// It is there and can't be read (its permissions, a directory, text that isn't UTF-8): why.
     Unreadable(String),
-    /// It holds git's conflict markers.
+    /// It holds a merge's conflict markers ([`conflicted`]).
     Conflicted,
     Invalid(String),
     /// A newer Reylo wrote it: its version, above `VERSION`.
@@ -123,7 +123,15 @@ impl<'de> Deserialize<'de> for EntryFile {
     }
 }
 
-static MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^(<<<<<<<|=======|>>>>>>>)( |$)").expect("a valid pattern"));
+/// Whether `text` holds a merge's conflict markers: a line of seven or more `<` or `>` alone or before
+/// a space, which opens and closes every conflict git and jj write. They write seven, and more where
+/// the file already holds a line that starts like a marker, as a SQL comment of dashes does in jj. A
+/// line of `=` alone isn't one, since a SQL string can hold it. The bundlers read a lock by the same
+/// rule (`CONFLICT` in src/embedded-module.ts).
+pub fn conflicted(text: &str) -> bool {
+    static MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^(<{7,}|>{7,})( |\r?$)").expect("a valid pattern"));
+    MARKER.is_match(text)
+}
 
 fn digest(parts: &[&str]) -> String {
     let mut h = Sha256::new();
@@ -334,9 +342,9 @@ pub fn read(path: &Path) -> State {
     }
 }
 
-/// A lock's text, as read from a file or from git.
+/// A lock's text, as read from a file.
 pub fn of_text(text: &str) -> State {
-    if MARKER.is_match(text) {
+    if conflicted(text) {
         return State::Conflicted;
     }
     match serde_yaml::from_str::<Versioned>(text).map(|v| v.version) {
@@ -399,6 +407,17 @@ pub(crate) mod tests {
         std::fs::write(dir.join(LOCK), format!("{text}<<<<<<< HEAD\n")).unwrap();
         assert_eq!(read(&dir.join(LOCK)), State::Conflicted);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conflict_markers_of_git_and_jj() {
+        // Git's, jj's in each of its styles, and jj's lengthened past a line of dashes.
+        for text in ["<<<<<<< HEAD\na\n=======\nb\n>>>>>>> main\n", "<<<<<<< conflict 1 of 1\n%%%%%%% diff from base\n+a\n+++++++ side #2\nb\n>>>>>>> conflict 1 of 1 ends\n", "--------------------\n<<<<<<<<<<<<<<<<<<<<<<<< conflict 1 of 1\n++++++++++++++++++++++++ side #1\na\n>>>>>>>>>>>>>>>>>>>>>>>> conflict 1 of 1 ends\n", "<<<<<<< HEAD\r\na\r\n=======\r\nb\r\n>>>>>>> main\r\n"] {
+            assert!(conflicted(text), "{text}");
+        }
+        for text in ["-- <<<<<<< not a marker\n", "select 1 <<<<<< 2\n", "<<<<<<<x\n", "--------------------\n", "insert into notes values ('Subject\n============\nBody');\n"] {
+            assert!(!conflicted(text), "{text}");
+        }
     }
 
     #[test]

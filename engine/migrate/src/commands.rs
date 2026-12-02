@@ -2703,7 +2703,7 @@ fn read_lock(opts: &Options) -> Result<lock::Lock, Problem> {
         // No lock: the history isn't linear, and the migrations run in name order.
         lock::State::Missing => Ok(lock::Lock::default()),
         lock::State::Conflicted => Err(Problem::new("lock-conflict", "The lock has a merge conflict: another branch added migrations too".to_string())
-            .note("Keep main's lines and delete this branch's (git checkout --theirs while merging main in, --ours while rebasing).")
+            .note(format!("Keep main's lines and delete this branch's: git checkout --theirs {} while merging main in, --ours while rebasing, or jj resolve --tool :ours {} after jj rebase onto main.", shell_word(&path), shell_word(&path)))
             .fix("Then run this branch's migrations after main's, which locks them again", &["reylo migrate dev"])),
         lock::State::Invalid(e) => Err(Problem::new("lock-unreadable", format!("Reylo can't read {path} as a lock")).note(unreadable_why(&e)).fix("Write it again from what a database applied", &["reylo migrate history pull"])),
         lock::State::Unreadable(why) => Err(unreadable_lock_problem(opts, &why)),
@@ -2790,11 +2790,13 @@ fn old_lock(opts: &Options) -> Option<Problem> {
     Some(if locked {
         Problem::new("lock-old-name", format!("Both {was} and {is} are here"))
             .note(format!("{is} is the lock, and {was} its name before 0.8.0, which nothing reads."))
-            .fix(format!("Keep {is} and delete {was}"), &[&format!("git rm {was}")])
+            .fix(format!("Keep {is} and delete {was}"), &[&format!("git rm {}", shell_word(&was))])
+            .fix("In jj, which records the deletion itself", &[&format!("rm {}", shell_word(&was))])
     } else {
         Problem::new("lock-old-name", format!("The lock's old name is {was}: it is {is} now"))
             .note("Nothing reads it under that name, and read as no lock, it would run the migrations in name order.")
-            .fix("Rename it", &[&format!("git mv {was} {is}")])
+            .fix("Rename it", &[&format!("git mv {} {}", shell_word(&was), shell_word(&is))])
+            .fix("In jj, which records the rename itself", &[&format!("mv {} {}", shell_word(&was), shell_word(&is))])
     })
 }
 
@@ -7854,7 +7856,7 @@ fn there(opts: &Options) -> Result<(), Error> {
 }
 
 /// `reylo migrate status`: what this database ran, what's pending and what changed, and every check
-/// the files can answer: their names, git's conflict markers, whether each runs atomically and holds
+/// the files can answer: their names, conflict markers, whether each runs atomically and holds
 /// nothing a shadow can't replay (read from its text), the lock against them, and schema.sql against
 /// the checksum the lock holds. It reads, writes nothing and needs no shadow. It exits 1 where the
 /// database and the files aren't in step: a migration pending, cut off, edited or deleted, a change
@@ -11846,10 +11848,9 @@ fn stray_renames(files: &[Migration], strays: &[String], now: i64) -> Vec<String
 /// run atomically, and a text (a migration's, or schema.sql's) a shadow can't replay.
 fn file_problems(opts: &Options, files: &[Migration], strays: &[String], schema_sql: Option<&str>, d: Dialect) -> Vec<Problem> {
     let mut problems = Vec::new();
-    let conflicted = |sql: &str| sql.lines().any(|l| l.starts_with("<<<<<<< ") || l.starts_with(">>>>>>> ") || l == "=======");
     for (path, sql) in files.iter().map(|f| (shown(&f.path), f.sql.as_str())).chain(schema_sql.map(|s| (shown(&opts.schema), s))) {
-        if conflicted(sql) {
-            problems.push(Problem::new("merge-conflict-markers", format!("Git's conflict markers are still in {path}")).note("Resolve git's conflict markers (<<<<<<<, =======, >>>>>>>) first."));
+        if lock::conflicted(sql) {
+            problems.push(Problem::new("merge-conflict-markers", format!("A merge's conflict markers are still in {path}")).note("Resolve the conflict first."));
         }
     }
     problems.extend(stray_problem(opts, files, strays));
@@ -12079,7 +12080,7 @@ async fn replayed_fingerprint(shadows: &mut Shadows<'_>, db: &mut Db, files: &[M
 /// locked as the files now read, and so is one merged out of its order that this database ran (this
 /// branch's own, after main's). One merged out of its order that this database never ran came from
 /// another branch, placed after this branch's: refused, before it is locked so. A lock it can't
-/// read (git's conflict markers in it) is refused too. Every database's deploy still refuses a
+/// read (a merge's conflict markers in it) is refused too. Every database's deploy still refuses a
 /// history that isn't a prefix of the lock's order, or an edit to a migration it ran.
 fn dev_lock_notes(opts: &Options, files: &[Migration], history: &[HistoryRow]) -> Result<Vec<String>, Problem> {
     // A missing lock is written as the migrations apply.
