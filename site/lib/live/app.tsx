@@ -613,7 +613,7 @@ export function PlayApp({ data, connect, theme, labels, home, github, api, about
     <div id="nd-page" className="play">
       {schemaEditable && <script dangerouslySetInnerHTML={{ __html: schemaLinkScript }} />}
       <header className="play-bar">
-        <a href={home} className="play-brand" aria-label="Reylo docs">
+        <a href={home} className="play-brand" aria-label="Reylo">
           <Wordmark className="play-wordmark" />
         </a>
         <StatusLine status={status} labels={labels} />
