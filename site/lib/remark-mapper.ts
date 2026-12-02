@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { createProcessor } from '@mdx-js/mdx';
-import { remarkCodeTab } from 'fumadocs-core/mdx-plugins';
+import { remarkCodeTab } from 'darjeeling/mdx';
 import type { Plugin } from 'vite';
 import { SHOW_RUST } from './languages.ts';
 import { pageFiles } from './page-files.ts';
@@ -13,7 +13,7 @@ import { formatType, resultType } from '../../src/type-format.ts';
 
 export { pageFiles };
 
-// Twoslash runs TypeScript's JavaScript API (6.0, from fumadocs-twoslash), which cannot run a
+// Twoslash runs TypeScript's JavaScript API (6.0, from Darjeeling), which cannot run a
 // content mapper, and Reylo's mapper needs a database. So `nub run capture` (scripts/
 // capture-types.ts) runs the loader's own analysis on every `.sql` block of the pages, with the
 // scratch databases, and writes the module the mapper returns for each into lib/sql-modules.json.
@@ -46,7 +46,7 @@ export { pageFiles };
 //   statement that differs per dialect beside its `main.ts` tab.
 // - Such file tabs, once the TypeScript beside them follows, become one tab named for the file
 //   (`users.sql`), whose panel follows the page's dialect choice as well, and the group gets a
-//   <DialectSwitch aside>, which docs-kit draws at the right end of its strip: `main.ts | users.sql`
+//   <DialectSwitch aside>, which Darjeeling draws at the right end of its strip: `main.ts | users.sql`
 //   on the left, Postgres | MySQL | SQLite on the right (`mergeDialectFiles`).
 // - An inference card, `<InferenceCard>`, is an element of the Inference section: its ```sql file="<name>.sql"``` block
 //   (with `dialect="all"`, or one per dialect) is a statement whose types the card shows, and its
@@ -59,7 +59,7 @@ export { pageFiles };
 //   `bun` or `bun:sqlite` gets Bun's types, and one that names `D1Database` without importing it
 //   gets Cloudflare's Workers types.
 //
-// scripts/capture-types.ts parses the pages as Fumadocs does and calls `plan` below, so the
+// scripts/capture-types.ts parses the pages as Darjeeling does and calls `plan` below, so the
 // capture and the build always agree on which statement each import needs.
 
 export type Attribute = { type: string; name?: string; value?: unknown };
@@ -116,7 +116,7 @@ export type Block = {
   dialect: Dialect;
   /** Where the dialect came from; `default` is Postgres for want of anything else. */
   from: 'tab' | 'panel' | 'meta' | 'default';
-  /** The code-tab group (Fumadocs' CodeBlockTabs) the block is a tab of, when its tab is a dialect. */
+  /** The code-tab group (Darjeeling's CodeBlockTabs) the block is a tab of, when its tab is a dialect. */
   group: MdNode | undefined;
   line: number;
   hash: string;
@@ -129,13 +129,13 @@ export type Block = {
 /** The key a statement's module has in lib/sql-modules.json, under its dialect and file name. */
 export const hashOf = (text: string) => createHash('sha256').update(text).digest('hex').slice(0, 16);
 
-/** A Fumadocs meta attribute, such as `title="main.ts"`. */
+/** A code block's meta attribute, such as `title="main.ts"`. */
 const attribute = (meta: string | null | undefined, name: string) => new RegExp(`(?:^|\\s)${name}=(?:"([^"]*)"|'([^']*)'|(\\S+))`).exec(meta ?? '')?.slice(1).find((v) => v !== undefined);
 
 export const isTwoslash = (node: MdNode) => (node.lang === 'ts' || node.lang === 'tsx') && /(?:^|\s)twoslash(?:\s|$)/.test(node.meta ?? '');
 
 /**
- * Every code block of the page, in order, with its file name and dialect. Fumadocs' remarkCodeTab
+ * Every code block of the page, in order, with its file name and dialect. Darjeeling's remarkCodeTab
  * has already run: a group of code tabs is a CodeBlockTabs element, and each block's `tab` and
  * `tab-group` have moved from its meta into `data`.
  */
@@ -325,9 +325,9 @@ const jsx = (name: string, attributes: [string, string | null][], children: MdNo
   children,
 });
 
-/** A file's tree as Fumadocs has it when this plugin runs: its Rust content left out where the docs leave Rust out (lib/rust-content.ts), MDX parsed, then code tabs grouped. */
+/** A file's tree as Darjeeling has it when this plugin runs: its Rust content left out where the docs leave Rust out (lib/rust-content.ts), MDX parsed, then code tabs grouped. */
 export function parsePage(file: string): MdNode {
-  // fumadocs-mdx takes the frontmatter off before it parses; blank lines keep the line numbers.
+  // Darjeeling takes the frontmatter off before it parses; blank lines keep the line numbers.
   const text = rustContent(readFileSync(file, 'utf8')).replace(/^---\n[\s\S]*?\n---\n/, (m) => '\n'.repeat(m.split('\n').length - 1));
   const processor = createProcessor();
   const tree = processor.parse(text) as unknown as MdNode;
@@ -442,7 +442,7 @@ export function readModules(site = process.cwd()): Modules {
 /**
  * Each code-tab group's file tabs that each say their dialect (`users.sql (Postgres)`,
  * `users.sql (MySQL)`, `users.sql (SQLite)`) become one tab, `users.sql`, holding <DialectTabs follow>
- * with a <Dialect value> panel per block, and the group gets a <DialectSwitch aside>, which docs-kit
+ * with a <Dialect value> panel per block, and the group gets a <DialectSwitch aside>, which Darjeeling
  * draws at the right end of the strip (its code-tabs.tsx). A tab per file and dialect made a strip of
  * four tabs that ran wider than the column on nine of the pages' examples, and on a phone on every
  * one; the strip is now a tab per file and the switch. Runs after the TypeScript beside them has
@@ -479,7 +479,7 @@ function mergeDialectFiles(blocks: Block[]) {
       for (const block of list) dialects.add(block.dialect);
     }
     // The switch offers the dialects the group shows; with the page's choice elsewhere, the group
-    // shows its first (docs-kit's style.css).
+    // shows its first (Darjeeling's style.css).
     const offered = DIALECTS.filter((d) => dialects.has(DIALECT_OF[d.toLowerCase()]!));
     if (offered.length) group.children!.push(jsx('DialectSwitch', [['aside', null], ...(offered.length < DIALECTS.length ? [['dialects', offered.join(',')] as [string, string]] : [])], []));
   }
@@ -587,7 +587,7 @@ function renderInferenceCards(tree: MdNode, blocks: Block[], modules: Modules, p
 
 export function remarkMapper() {
   return (tree: MdNode, file: { path?: string; data?: Record<string, unknown> }) => {
-    // fumadocs-mdx hands remark plugins the loader's compiler (its own remark-include uses it):
+    // Darjeeling hands remark plugins the compiler (`file.data._compiler`):
     // with the captured modules as a dependency of the page, the dev server compiles the page again
     // after a capture, instead of keeping the error it showed while the capture was missing.
     const compiler = file.data?._compiler as { addDependency(file: string): void } | undefined;
@@ -613,7 +613,7 @@ export function remarkMapper() {
         continue;
       }
       // Each copy names its dialect, `// @variant:`, so the page's Markdown, which shows the block
-      // once, says which dialect each type is (docs-kit's twoslash.ts).
+      // once, says which dialect each type is (Darjeeling's Twoslash).
       const panels = variants.map((variant) => jsx('Dialect', [['value', DIALECT_NAME[variant.dialect]]], [{ ...block.node, data: { ...block.node.data }, value: `// @variant: ${DIALECT_NAME[variant.dialect]}\n${withSetup(block, variant, modules, page)}` }]));
       const index = block.parent.children!.indexOf(block.node);
       block.parent.children!.splice(index, 1, jsx('DialectTabs', [['follow', null]], panels));

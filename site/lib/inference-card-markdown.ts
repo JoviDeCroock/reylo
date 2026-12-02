@@ -1,4 +1,4 @@
-import { toAgentMarkdown } from 'docs-kit/remark-sections';
+import { toAgentMarkdown } from 'darjeeling/remark-sections';
 import { hashOf, INFERENCE_CARD, readModules, type Dialect, type Modules } from './remark-mapper.ts';
 import { DIALECTS } from './dialects.ts';
 import { formatType, resultType } from '../../src/type-format.ts';
@@ -66,7 +66,7 @@ export function expandInferenceCards(source: string, modules: Modules = readModu
 type Element = { properties?: Record<string, unknown>; children?: Element[] };
 
 /**
- * After docs-kit's rehypeSections has put each heading's section Markdown on it (`data-section`),
+ * After Darjeeling's rehypeSections has put each heading's section Markdown on it (`data-section`),
  * each card's text there is replaced by the card with its types, as the page's Markdown has it.
  */
 export function rehypeInferenceCardSections() {

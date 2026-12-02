@@ -126,7 +126,7 @@
   color: var(--color-fd-muted-foreground);
 }
 
-/* A card and the whole format read in one scroll of the page: Fumadocs caps a code block at 600px. */
+/* A card and the whole format read in one scroll of the page: Darjeeling caps a code block at 600px. */
 #nd-page .typedef-card figure .max-h-\[600px\] {
   max-height: none;
 }

@@ -1,12 +1,12 @@
 import path from 'node:path';
-import type { DocsTwoslashOptions } from 'docs-kit/mdx';
+import type { DocsTwoslashOptions } from 'darjeeling/mdx';
 
-// Twoslash runs TypeScript's JavaScript API (6.0, from fumadocs-twoslash), which cannot run a
+// Twoslash runs TypeScript's JavaScript API (6.0, from Darjeeling), which cannot run a
 // content mapper. So a `ts twoslash` block carries, as a hidden file, the module reylo's mapper
 // returns for the `.sql` block it imports (`get_user.d.sql.ts`, which `./get_user.sql` resolves to
 // under allowArbitraryExtensions; lib/remark-mapper.ts puts it there from lib/sql-modules.json),
 // and the `reylo` package that module imports is mounted from the repository's own source: the
-// hovers show the real `Query` type and its docs. docs-kit (docs-kit/src/mdx/twoslash.ts) adds
+// hovers show the real `Query` type and its docs. Darjeeling's Twoslash (`darjeeling/mdx`) adds
 // the cache on disk, the `// @hover:` directive and the trimmed documentation.
 
 /** Twoslash's options for Reylo's page; scripts and tests reach Twoslash through these too. */

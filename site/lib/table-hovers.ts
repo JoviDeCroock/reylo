@@ -9,8 +9,8 @@ type HastNode = { type: string; tagName?: string; value?: string; properties?: R
  * whose popup holds that table's `create table`, as the homepage's examples show it
  * (components/home-landing.tsx). lib/remark-mapper.ts knows each block's dialect and the page's
  * `schema.sql` blocks, so it registers each block's tables here and names them in the block's meta,
- * `tables="<key>"`; this transformer reads them back. The popup is the hast Fumadocs' Twoslash
- * renderer builds (fumadocs-twoslash), so the docs' Twoslash components draw it.
+ * `tables="<key>"`; this transformer reads them back. The popup is the hast Darjeeling's Twoslash
+ * renderer builds, so the docs' Twoslash components draw it.
  */
 
 /** Each block's tables, by the key its meta names: a table's name, lowercase, to its declaration. */
@@ -82,7 +82,7 @@ export const tableHovers: ShikiTransformer = {
     // Shiki's decorations split the tokens at each name and wrap it; `root` below turns each wrapper into a hover.
     options.decorations = [...(options.decorations ?? []), ...spans.map(([start, end, table]) => ({ start, end, properties: { [MARK]: table } }))];
   },
-  // docs-kit draws a hover's dotted rule inside a `.twoslash` block, as a `ts twoslash` block is.
+  // Darjeeling draws a hover's dotted rule inside a `.twoslash` block, as a `ts twoslash` block is.
   pre(pre) {
     if ((this.meta as { reyloTables?: unknown }).reyloTables) this.addClassToHast(pre, 'twoslash');
   },

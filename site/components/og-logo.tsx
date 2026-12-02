@@ -1,8 +1,8 @@
-// The logo and mark on the link preview Docs Kit draws for each page (docs.config.ts). The logo is the
+// The logo and mark on the link preview Darjeeling draws for each page (docs.config.ts). The logo is the
 // wordmark as the sidebar sets it by night: all yellow, glowing (app/global.css, `.reylo-brand` and
 // `--saber-glow-soft`), and Reylo Migrate's on Migrate's pages. The mark is drawn large and faded on
 // the card's right.
-import type { OgPage } from 'docs-kit/og';
+import type { OgPage } from 'darjeeling/og';
 import { migrateWidth, migrateWords } from './migrate-wordmark';
 import { wordmark } from './wordmark';
 

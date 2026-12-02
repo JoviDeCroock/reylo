@@ -163,7 +163,7 @@ export function Foot({ links = FOOT_LINKS }: { links?: [label: string, href: str
   );
 }
 
-/** Lucide's sparkles, the mark of docs-kit's "Copy agent prompt": the prompt is for a coding agent. */
+/** Lucide's sparkles, the mark of Darjeeling's "Copy agent prompt": the prompt is for a coding agent. */
 function SparklesIcon() {
   return (
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">

@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import { Link } from 'react-router';
+import { Link } from 'darjeeling/components';
 import { Foot, Nav } from './home-chrome';
 import type { Post } from '@/lib/blog';
 import './blog-index.css';
@@ -28,7 +28,7 @@ export function BlogIndex({ posts, stars }: { posts: Post[]; stars?: number }) {
       <main className="bl-main">
         <h1 className="bl-h1">Blog</h1>
         {featured ? (
-          <Link className={Glimpse ? 'bl-feat' : 'bl-feat bl-feat-words-only'} to={`${blogUrl}/${featured.slug}`}>
+          <Link className={Glimpse ? 'bl-feat' : 'bl-feat bl-feat-words-only'} href={`${blogUrl}/${featured.slug}`}>
             <div className="bl-feat-words">
               <span className="bl-new">New</span>
               <h2>{featured.title}</h2>
@@ -46,7 +46,7 @@ export function BlogIndex({ posts, stars }: { posts: Post[]; stars?: number }) {
         <ul className="bl-releases">
           {releases.map((post) => (
             <li key={post.slug}>
-              <Link to={`${blogUrl}/${post.slug}`}>
+              <Link href={`${blogUrl}/${post.slug}`}>
                 <span className="bl-version">{post.release!.tag}</span>
                 <span className="bl-description">{post.description}</span>
                 <time dateTime={post.date}>{post.shown.replace(/, \d{4}$/, '')}</time>

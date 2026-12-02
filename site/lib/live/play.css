@@ -333,7 +333,7 @@ html:not(.dark) #nd-page.play .play-theme-dark {
   padding-block: 4px 24px;
 }
 
-/* Each line a block, as Fumadocs lays a code block out (its `*:flex *:flex-col`). */
+/* Each line a block, as Darjeeling lays a code block out (its `*:flex *:flex-col`). */
 #nd-page.play figure.shiki pre > code {
   display: flex;
   flex-direction: column;

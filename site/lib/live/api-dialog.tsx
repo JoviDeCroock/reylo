@@ -3,13 +3,13 @@
 // opens, so what it shows is what the API answers. The docs' /play and `reylo play` pass their own
 // addresses.
 import { useEffect, useRef, useState } from 'react';
-import { CodeCopyButton } from '../../docs-kit/src/components/code-copy.tsx';
+import { CodeCopyButton } from 'darjeeling/components';
 import { answerJson, apiMarkdown, apiSections, type ApiDocs } from './api-docs.ts';
 
 export type { ApiDocs };
 
 
-/** A code block with docs-kit's copy icon, as every code block of the docs has; it copies the block's `<pre>`. */
+/** A code block with Darjeeling's copy icon, as every code block of the docs has; it copies the block's `<pre>`. */
 function CodeBlock({ text, copy, wrap = true }: { text: string; copy?: boolean; wrap?: boolean }) {
   return (
     <figure className="play-api-code">

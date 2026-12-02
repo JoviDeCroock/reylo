@@ -1,5 +1,5 @@
 'use client';
-import { Popup, PopupContent, PopupTrigger } from 'fumadocs-twoslash/ui';
+import { Popup, PopupContent, PopupTrigger } from 'darjeeling/components';
 import { type CSSProperties, Fragment, type ReactNode } from 'react';
 import { compareCell, compareSet, type CompareCell, type CompareSetName } from '@/lib/compare';
 import cards from 'virtual:compare-cards';

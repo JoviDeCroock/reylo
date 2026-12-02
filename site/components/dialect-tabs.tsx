@@ -1,15 +1,13 @@
 'use client';
 
-import { Variant, VariantTabs } from 'docs-kit/components';
-import { Tabs, TabsContent, TabsList, TabsTrigger } from 'fumadocs-ui/components/ui/tabs';
+import { BaseTabs as Tabs, BaseTabsContent as TabsContent, BaseTabsList as TabsList, BaseTabsTrigger as TabsTrigger, prepaintMarks, usePrepaintReady, Variant, VariantTabs } from 'darjeeling/components';
 import { useState, type ReactNode } from 'react';
 import { DIALECT_BADGES, DIALECTS, type DialectName } from '@/lib/dialects';
-import { prepaintMarks, usePrepaintReady } from '../docs-kit/src/components/prepaint.tsx';
 import { Check, Chevron, DatabaseLogo, useDatabaseMenu } from './database-menu';
 
 /*
- * One choice of dialect for the whole page: docs-kit's variant tabs with the group `dialect`, the
- * same group as Fumadocs' code tabs marked `tab-group="dialect"`, so a choice made in any of them,
+ * One choice of dialect for the whole page: Darjeeling's variant tabs with the group `dialect`, the
+ * same group as its code tabs marked `tab-group="dialect"`, so a choice made in any of them,
  * a code-tab strip included, switches all of them and holds across reloads.
  */
 
@@ -59,15 +57,15 @@ export function DialectSwitch({ dialects }: { aside?: boolean; dialects?: string
 }
 
 /**
- * The switch on Fumadocs' tabs, with the group `dialect`, as docs-kit's `<VariantSwitch>` is built,
+ * The switch on Darjeeling's bare tabs, with the group `dialect`, as its `<VariantSwitch>` is built,
  * so a pick in its menu switches every dialect group on the page and holds across reloads. The
- * tabs are its value, held here too (Fumadocs' tabs take a `value` and call `onValueChange` for
+ * tabs are its value, held here too (the tabs take a `value` and call `onValueChange` for
  * every change of the group) to name the switch for a screen reader. The root holds a panel per
  * database, the logo and the name the switch shows, so the head script shows the saved one from the
- * first paint as it shows any group's saved panel (docs-kit/src/components/prepaint.tsx); the menu's
+ * first paint as it shows any group's saved panel (Darjeeling's `prepaintMarks`); the menu's
  * entries are the group's triggers. A choice the switch doesn't offer (ClickHouse, on a card of
  * Postgres, MySQL and SQLite) shows its first database, as the card's panels do. The root keeps
- * docs-kit's `dk-variant-switch` class, by which app/global.css lets a code-tab strip that holds a
+ * Darjeeling's `dk-variant-switch` class, by which app/global.css lets a code-tab strip that holds a
  * switch wrap rather than scroll.
  */
 function DialectMenu({ values }: { values: readonly DialectName[] }) {

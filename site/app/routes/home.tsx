@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { structuredData } from 'docs-kit/site';
-import type { Route } from './+types/home';
+import type { Route } from 'darjeeling/route';
+import { structuredData } from 'darjeeling/site';
 import site from '@/docs.config';
 import { HomeLanding } from '@/components/home-landing';
 import { agentPromptFiles, readAgentPrompt } from '@/lib/agent-prompt';
@@ -25,7 +25,7 @@ export async function loader() {
 }
 
 /** The site's metadata: its title, the intro's description, and the link previews, whose image is app/routes/opengraph-image.tsx. */
-export function meta({ loaderData }: Route.MetaArgs): Route.MetaDescriptors {
+export function meta({ loaderData }: Route.MetaArgs<typeof loader>): Route.MetaDescriptors {
   if (!loaderData) return [];
   const { description } = loaderData;
   const image = `${siteUrl}/opengraph-image.png?${loaderData.og}`;
@@ -66,7 +66,7 @@ export function meta({ loaderData }: Route.MetaArgs): Route.MetaDescriptors {
  * The page, after two scripts: an old link to a section of the one-page docs, which lived here, finds
  * its page (lib/moved-anchors.ts), and the structured data describes the site and the project.
  */
-export default function Home({ loaderData }: Route.ComponentProps) {
+export default function Home({ loaderData }: Route.ComponentProps<typeof loader>) {
   return (
     <>
       <script dangerouslySetInnerHTML={{ __html: movedAnchorsScript }} />

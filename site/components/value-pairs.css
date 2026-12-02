@@ -64,7 +64,7 @@
   white-space: pre-wrap;
 }
 
-/* The page's code colours, Shiki's GitHub themes as docs-kit shows them (style.css). */
+/* The page's code colours, Shiki's GitHub themes as Darjeeling shows them (style.css). */
 #nd-page .reylo-pair-str { color: #032f62; }
 #nd-page .reylo-pair-type,
 #nd-page .reylo-pair-error { color: #cf222e; }

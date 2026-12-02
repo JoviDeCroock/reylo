@@ -1,5 +1,4 @@
-import { AgentPrompt, docsMdxComponents } from 'docs-kit/components';
-import { CodeBlockTabsTrigger } from 'fumadocs-ui/components/codeblock';
+import { AgentPrompt, CodeBlockTabsTrigger, docsMdxComponents } from 'darjeeling/components';
 import type { MDXComponents } from 'mdx/types';
 import type { ComponentProps, ReactNode } from 'react';
 import { DIALECT_BADGES, type DialectName } from '@/lib/dialects';
@@ -14,7 +13,7 @@ import { InferenceCard, InferenceCardPlay, InferenceCardRow, InferenceCardTypes,
 import { Pairs, Rules } from './value-pairs';
 
 /**
- * docs-kit's components (headings with the link icon and the copy-as-Markdown button, accordions,
+ * Darjeeling's components (headings with the link icon and the copy-as-Markdown button, accordions,
  * tabs, `<Details>`, code tabs with the file name in the strip, Twoslash's popups) and Reylo's own.
  */
 export function getMDXComponents(components?: MDXComponents) {

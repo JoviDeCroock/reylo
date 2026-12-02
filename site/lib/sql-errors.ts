@@ -1,16 +1,16 @@
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
-import { diagnosticDirective, type Diagnostic } from 'docs-kit/diagnostics';
-import { toAgentMarkdown } from 'docs-kit/remark-sections';
+import { diagnosticDirective, type Diagnostic } from 'darjeeling/diagnostics';
+import { toAgentMarkdown } from 'darjeeling/remark-sections';
 import { hashOf } from './remark-mapper.ts';
 
 // The page's error examples: a `sql` block marked `errors` (```sql tab="get_user.sql" dialect="all"
 // errors```) is a statement that fails, shown with the errors Reylo's content mapper gives it, the
 // database's own or Reylo's, each a squiggle under its range and its message in a card pinned under
-// the line (docs-kit's mdx/diagnostics.ts draws them). `nub run capture` (scripts/capture-types.ts)
+// the line (Darjeeling's diagnostics draw them). `nub run capture` (scripts/capture-types.ts)
 // sends each such block to the mapper itself, against the page's schema in each of its dialects, and
 // writes what comes back to lib/sql-errors.json; `renderErrors` below writes them into the block as
-// docs-kit's `// @diagnostic:` lines. An error example is no statement a `ts twoslash` block can
+// Darjeeling's `// @diagnostic:` lines. An error example is no statement a `ts twoslash` block can
 // import, and the capture refuses one that has no error.
 
 /** lib/sql-errors.json: dialect, then file name, then the hash of the block's text, then its errors as the editor places them. */
@@ -25,7 +25,7 @@ export function readErrors(site = process.cwd()): Errors {
   return existsSync(file) ? (JSON.parse(readFileSync(file, 'utf8')) as Errors) : {};
 }
 
-/** The block's text with its errors written above it as docs-kit's directives. */
+/** The block's text with its errors written above it as Darjeeling's directives. */
 export const withErrors = (text: string, errors: Diagnostic[]) => [...errors.map(diagnosticDirective), text].join('\n');
 
 /** The few pieces of lib/remark-mapper.ts's tree this file reads and writes. */
@@ -122,7 +122,7 @@ export function expandErrors(source: string, captured: Errors = readErrors()): s
 type Element = { properties?: Record<string, unknown>; children?: Element[] };
 
 /**
- * After docs-kit's rehypeSections has put each heading's section Markdown on it (`data-section`),
+ * After Darjeeling's rehypeSections has put each heading's section Markdown on it (`data-section`),
  * each error example there is followed by its errors, as the page's Markdown has them.
  */
 export function rehypeErrorSections() {

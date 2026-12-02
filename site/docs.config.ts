@@ -1,11 +1,11 @@
-import { defineSite } from 'docs-kit/site';
+import { defineSite } from 'darjeeling/site';
 import { ogLogo, ogMark } from './components/og-logo';
 import { docsUrl, githubUrl, siteTitle, siteUrl } from './lib/layout.shared';
 import { ogAlt } from './lib/og';
 
-// What Reylo's docs are, for Docs Kit (docs-kit/README.md, "A site's config"): the 404 page,
+// What Reylo's docs are, for Darjeeling (darjeeling/README.md, "A site's config"): the 404 page,
 // robots.txt, the manifest and the structured data come from it. The site routes its pages itself
-// (app/routes.ts), so this gives Docs Kit each page's address and the look of the link preview it
+// (vite.config.ts), so this gives Darjeeling each page's address and the look of the link preview it
 // draws for every page but the intro, which keeps the homepage's card
 // (app/routes/opengraph-image.tsx): the glowing yellow wordmark, the title in Geist, and the mark
 // blown up and faded on the site's dark page (components/og-logo.tsx).

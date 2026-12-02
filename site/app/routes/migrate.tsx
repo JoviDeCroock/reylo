@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import type { Route } from './+types/migrate';
+import type { Route } from 'darjeeling/route';
 import { MigrateLanding } from '@/components/migrate-landing';
 import { agentPromptFiles, readAgentPrompt } from '@/lib/agent-prompt';
 import { siteUrl } from '@/lib/layout.shared';
@@ -8,7 +8,7 @@ import { migrateOgAlt, ogSize } from '@/lib/og';
 
 // Reylo Migrate's landing page (components/migrate-landing.tsx); its docs are at /docs/migrate. Its link
 // preview is app/routes/migrate-opengraph-image.tsx.
-export const meta: Route.MetaFunction = ({ loaderData }) => {
+export const meta: Route.MetaFunction<typeof loader> = ({ loaderData }) => {
   const title = 'Reylo Migrate — SQL-first schema modeling and migrations for people who ship';
   const description = 'SQL-first schema modeling and migrations. Unlock the full power of your database.';
   const url = `${siteUrl}/migrate`;
@@ -42,7 +42,7 @@ export const meta: Route.MetaFunction = ({ loaderData }) => {
 };
 
 /**
- * Run at build time, when the page is rendered to a file (react-router.config.ts): the hash of the link
+ * Run at build time, when the page is rendered to a file (vite.config.ts): the hash of the link
  * preview's route, which its URL carries, so that a change to the card changes the URL and the caches
  * of X and Slack fetch the new card; Reylo's star count, for the nav's GitHub link, or none when
  * GitHub can't be reached; and the setup prompt the hero's "Copy agent prompt" copies.
@@ -59,6 +59,6 @@ export async function loader() {
   }
 }
 
-export default function Migrate({ loaderData }: Route.ComponentProps) {
+export default function Migrate({ loaderData }: Route.ComponentProps<typeof loader>) {
   return <MigrateLanding stars={loaderData.stars} agentPrompt={loaderData.agentPrompt} />;
 }

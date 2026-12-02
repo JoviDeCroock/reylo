@@ -1,9 +1,8 @@
 import { readFile } from 'node:fs/promises';
 import { use, useMemo } from 'react';
-import { ogImage } from 'docs-kit/page.server';
-import { DocsShell } from 'docs-kit/shell';
-import type { Root } from 'fumadocs-core/page-tree';
-import type { Route } from './+types/page';
+import { ogImage } from 'darjeeling/page.server';
+import type { Route } from 'darjeeling/route';
+import { DocsShell, type PageTree } from 'darjeeling/shell';
 import { Brand } from '@/components/brand';
 import site from '@/docs.config';
 import { HeroTitle } from '@/components/hero';
@@ -32,18 +31,17 @@ const CENTERED: Record<string, string> = {
 };
 
 /**
- * Run at build time only, when each page is rendered to a file (react-router.config.ts): the page
+ * Run at build time only, when each page is rendered to a file (vite.config.ts): the page
  * as the meta tags and the shell need it, without its content, which the component loads itself
- * (lib/content.ts). The link preview is the card Docs Kit draws for the page (docs.config.ts), or for
+ * (lib/content.ts). The link preview is the card Darjeeling draws for the page (docs.config.ts), or for
  * the intro the homepage's, and its URL carries a hash of what it is drawn from, so that a change to
  * the card changes the URL and the caches of X and Slack fetch the new card.
  */
 export async function loader({ params, request }: Route.LoaderArgs) {
-  // All docs live under /docs (app/routes.ts): /docs is index.mdx, /docs/reylo/<name> is
-  // reylo-<name>.mdx, /docs/migrate/<name> is migrate-<name>.mdx, and /docs/<slug> is <slug>.mdx;
-  // a prerender asks for each page's data at its address with `.data` after it.
+  // All docs live under /docs (vite.config.ts): /docs is index.mdx, /docs/reylo/<name> is
+  // reylo-<name>.mdx, /docs/migrate/<name> is migrate-<name>.mdx, and /docs/<slug> is <slug>.mdx.
   if (params.slug?.startsWith('migrate-') || params.slug?.startsWith('reylo-')) throw new Response('Not found', { status: 404 });
-  const pathname = new URL(request.url).pathname.replace(/\.data$/, '').replace(/\/$/, '');
+  const pathname = new URL(request.url).pathname.replace(/\/$/, '');
   const slug =
     params.slug ??
     (pathname.startsWith('/docs/reylo/')
@@ -87,7 +85,7 @@ async function typedefsVersion(): Promise<{ version: string | null; href: string
  * the page's own card, its title under Reylo's wordmark (Reylo Migrate's on Migrate's pages), and for
  * the intro the homepage's card (app/routes/opengraph-image.tsx).
  */
-export function meta({ loaderData }: Route.MetaArgs): Route.MetaDescriptors {
+export function meta({ loaderData }: Route.MetaArgs<typeof loader>): Route.MetaDescriptors {
   if (!loaderData) return [];
   const main = loaderData.slug === '';
   // The intro is named for the docs it opens; the site's own title is the homepage's (app/routes/home.tsx).
@@ -133,17 +131,17 @@ export function meta({ loaderData }: Route.MetaArgs): Route.MetaDescriptors {
 }
 
 /**
- * A link to a heading of the page (`#examples`, in the table of contents or the text) is a
- * navigation to React Router, which renders the route again on the `popstate` the browser fires:
- * the whole page, every section and code block, held the main thread for 270ms in the built site
- * and 1.1s under the dev server before the browser could paint the jump. The page is the same, so
- * the rendered tree is kept for as long as the route's data is, and the jump is the browser's own.
+ * The page's rendered tree is kept for as long as the route's data is, so a render of the route that
+ * changes nothing else (a link to a heading of the page, `#examples`) draws nothing again: under
+ * React Router, which rendered the route again on the `popstate` the browser fires, the whole page,
+ * every section and code block, held the main thread for 270ms in the built site and 1.1s under the
+ * dev server before the browser could paint the jump.
  */
-export default function Page({ loaderData }: Route.ComponentProps) {
+export default function Page({ loaderData }: Route.ComponentProps<typeof loader>) {
   return useMemo(() => <PageContent loaderData={loaderData} />, [loaderData]);
 }
 
-function PageContent({ loaderData }: Pick<Route.ComponentProps, 'loaderData'>) {
+function PageContent({ loaderData }: Pick<Route.ComponentProps<typeof loader>, 'loaderData'>) {
   const { slug, path, title, tree, url, agentPrompt, stars, typedefs } = loaderData;
   const files = use(loadPage(path));
   const components = getMDXComponents(slug === '' ? { HeroActions: () => <HeroActions agentPrompt={agentPrompt} stars={stars} /> } : undefined);
@@ -153,7 +151,7 @@ function PageContent({ loaderData }: Pick<Route.ComponentProps, 'loaderData'>) {
   const code = Boolean(entry && 'code' in entry && entry.code);
   const badge = entry && 'badge' in entry ? entry.badge : undefined;
 
-  // docs-kit's page (docs-kit/src/components/shell.tsx): the pages on the left, under the brand (a
+  // Darjeeling's page (`darjeeling/shell`): the pages on the left, under the brand (a
   // link to the main page), with the links away from the docs, the repository and the theme switch
   // at their foot, and the table of contents on the right. A page is its own file, then the
   // sections it holds (lib/page-sections.ts). The subheader under the title is the page's first
@@ -165,7 +163,7 @@ function PageContent({ loaderData }: Pick<Route.ComponentProps, 'loaderData'>) {
     <DocsShell
       // The tree's names are the pages' titles, plain strings, so it reaches the browser as it is
       // (Fumadocs' serializer would wrap each name in a span of its own).
-      tree={tree as Root}
+      tree={tree as PageTree}
       title={
         main ? (
           <HeroTitle>{title}</HeroTitle>

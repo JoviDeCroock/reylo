@@ -1,4 +1,4 @@
-import { useTheme } from 'fumadocs-ui/provider/base';
+import { useTheme } from 'darjeeling/components';
 import { useCallback, useMemo } from 'react';
 import { githubUrl } from '@/lib/layout.shared';
 import { REYLO_API } from '@/lib/live/api-docs';

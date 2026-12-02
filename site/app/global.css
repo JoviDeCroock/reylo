@@ -1,12 +1,12 @@
-/* The docs sites' shared stylesheet (docs-kit/src/style.css, a copy of ~/Documents/docs-kit): the
-   layout, the measure, prose, headings, the table of contents, code, Twoslash, collapsibles, tabs,
-   the agent card and the cursors. Below it, only what is Reylo's own. */
-@import 'docs-kit/style.css';
+/* The docs sites' shared stylesheet (darjeeling/dist/style.css, in the built copy of Darjeeling,
+   ~/Documents/docs-kit): the layout, the measure, prose, headings, the table of contents, code,
+   Twoslash, collapsibles, tabs, the agent card and the cursors. Below it, only what is Reylo's own. */
+@import 'darjeeling/style.css';
 @import '../lib/live/play.css';
 @import './typedefs.css';
 
 /* The page's three faces (app/fonts.css, which app/root.tsx links: the files next/font served
-   before the site left Next.js), as the variables docs-kit's stylesheet reads: IBM Plex Sans for text, behind it its size-adjusted Arial,
+   before the site left Next.js), as the variables Darjeeling's stylesheet reads: IBM Plex Sans for text, behind it its size-adjusted Arial,
    then the system's sans-serif where there is no Arial; Geist Mono for code, behind it the system's monospace; Caveat for the "Leave a star!" note. */
 :root {
   --font-text: 'IBM Plex Sans', 'IBM Plex Sans Fallback', sans-serif;
@@ -89,7 +89,7 @@
   }
 }
 
-/* The column is docs-kit's 40rem and a little more, 42rem: prose runs about four characters a line
+/* The column is Darjeeling's 40rem and a little more, 42rem: prose runs about four characters a line
    longer, and code blocks, tab groups and tables keep the same one column. */
 :root {
   --dk-column: 42rem;
@@ -98,8 +98,8 @@
 /* The main page's heading, centred, as at the top of Zod's README (components/hero.tsx): the mark
    over the name, the name in Orbitron, the wordmark's face, then the subheader, then the badges and
    "Copy agent prompt", then the editor recording (`.hero-demo`, below) before the opening
-   paragraph. The title loses the rule docs-kit draws under a page's title. The dialect pages keep
-   docs-kit's. */
+   paragraph. The title loses the rule Darjeeling draws under a page's title. The dialect pages keep
+   Darjeeling's. */
 #nd-page h1:has(.hero-title) {
   padding-top: 1rem;
   padding-bottom: 0;
@@ -331,7 +331,7 @@
 }
 
 /* A panel is a grid where it shows: the chosen dialect's, or the first where the card has none of
-   the page's choice (docs-kit hides the others). */
+   the page's choice (Darjeeling hides the others). */
 #nd-page .reylo-inference-card .dk-variant-panel {
   grid-template-columns: minmax(0, 1fr);
 }
@@ -361,7 +361,7 @@
   background: transparent;
 }
 
-/* Fumadocs pads a block's scrolling region and caps it at 600px; in a card the rows set the
+/* Darjeeling pads a block's scrolling region and caps it at 600px; in a card the rows set the
    spacing, and the card, not a row, scrolls. */
 #nd-page .reylo-inference-card-body figure.shiki > [role='region'] {
   padding-block: 0;
@@ -460,7 +460,7 @@
 }
 
 /* A code-tab strip keeps to one line and scrolls sideways when its tabs outrun the card, as Usage's
-   thirteen SQLite drivers do, where docs-kit wraps it. While tabs lie beyond the right edge, the
+   thirteen SQLite drivers do, where Darjeeling wraps it. While tabs lie beyond the right edge, the
    card's top right corner fades the strip out under a chevron (the card's, since a sticky element
    inside the strip stops short of its end padding); the fade goes as the strip reaches its end, and
    never shows on a strip that fits, whose scroll timeline is inactive. A strip with the dialect
@@ -533,7 +533,7 @@
    wash under it on hover; a menu of every database under it, on the page's body, where an inference
    card or a code-tab group cannot clip it. The text sits on a 12px line, a whole pixel, so it lands
    on the same pixel in every copy (ink-align.mjs: on a line of 1, 11px tall, it sat 1px above the
-   label beside it). On the docs' page it is also docs-kit's `.dk-variant-switch`, whose margins and
+   label beside it). On the docs' page it is also Darjeeling's `.dk-variant-switch`, whose margins and
    padding it sets back. */
 .reylo-db-switch {
   position: relative;
@@ -574,7 +574,7 @@
   gap: 6px;
 }
 
-/* The saved choice's panel shows (docs-kit hides the others); where the switch doesn't offer the
+/* The saved choice's panel shows (Darjeeling hides the others); where the switch doesn't offer the
    page's choice, its first database does, as the card's panels do. */
 .reylo-db-switch:not(:has(> [role='tabpanel'][data-state='active'])) > [role='tabpanel']:first-of-type {
   display: block;
@@ -829,7 +829,7 @@
   filter: var(--saber-glow-soft);
 }
 
-/* The sidebar scrolls, so it clips: 28px of room left of the wordmark, where docs-kit leaves 12px,
+/* The sidebar scrolls, so it clips: 28px of room left of the wordmark, where Darjeeling leaves 12px,
    keeps the glow's wide amber falloff from ending in a straight edge. */
 .dk-pages-scroll {
   margin-inline-start: -1.75rem;
@@ -2585,35 +2585,35 @@ html #nd-page .prose :where(code):not(:where(pre code, [class~='not-prose'], [cl
 }
 
 
-/* A ```terminal line changed in place (lib/rehype-terminal-diff.ts), as the CLI draws it: its ~ yellow and the words it changes highlighted. Fumadocs' selector for every span of a code block, and the class. */
-.shiki:not(.not-fumadocs-codeblock *) code span.term-changed {
+/* A ```terminal line changed in place (lib/rehype-terminal-diff.ts), as the CLI draws it: its ~ yellow and the words it changes highlighted. Darjeeling's selector for every span of a code block, and the class. */
+.shiki:not(.not-darjeeling-codeblock *) code span.term-changed {
   color: #9a6700;
 }
 
-.dark .shiki:not(.not-fumadocs-codeblock *) code span.term-changed {
+.dark .shiki:not(.not-darjeeling-codeblock *) code span.term-changed {
   color: #fbc40e;
 }
 
-.shiki:not(.not-fumadocs-codeblock *) code span.term-marker {
+.shiki:not(.not-darjeeling-codeblock *) code span.term-marker {
   display: none;
 }
 
-.shiki:not(.not-fumadocs-codeblock *) code span.term-removed {
+.shiki:not(.not-darjeeling-codeblock *) code span.term-removed {
   color: #82071e;
   background: #ffebe9;
 }
 
-.shiki:not(.not-fumadocs-codeblock *) code span.term-added {
+.shiki:not(.not-darjeeling-codeblock *) code span.term-added {
   color: #116329;
   background: #dafbe1;
 }
 
-.dark .shiki:not(.not-fumadocs-codeblock *) code span.term-removed {
+.dark .shiki:not(.not-darjeeling-codeblock *) code span.term-removed {
   color: #ffafaf;
   background: #5f0000;
 }
 
-.dark .shiki:not(.not-fumadocs-codeblock *) code span.term-added {
+.dark .shiki:not(.not-darjeeling-codeblock *) code span.term-added {
   color: #afffaf;
   background: #005f00;
 }
