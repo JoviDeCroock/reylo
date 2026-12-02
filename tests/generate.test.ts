@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlink
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { exportName, generate, sqlFiles } from "../src/generate.ts";
+import { exportName, gather, generate } from "../src/generate.ts";
 import { closeSessions, DRIVERS, pgLive, postgresDatabase, ROOT } from "./helpers.ts";
 
 const CLI = join(ROOT, "src", "cli.ts");
@@ -62,23 +62,31 @@ test("an export is named after its file in camelCase", () => {
   assert.equal(exportName("__"), undefined);
 });
 
-test("the files a path names: a file, a directory searched, or a glob", () => {
-  const root = project({ "src/a.sql": "", "src/users/get.sql": "", "src/posts/list.SQL": "", "src/users/notes.md": "", "src/target/skip.sql": "", "src/.hidden/skip.sql": "", "src/.server/kept.sql": "", "other/x.sql": "" });
-  const names = (found: string[] | string) => (typeof found === "string" ? found : found.map((f) => f.slice(root.length + 1).replaceAll("\\", "/")));
-  assert.deepEqual(names(sqlFiles("src", root)), ["src/.server/kept.sql", "src/a.sql", "src/posts/list.SQL", "src/users/get.sql"]);
-  // A glob's wildcard matches no hidden directory, as a shell's does.
-  assert.deepEqual(names(sqlFiles("src/**/*.sql", root)), ["src/a.sql", "src/posts/list.SQL", "src/users/get.sql"]);
-  assert.deepEqual(names(sqlFiles("src/u*", root)), ["src/users/get.sql"]);
-  assert.deepEqual(names(sqlFiles("other/x.sql", root)), ["other/x.sql"]);
-  assert.equal(sqlFiles("nowhere", root), "nowhere does not exist");
-  // A glob the Rust generator would refuse is refused, rather than matching nothing.
-  assert.equal(sqlFiles("src/[bad", root), "src/[bad is not a glob Reylo reads: invalid range pattern");
-  assert.equal(sqlFiles("src/[!]", root), "src/[!] is not a glob Reylo reads: invalid range pattern");
-  assert.equal(sqlFiles("src/[a/*.sql]", root), "src/[a/*.sql] is not a glob Reylo reads: invalid range pattern");
-  assert.equal(sqlFiles("src/***/*.sql", root), "src/***/*.sql is not a glob Reylo reads: wildcards are either regular `*` or recursive `**`");
-  assert.equal(sqlFiles("src/a**.sql", root), "src/a**.sql is not a glob Reylo reads: recursive wildcards must form a single path component");
-  assert.deepEqual(names(sqlFiles("src/[a]*.sql", root)), ["src/a.sql"]);
-  assert.deepEqual(names(sqlFiles("**/x.sql", root)), ["other/x.sql"]);
+test("the files the paths name, as rust/reylo-build/src/file-cases.json says, as reylo generate rust-sqlx reads them", () => {
+  type Table = { tree: string[]; links: Record<string, string>; gitignore: Record<string, string>; repositories: string[]; submodules: string[]; tracked: string[]; cases: { case: string; paths: string[]; files?: string[]; error?: string[] }[] };
+  const table: Table = JSON.parse(readFileSync(join(ROOT, "rust", "reylo-build", "src", "file-cases.json"), "utf8"));
+  // A `[` in the directory the paths are read from is a character, never a glob's.
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "reylo-file-cases-[x]-")));
+  for (const file of table.tree) {
+    mkdirSync(dirname(join(root, file)), { recursive: true });
+    writeFileSync(join(root, file), "select 1");
+  }
+  const git = (at: string, ...args: string[]) => assert.equal(spawnSync("git", ["-C", at, ...args]).status, 0, `git ${args.join(" ")}`);
+  // Each repository with no excludes but its own, whatever the machine's git configuration says.
+  for (const repository of ["", ...table.repositories]) {
+    git(join(root, repository), "init", "-q");
+    git(join(root, repository), "config", "core.excludesFile", join(root, "no-excludes"));
+  }
+  // A junction on Windows, which needs no privilege and reads as a link.
+  for (const [link, target] of Object.entries(table.links)) symlinkSync(target, join(root, link), process.platform === "win32" ? "junction" : "dir");
+  for (const [at, text] of Object.entries(table.gitignore)) writeFileSync(join(root, at, ".gitignore"), text);
+  for (const file of table.tracked) git(root, "add", "-f", file);
+  for (const submodule of table.submodules) git(root, "update-index", "--add", "--cacheinfo", `160000,${"1".repeat(40)},${submodule}`);
+  for (const { case: name, paths, ...want } of table.cases) {
+    const found = gather(paths, root);
+    const got = Array.isArray(found) ? { files: found.map((f) => f.slice(root.length + 1).replaceAll("\\", "/")) } : { error: found.errors };
+    assert.deepEqual(got, want, name);
+  }
 });
 
 test("reylo generate typescript writes one module that type-checks with no content mapper and runs with no build step", async () => {

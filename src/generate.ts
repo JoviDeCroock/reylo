@@ -4,8 +4,8 @@
 // typed as the content mapper declares it (src/mapper-server.ts), so code that imports the file
 // runs with no build step of Reylo's and type-checks on any TypeScript, with no content mapper.
 import { spawnSync } from "node:child_process";
-import { readdirSync, readFileSync, statSync, writeFileSync, mkdirSync } from "node:fs";
-import { dirname, extname, isAbsolute, matchesGlob, relative, resolve, sep } from "node:path";
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync, writeFileSync, mkdirSync } from "node:fs";
+import { basename, dirname, extname, matchesGlob, relative, resolve, sep } from "node:path";
 import { styleText } from "node:util";
 import { Session } from "./analyze.ts";
 import { leadingComment, statementAfter, docComment } from "./doc-comment.ts";
@@ -20,9 +20,10 @@ export const GENERATE_TYPESCRIPT_USAGE = `Usage: reylo generate typescript <file
 Writes every .sql file's query into one TypeScript module, typed by the project's database: an
 export each, named after its file in camelCase, so get_user.sql is getUser, with its parameters'
 and row's types as getUser.Params and getUser.Row. Two files with one name fail. A directory is
-searched for .sql files, and a glob in quotes is expanded by Reylo. The module imports reylo's run
-time and needs no build step or content mapper. Exits with 1 when any statement fails, writing
-nothing.`;
+searched for .sql files, leaving out node_modules, dist, build, out, target, coverage, hidden
+directories and what git ignores in it, unless git ignores the directory itself; a glob in quotes
+is expanded by Reylo. The module imports reylo's run time and needs no build step or content
+mapper. Exits with 1 when any statement fails, writing nothing.`;
 
 /** The first line of the file the generator writes, which it looks for before it writes over one. */
 const MARK = "// Written by `reylo generate typescript`";
@@ -85,19 +86,13 @@ export type Generated = { ok: true; path: string; changed: boolean } | { ok: fal
  * nothing where any file cannot be read, named or typed, with every reason, each naming its file.
  */
 export async function generate(inputs: string[], out: string, base: string): Promise<Generated> {
+  const found = gather(inputs, base);
+  if (!Array.isArray(found)) return { ok: false, errors: found.errors };
   const errors: string[] = [];
-  const found = new Set<string>();
-  for (const input of inputs) {
-    const files = sqlFiles(input, base);
-    if (typeof files === "string") errors.push(files);
-    else for (const file of files) found.add(file);
-  }
-  if (errors.length) return { ok: false, errors };
-  if (!found.size) return { ok: false, errors: [`no .sql file under ${inputs.join(", ")}`] };
 
   // Every file's export is named first, so that two files of one name fail before any is analyzed.
   const named = new Map<string, string>();
-  for (const file of [...found].sort()) {
+  for (const file of found) {
     const stem = file.slice(dirname(file).length + 1, -extname(file).length);
     const name = exportName(stem);
     if (name === undefined) errors.push(`${shown(base, file)}: ${JSON.stringify(stem)} is no export's name: name the file with letters, digits and underscores, starting with a letter, as get_user.sql`);
@@ -218,34 +213,209 @@ export function exportName(stem: string): string | undefined {
   return /^[a-z]/.test(name) ? name : undefined;
 }
 
+/** The `.sql` files a path names, and those a directory's search left out because git ignores them, which a message saying none was found names. */
+export type Found = { files: string[]; ignored: string[] };
+
 /**
- * The `.sql` files `path` names, from `base`, as `reylo generate rust-sqlx` reads them
- * (rust/reylo-build/src/files.rs): the file itself, every `.sql` file under a directory (leaving out
- * dependencies, build output, hidden directories and what git ignores), or what a glob in quotes
- * matches, without regard to case, each directory it matches searched the same way; or why there
- * are none.
+ * Every `.sql` file the paths `inputs` name, from `base`, sorted; or why there are none: each path
+ * that cannot be read, or that git ignores every file found. As `reylo generate rust-sqlx` and
+ * `reylo analyze` read them (rust/reylo-build/src/files.rs, `gather`): both are held to
+ * rust/reylo-build/src/file-cases.json.
  */
-export function sqlFiles(path: string, base: string): string[] | string {
-  if (/[*?[]/.test(path)) {
+export function gather(inputs: string[], base: string): string[] | { errors: string[] } {
+  const files = new Set<string>();
+  const ignored = new Set<string>();
+  const errors: string[] = [];
+  for (const input of inputs) {
+    const found = sqlFiles(input, base);
+    if (typeof found === "string") errors.push(found);
+    else {
+      for (const file of found.files) files.add(file);
+      for (const file of found.ignored) ignored.add(file);
+    }
+  }
+  if (errors.length) return { errors };
+  if (!files.size) return { errors: [noneFound(inputs, [...ignored].sort(), base)] };
+  return [...files].sort();
+}
+
+/** The message for paths that name no `.sql` file, which names the files git ignores among those found, since the files exist and naming one reads it. */
+function noneFound(inputs: string[], ignored: string[], base: string): string {
+  const under = `no .sql file under ${inputs.join(", ")}`;
+  if (!ignored.length) return under;
+  const listed = ignored.slice(0, 5).map((file) => shown(base, file));
+  if (ignored.length > 5) listed.push(`${listed.pop()} and ${ignored.length - 5} more`);
+  return `${under}: git ignores every one found (${listed.join(", ")}); name a file to read it`;
+}
+
+/**
+ * The `.sql` files `path` names, from `base`: the file itself, every `.sql` file under a directory
+ * (leaving out dependencies, build output, hidden directories and what git ignores below it), or
+ * what a glob in quotes matches, as a shell expands it but without regard to case and passing over
+ * build output, each directory it matches searched the same way; or why there are none. A path that
+ * exists is itself, whatever characters it holds, as a directory named `[slug]` is.
+ */
+export function sqlFiles(path: string, base: string): Found | string {
+  const found: Found = { files: [], ignored: [] };
+  const full = resolve(base, path);
+  const stat = statOf(full);
+  if (stat?.isDirectory()) search(full, found);
+  else if (stat) found.files.push(full);
+  else if (/[*?[]/.test(path)) {
     const problem = globProblem(path);
     if (problem) return `${path} is not a glob Reylo reads: ${problem}`;
-    const pattern = resolve(base, path).split(sep).join("/");
     const root = resolve(base, globRoot(path));
-    const matches = (p: string) => matchesGlob(p.split(sep).join("/").toLowerCase(), pattern.toLowerCase());
-    // A file matches where it, or a directory it is in below the glob's root, does.
-    return search(root).filter((file) => {
-      for (let at = file; at.length > root.length; at = dirname(at)) if (matches(at)) return true;
-      return false;
-    });
-  }
-  const full = resolve(base, path);
-  let stat;
+    const parts = path.slice(globRoot(path).length).split(SEPARATOR).filter(Boolean);
+    // A glob that ends in a separator matches directories alone, as a shell's does.
+    const directories = SEPARATOR.test(path.at(-1)!);
+    for (const match of expand(root, parts)) {
+      // A wildcard passes over what a directory's search leaves out, as `**` would otherwise reach
+      // into `target/`, and over `.` and `..`.
+      if (relative(root, match).split(sep).some((part) => SKIPPED.has(part) || part === "." || part === "..")) continue;
+      // A link to a directory is passed over, as a directory's search passes over one, so that a directory reached by a link too is read once.
+      if (linked(root, match)) continue;
+      if (isDirectory(match)) search(match, found);
+      else if (!directories && extname(match).toLowerCase() === ".sql") found.files.push(match);
+    }
+  } else return `${path} does not exist`;
+  return { files: [...new Set(found.files)].sort(), ignored: [...new Set(found.ignored)].sort() };
+}
+
+/** What separates a path's components: `/`, and on Windows `\` too, as the glob crate reads them. */
+const SEPARATOR = sep === "\\" ? /[/\\]/ : /\//;
+
+const statOf = (path: string) => {
   try {
-    stat = statSync(full);
+    return statSync(path);
   } catch {
-    return `${path} does not exist`;
+    return undefined;
   }
-  return stat.isDirectory() ? search(full) : [full];
+};
+
+const isDirectory = (path: string) => statOf(path)?.isDirectory() ?? false;
+
+const lstatOf = (path: string) => {
+  try {
+    return lstatSync(path);
+  } catch {
+    return undefined;
+  }
+};
+
+/** Whether `path`, or a directory it is in below `root`, is a link to a directory. */
+function linked(root: string, path: string): boolean {
+  for (let at = path; at.length > root.length && at.startsWith(root); at = dirname(at)) {
+    if (lstatOf(at)?.isSymbolicLink() && isDirectory(at)) return true;
+  }
+  return false;
+}
+
+/**
+ * What the glob of path components `parts` matches under `dir`, as the glob crate `reylo generate
+ * rust-sqlx` reads one with matches it: a component with no wildcard is joined as it is, a wildcard
+ * reads the directory and matches no name that starts with `.`, `**` is any number of directories,
+ * and a glob that ends in `**` matches directories alone.
+ */
+function expand(dir: string, parts: string[]): string[] {
+  const out: string[] = [];
+  const children = (at: string) => {
+    try {
+      // What a directory's search leaves out is passed over here too, as every match under it is left out below.
+      // A link to a directory is never followed, as every match through one is left out, and a link that loops would never end.
+      return readdirSync(at)
+        .filter((name) => !name.startsWith(".") && !SKIPPED.has(name))
+        .map((name) => resolve(at, name))
+        .filter((path) => !(lstatOf(path)?.isSymbolicLink() && isDirectory(path)));
+    } catch {
+      return [];
+    }
+  };
+  // The paths `parts[at]` is next matched against, from `path`, as the crate's `fill_todo`.
+  const fill = (path: string, at: number) => {
+    const part = parts[at]!;
+    if (!/[*?[]/.test(part)) {
+      // A match reached through `.` or `..` is left out, as the glob crate's path keeps them.
+      if (part === "." || part === "..") return;
+      const next = resolve(path, part);
+      if (existsSync(next)) (at + 1 === parts.length ? out.push(next) : fill(next, at + 1));
+    } else for (const child of children(path)) visit(child, at);
+  };
+  const visit = (path: string, at: number) => {
+    if (parts[at] === "**") {
+      let last = at;
+      while (parts[last + 1] === "**") last++;
+      if (isDirectory(path)) {
+        fill(path, last);
+        if (last === parts.length - 1) return void out.push(path);
+      } else if (last === parts.length - 1) return;
+      at = last + 1;
+    }
+    if (!componentMatches(basename(path), parts[at]!)) return;
+    if (at === parts.length - 1) out.push(path);
+    else fill(path, at + 1);
+  };
+  if (parts.length) fill(dir, 0);
+  return out;
+}
+
+/**
+ * Whether the name `name` matches the glob component `part`, as the glob crate matches one without
+ * regard to ASCII case: `*` is any run of characters, `?` one, `[…]` one of a set and `[!…]` one
+ * outside it, a `]` first in the set being itself, and every other character itself, `{`, `(` and
+ * `^` included. A range's ends are compared as code points, and without regard to case only where
+ * both are ASCII letters, so that a range written backwards matches nothing.
+ */
+function componentMatches(name: string, part: string): boolean {
+  type Token = { any: true } | { one: true } | { set: [string, string][]; negated: boolean } | { char: string };
+  const p = [...part];
+  const tokens: Token[] = [];
+  for (let i = 0; i < p.length; i++) {
+    if (p[i] === "*") tokens.push({ any: true });
+    else if (p[i] === "?") tokens.push({ one: true });
+    else if (p[i] === "[") {
+      let j = i + 1;
+      const negated = p[j] === "!";
+      if (negated) j++;
+      const set: [string, string][] = [];
+      for (let first = true; j < p.length && (first || p[j] !== "]"); first = false) {
+        if (p[j + 1] === "-" && j + 2 < p.length && p[j + 2] !== "]") (set.push([p[j]!, p[j + 2]!]), (j += 3));
+        else (set.push([p[j]!, p[j]!]), j++);
+      }
+      tokens.push({ set, negated });
+      i = j;
+    } else tokens.push({ char: p[i]! });
+  }
+  const ascii = (c: string) => c.length === 1 && c.charCodeAt(0) < 128;
+  const lower = (c: string) => (ascii(c) ? c.toLowerCase() : c);
+  const same = (a: string, b: string) => a === b || (ascii(a) && ascii(b) && lower(a) === lower(b));
+  const code = (c: string) => c.codePointAt(0)!;
+  const inSet = (c: string, set: [string, string][]) =>
+    set.some(([start, end]) => {
+      if (start === end) return same(c, start);
+      if (ascii(c) && /^[A-Za-z]$/.test(start) && /^[A-Za-z]$/.test(end) && code(lower(c)) >= code(lower(start)) && code(lower(c)) <= code(lower(end))) return true;
+      return code(c) >= code(start) && code(c) <= code(end);
+    });
+  const n = [...name];
+  // Each token's match from each place is worked out once, so that a run of `*` takes no longer than its name's length squared.
+  const seen = new Map<number, boolean>();
+  const from = (t: number, at: number): boolean => {
+    const key = t * (n.length + 1) + at;
+    if (!seen.has(key)) seen.set(key, step(t, at));
+    return seen.get(key)!;
+  };
+  const step = (t: number, at: number): boolean => {
+    if (t === tokens.length) return at === n.length;
+    const token = tokens[t]!;
+    if ("any" in token) {
+      for (let k = at; k <= n.length; k++) if (from(t + 1, k)) return true;
+      return false;
+    }
+    if (at === n.length) return false;
+    const c = n[at]!;
+    const ok = "one" in token || ("set" in token ? inSet(c, token.set) !== token.negated : same(c, token.char));
+    return ok && from(t + 1, at + 1);
+  };
+  return from(0, 0);
 }
 
 /**
@@ -255,7 +425,7 @@ export function sqlFiles(path: string, base: string): string[] | string {
  * character (two for `[!`).
  */
 export function globProblem(path: string): string | undefined {
-  const separator = (c: string | undefined) => c === undefined || c === "/" || c === "\\";
+  const separator = (c: string | undefined) => c === undefined || SEPARATOR.test(c);
   for (let i = 0; i < path.length; i++) {
     if (path[i] === "*") {
       let stars = 1;
@@ -266,7 +436,7 @@ export function globProblem(path: string): string | undefined {
     } else if (path[i] === "[") {
       const from = path[i + 1] === "!" ? i + 3 : i + 2;
       const close = from <= path.length ? path.indexOf("]", from) : -1;
-      const end = path.slice(i).search(/[/\\]/);
+      const end = path.slice(i).search(SEPARATOR);
       if (close < 0 || (end >= 0 && close > i + end)) return "invalid range pattern";
       i = close;
     }
@@ -274,24 +444,49 @@ export function globProblem(path: string): string | undefined {
   return undefined;
 }
 
-/** The directory a glob's matches are all under: its path up to the first wildcard. */
+/** The directory a glob's matches are all under: its path up to the first wildcard, with the separator that ends it where that is a root, as `/` and `C:\` are. */
 function globRoot(path: string): string {
-  const wildcard = path.search(/[*?[]/);
-  const before = path.slice(0, wildcard);
-  const slash = Math.max(before.lastIndexOf("/"), before.lastIndexOf("\\"));
-  return slash < 0 ? "" : before.slice(0, slash);
+  const before = path.slice(0, path.search(/[*?[]/));
+  const slash = Math.max(before.lastIndexOf("/"), sep === "\\" ? before.lastIndexOf("\\") : -1);
+  if (slash < 0) return "";
+  const root = before.slice(0, slash);
+  return root === "" || (sep === "\\" && /^[A-Za-z]:$/.test(root)) ? path.slice(0, slash + 1) : root;
 }
 
-/** Every `.sql` file under `dir` that git does not ignore, sorted. */
-function search(dir: string): string[] {
-  const found: string[] = [];
-  walk(dir, found);
-  const ignored = gitIgnored(dir, found);
-  return found.filter((f) => !ignored.has(f)).sort();
+/**
+ * Every `.sql` file under `dir` that git does not ignore, into `found`, and those it does into
+ * `found.ignored`. Where git ignores `dir` itself it ignores everything under it, so a directory a
+ * command names is read whole, as a file it names is. A repository inside it, a submodule or a
+ * clone, is searched by its own rules, since git answers for no path inside a submodule.
+ */
+function search(dir: string, found: Found): void {
+  const files: string[] = [];
+  const nested: string[] = [];
+  walk(dir, files, nested);
+  let ignored = gitIgnored(dir, [...files, ...nested]);
+  // Git ignores a directory that holds a tracked file only without its index.
+  if (ignored.size && gitIgnored(dir, [dir], true).size) ignored = new Set();
+  for (const file of files) (ignored.has(file) ? found.ignored : found.files).push(file);
+  for (const repository of nested) {
+    if (ignored.has(repository)) found.ignored.push(...everyFile(repository));
+    else search(repository, found);
+  }
 }
 
-/** Every `.sql` file under `dir`, leaving out the directories `SKIPPED` names and hidden ones but `.server`, whose queries a framework keeps there. */
-function walk(dir: string, out: string[]): void {
+/** Every `.sql` file under `dir`, the repositories inside it included, as `walk` reads one. */
+function everyFile(dir: string): string[] {
+  const files: string[] = [];
+  const nested: string[] = [];
+  walk(dir, files, nested);
+  return [...files, ...nested.flatMap(everyFile)];
+}
+
+/**
+ * Every `.sql` file under `dir` into `out`, leaving out the directories `SKIPPED` names and hidden
+ * ones but `.server`, whose queries a framework keeps there; and each directory below it that is a
+ * repository of its own into `nested`, unread.
+ */
+function walk(dir: string, out: string[], nested: string[]): void {
   let entries;
   try {
     entries = readdirSync(dir, { withFileTypes: true });
@@ -301,17 +496,20 @@ function walk(dir: string, out: string[]): void {
   for (const entry of entries) {
     const path = resolve(dir, entry.name);
     if (entry.isDirectory()) {
-      if (!SKIPPED.has(entry.name) && (!entry.name.startsWith(".") || entry.name === ".server")) walk(path, out);
+      if (SKIPPED.has(entry.name) || (entry.name.startsWith(".") && entry.name !== ".server")) continue;
+      if (existsSync(resolve(path, ".git"))) nested.push(path);
+      else walk(path, out, nested);
     } else if (entry.isFile() && extname(entry.name).toLowerCase() === ".sql") out.push(path);
   }
 }
 
-/** The files among `files` that git ignores: none where git is missing or `dir` is in no repository. */
-function gitIgnored(dir: string, files: string[]): Set<string> {
-  if (!files.length) return new Set();
-  const r = spawnSync("git", ["-C", dir, "check-ignore", "--stdin", "-z"], { input: files.join("\0"), encoding: "utf8" });
-  // 0: some are ignored; 1: none is; 128 or no status: not a repository, or no git.
-  return r.status === 0 ? new Set(r.stdout.split("\0").filter(Boolean).map((f) => (isAbsolute(f) ? f : resolve(dir, f)))) : new Set();
+/** The paths among `paths` that git ignores, by its index too unless `noIndex`: none where git is missing, `dir` is in no repository, or git fails. */
+function gitIgnored(dir: string, paths: string[], noIndex = false): Set<string> {
+  if (!paths.length) return new Set();
+  const r = spawnSync("git", ["-C", dir, "check-ignore", "--stdin", "-z", ...(noIndex ? ["--no-index"] : [])], { input: paths.join("\0"), encoding: "utf8", maxBuffer: 1 << 30 });
+  // 0: some are ignored; 1: none is; anything else: what it wrote before it failed is no answer.
+  // Git writes each path as it was given, but with `/` for `\` on Windows, which `resolve` turns back.
+  return r.status === 0 ? new Set(r.stdout.split("\0").filter(Boolean).map((f) => resolve(dir, f))) : new Set();
 }
 
 /** The line and column, from 1, of a UTF-8 byte offset into `text`. */

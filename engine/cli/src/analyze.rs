@@ -19,10 +19,11 @@ pub const USAGE: &str = "Usage: reylo analyze <file.sql | directory | 'glob' | -
 
 Prints each statement's type descriptor as JSON, with the file it was read from when there are
 several: laid out in a terminal, each object on one line where it fits, and otherwise one line per
-statement. Each diagnostic is also written to standard error, as file:line:column and the
-message, with a caret under its place. A directory is searched for .sql files, leaving out
-node_modules, dist, build, out, target, coverage, hidden directories and what git ignores; a glob
-in quotes, as 'src/**/*.sql', is expanded by Reylo; - reads one statement from standard input.
+statement. Each diagnostic is also written to standard error, as file:line:column and the message,
+with a caret under its place. A directory is searched for .sql files, leaving out node_modules,
+dist, build, out, target, coverage, hidden directories and what git ignores in it, unless git
+ignores the directory itself; a glob in quotes, as 'src/**/*.sql', is expanded by Reylo; - reads
+one statement from standard input.
 
 Formats:
   json                      The type descriptor, the default
@@ -174,14 +175,17 @@ pub fn run(args: &[String]) -> i32 {
         eprintln!("reylo analyze: {notice}");
     }
     let mut inputs: Vec<Input> = sql.map(|sql| Input { file: None, path: None, sql }).into_iter().collect();
+    // The files a directory's search left out because git ignores them, which a message saying none
+    // was found names.
+    let mut ignored = Vec::new();
     for path in &paths {
-        match read_inputs(path, &cwd) {
+        match read_inputs(path, &cwd, &mut ignored) {
             Ok(found) => inputs.extend(found),
             Err(message) => return fail(&message),
         }
     }
     if inputs.is_empty() {
-        return fail(&format!("no .sql file under {}", paths.join(", ")));
+        return fail(&reylo_build::files::none_found(&paths, &ignored, &cwd));
     }
     let given = url.is_some();
     // The URL, and where it came from, which a message about it names as the type check does.
@@ -432,14 +436,18 @@ pub(crate) fn untyped_params(sql: &str, analysis: &Analysis, dialect: Dialect, p
         .collect()
 }
 
-/// The statements a path names: a file's text, every `.sql` file under a directory, or standard input.
-fn read_inputs(path: &str, cwd: &Path) -> Result<Vec<Input>, String> {
+/// The statements a path names: a file's text, every `.sql` file under a directory, or standard
+/// input; and into `ignored`, the files a directory's search left out because git ignores them.
+fn read_inputs(path: &str, cwd: &Path, ignored: &mut Vec<PathBuf>) -> Result<Vec<Input>, String> {
     if path == "-" {
         let mut sql = String::new();
         std::io::Read::read_to_string(&mut std::io::stdin(), &mut sql).map_err(|e| format!("cannot read standard input: {e}"))?;
         return Ok(vec![Input { file: None, path: None, sql }]);
     }
-    reylo_build::files::sql_files(path, cwd)?
+    let found = reylo_build::files::sql_files(path, cwd)?;
+    ignored.extend(found.ignored);
+    found
+        .files
         .into_iter()
         .map(|file| {
             let sql = std::fs::read_to_string(&file).map_err(|e| format!("cannot read {}: {e}", shown(cwd, &file)))?;

@@ -105,22 +105,8 @@ impl Generator {
         } else {
             default_inputs(&base)?
         };
-        let mut found: Vec<PathBuf> = Vec::new();
+        let found = files::gather(&inputs, &base).map_err(|errors| Error(errors.join("\n")))?;
         let mut errors = Vec::new();
-        for input in &inputs {
-            match files::sql_files(input, &base) {
-                Ok(files) => found.extend(files),
-                Err(message) => errors.push(message),
-            }
-        }
-        if !errors.is_empty() {
-            return Err(Error(errors.join("\n")));
-        }
-        found.sort();
-        found.dedup();
-        if found.is_empty() {
-            return Err(Error(format!("no .sql file under {}", inputs.join(", "))));
-        }
 
         // Every file's module is named first, so that two files of one name fail before any is analyzed.
         let mut named: BTreeMap<String, &PathBuf> = BTreeMap::new();
@@ -158,7 +144,7 @@ impl Generator {
             let out = out_dir.join(out);
             let written = write(&out, &one_file(&modules, &inputs, &base, &out, true)?)?;
             for input in &inputs {
-                let dir = if files::is_glob(input) { files::glob_root(input) } else { input.as_str() };
+                let dir = if files::is_glob(input) && !base.join(input).exists() { files::glob_root(input) } else { input.as_str() };
                 println!("cargo:rerun-if-changed={}", base.join(dir).display());
             }
             for module in &modules {

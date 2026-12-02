@@ -158,6 +158,8 @@ reylo analyze 'queries/**/*.sql'
 reylo analyze --sql 'select count(*) as n from users'
 ```
 
+Directory searches skip `node_modules`, build folders and hidden folders except `.server`. Git-ignored files are skipped unless you name the ignored directory itself.
+
 Piped, each statement prints as one line of JSON:
 
 ```terminal
