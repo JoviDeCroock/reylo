@@ -35,7 +35,7 @@ export type ProjectFile = {
   dir?: string;
   js?: { codecs?: Codecs };
   /** Reylo Migrate's settings, which its own code reads. */
-  migrate?: { exclude?: unknown };
+  migrate?: { exclude?: unknown; strict_checks?: boolean };
 };
 
 export type ResolvedProject = {

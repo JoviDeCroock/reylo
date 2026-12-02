@@ -35,6 +35,10 @@ pub struct Options {
     /// [`crate::exclude::scope`], which the binary and the host's runs open around it; a command called
     /// on its own runs inside one.
     pub exclude: reylo_engine_core::config::Exclude,
+    /// Whether `reylo migrate new` prepends a lock-free `do` pre-check before split Postgres
+    /// `check` and `set not null` constraints (`not valid`), from `migrate.strict_checks` (`true`
+    /// by default).
+    pub strict_checks: bool,
 }
 
 /// A project's migrations as a build holds them, which `reylo::migrate!()` compiles into a Rust
@@ -5123,6 +5127,25 @@ async fn partway_lines(db: &mut Db, ran: &[&HistoryRow], pending: &[&Migration])
     (out, json)
 }
 
+/// The lock-free `do` pre-check in `sql` that raised `b`, if `b` came from one.
+fn pg_precheck_match(sql: &str, b: &Breach) -> Option<crate::sql::CheckPrecheck> {
+    split_statements(sql, Dialect::Postgres).into_iter().find_map(|s| {
+        let p = crate::sql::parse_check_precheck(&s.text)?;
+        let table = match &p.schema {
+            Some(schema) => format!("{}.{}", crate::db::pg_quoted(schema), crate::db::pg_quoted(&p.table)),
+            None => crate::db::pg_quoted(&p.table),
+        };
+        if table != b.table {
+            return None;
+        }
+        match b.kind {
+            Breaks::Check if p.constraint.as_deref() == Some(b.name.as_str()) && p.expr.is_some() => Some(p),
+            Breaks::NotNull if p.column.is_some() && p.column == b.column => Some(p),
+            _ => None,
+        }
+    })
+}
+
 /// A migration that failed on rows the table already held, which break the constraint or unique
 /// index it adds or checks: said so, with what of its change is in place, the query that lists the
 /// rows, and the two ways on. Fixing the rows lets the same migration run; changing the constraint
@@ -5132,7 +5155,8 @@ async fn partway_lines(db: &mut Db, ran: &[&HistoryRow], pending: &[&Migration])
 async fn rows_failure(db: &mut Db, opts: &Options, m: &Migration, f: &Failure, ran: &[String], pending: &[Migration]) -> Option<Problem> {
     let d = db.dialect();
     let b = f.breach.as_ref()?;
-    if !f.undone || !writes_rows(&m.sql, d).is_empty() || alters_rows(&m.sql, d) {
+    let precheck = if d == Dialect::Postgres && f.error.message.starts_with("existing rows in ") { pg_precheck_match(&m.sql, b) } else { None };
+    if !f.undone || !writes_rows(&m.sql, d).is_empty() || (precheck.is_none() && alters_rows(&m.sql, d)) {
         return None;
     }
     // The table as Postgres writes it in a query on this database: schema-qualified only off the
@@ -5148,7 +5172,8 @@ async fn rows_failure(db: &mut Db, opts: &Options, m: &Migration, f: &Failure, r
     // Any it makes, rather than one by the name the server gave, which the server folds by its own
     // rules (an unquoted `État` is `état` on a Latin-1 database).
     let made = !dropped_and_made(&m.sql, d).1.is_empty();
-    let catalog = if d == Dialect::Postgres && !made { pg_constraint_rows(db, b).await } else { None };
+    let catalog = if d == Dialect::Postgres && precheck.is_none() && !made { pg_constraint_rows(db, b).await } else { None };
+    let from = if precheck.as_ref().is_some_and(|p| p.only) { format!("only {table}") } else { table.clone() };
     let (query, unchecked, column) = match d {
         Dialect::Postgres => match catalog {
             Some(c) => (c.query.or_else(|| b.rows.clone()), c.unchecked, c.column.or_else(|| b.column.clone())),
@@ -5158,9 +5183,19 @@ async fn rows_failure(db: &mut Db, opts: &Options, m: &Migration, f: &Failure, r
                     Some(c) => db.rows(&format!("select quote_ident({}) as q", crate::db::literal(c))).await.ok().and_then(|rows| rows.first().map(|r| r.text("q").to_string())),
                     None => None,
                 };
-                (column.as_ref().map(|c| format!("select * from {table} where {c} is null;")), false, column)
+                (column.as_ref().map(|c| format!("select * from {from} where {c} is null;")), false, column)
             }
-            None => (b.rows.clone(), false, None),
+            None => (
+                precheck
+                    .and_then(|p| p.expr)
+                    .map(|e| {
+                        let nl = if crate::sql::has_trailing_line_comment(&e) { "\n" } else { "" };
+                        format!("select * from {from} where not ({e}{nl});")
+                    })
+                    .or_else(|| b.rows.clone()),
+                false,
+                None,
+            ),
         },
         Dialect::Mysql => (mysql_rows_query(&m.sql, b), false, None),
         Dialect::Sqlite => return None,
@@ -7079,9 +7114,10 @@ async fn data_writes(db: &mut Db, m: &Migration, d: Dialect) -> Vec<Write> {
     let statements = split_statements(&m.sql, d);
     // The catalog is read after the migration ran: a function, trigger, rule or foreign key it makes
     // or drops may have written when its data changed, which the catalog no longer shows.
-    let fluid = statements.iter().any(|s| {
+    let routine_ddl = statements.iter().any(|s| ROUTINE_DDL.is_match(&crate::sql::head(s, 8)));
+    let fluid = routine_ddl || statements.iter().any(|s| {
         let head = crate::sql::head(s, 8);
-        ROUTINE_DDL.is_match(&head) || (head.starts_with("ALTER TABLE") && CONSTRAINT_DDL.is_match(&crate::sql::head(s, s.tokens.len())))
+        head.starts_with("ALTER TABLE") && CONSTRAINT_DDL.is_match(&crate::sql::head(s, s.tokens.len()))
     });
     let mut out = Vec::new();
     for s in statements {
@@ -7094,6 +7130,20 @@ async fn data_writes(db: &mut Db, m: &Migration, d: Dialect) -> Vec<Write> {
             continue;
         }
         if !changes_data(&s, d) {
+            // A pre-check `do` block is read-only unless its check expression calls a volatile
+            // user-defined function that may write rows.
+            if d == Dialect::Postgres {
+                if let Some(expr) = crate::sql::parse_check_precheck(&s.text).and_then(|p| p.expr) {
+                    let tokens = crate::sql::tokenize(&expr, d);
+                    let calls: Vec<String> = (0..tokens.len())
+                        .filter(|&k| matches!(tokens[k].kind, crate::sql::TokenKind::Word | crate::sql::TokenKind::Quoted) && tokens.get(k + 1).is_some_and(|n| n.kind == crate::sql::TokenKind::Symbol && n.text == "("))
+                        .map(|k| folded(&unquoted(&tokens[k].text, d), d))
+                        .collect();
+                    if !calls.is_empty() && (routine_ddl || may_write(db, &calls).await) {
+                        out.push(Write { by: m.name.clone(), table: None, oid: None, columns: None, retyped: false, reads: true });
+                    }
+                }
+            }
             continue;
         }
         let (tables, reads) = match written(&s, d) {
@@ -8365,6 +8415,8 @@ pub struct Choices {
     /// Whether the migration may hold a lock that blocks writes to a table with rows while it reads
     /// them all, a table copied by a change of type among them (`--blocking`).
     pub blocking: bool,
+    /// Override for `migrate.strict_checks` (`--strict-checks` / `--no-strict-checks`).
+    pub strict_checks: Option<bool>,
 }
 
 #[cfg(feature = "cli")]
@@ -8937,7 +8989,7 @@ fn reading(choices: &Choices, more_drops: &[String], renames: &[(String, String)
             drop.push(name.clone());
         }
     }
-    Choices { drop, rename: choices.rename.iter().chain(renames).cloned().collect(), blocking: choices.blocking }
+    Choices { drop, rename: choices.rename.iter().chain(renames).cloned().collect(), blocking: choices.blocking, strict_checks: choices.strict_checks }
 }
 
 /// A table a plan drops to create it again under its name, since the server can't change it in
@@ -9102,6 +9154,11 @@ fn command_line(asked: &Asked, choices: &Choices, more_drops: &[String], renames
     flags.extend(choices.rename.iter().chain(renames).map(|(old, new)| format!("--rename {}={}", shell_word(old), shell_word(new))));
     if choices.blocking {
         flags.push("--blocking".to_string());
+    }
+    match choices.strict_checks {
+        Some(true) => flags.push("--strict-checks".to_string()),
+        Some(false) => flags.push("--no-strict-checks".to_string()),
+        None => {}
     }
     if force {
         flags.push("--force".to_string());
@@ -9398,7 +9455,7 @@ fn drop_problems(lost: &[String], shown: &[String], narrowed: &[(String, String,
     let mut problems = drop_problems_of(lost, shown, narrowed, guesses, owner, candidates, remade, choices, asked);
     // Where --force can accept them all, the last says so, once nothing but what it accepts is left.
     if asked.offers_force && !problems.is_empty() && problems.iter().all(|p| DESTRUCTIVE.contains(&p.code)) {
-        let stated = Choices { drop: vec![], rename: choices.rename.clone(), ..Default::default() };
+        let stated = Choices { drop: vec![], rename: choices.rename.clone(), strict_checks: choices.strict_checks, ..Default::default() };
         let last = problems.pop().expect("a problem");
         problems.push(last.fix("To accept every destructive change", &[&command_line(asked, &stated, &[], &[], true)]));
     }
@@ -9413,7 +9470,7 @@ fn drop_problems_of(lost: &[String], shown: &[String], narrowed: &[(String, Stri
     let mut named: Vec<String> = Vec::new();
     // What --drop states that holds, which a suggested command keeps. It names what is dropped, and
     // a column whose change of type loses what its values hold.
-    let mut stated = Choices { drop: vec![], rename: choices.rename.clone(), ..Default::default() };
+    let mut stated = Choices { drop: vec![], rename: choices.rename.clone(), strict_checks: choices.strict_checks, ..Default::default() };
     let all: Vec<String> = lost.iter().cloned().chain(narrowed.iter().map(|(id, _, _)| id.clone())).collect();
     for w in &choices.drop {
         match resolve(&all, w) {
@@ -9748,7 +9805,7 @@ async fn settle(db: &mut Db, mut current: crate::diff::Schema, target: &Target, 
                 target.schema.objects.iter().filter(|(new, o)| o.kind == gone.kind && !current.objects.contains_key(*new) && !claimed.contains(*new) && (table || (o.owner.is_some() && o.owner == gone.owner)) && !o.extra.iter().any(|l| l.strip_prefix("partition of ").and_then(|p| p.split_once(' ')).is_some_and(|(p, _)| current.objects.contains_key(&format!("table {p}"))))).map(|(new, _)| shown_name(new)).collect()
             };
             let remade = remade_tables(&lost, &current, &target.schema, &stated);
-            let mut problems = drop_problems(&lost, &shown, &narrowed, &guesses, &guess_owner, &candidates, &remade, &Choices { drop: columns.drop.clone(), rename: choices.rename.clone(), ..Default::default() }, asked);
+            let mut problems = drop_problems(&lost, &shown, &narrowed, &guesses, &guess_owner, &candidates, &remade, &Choices { drop: columns.drop.clone(), rename: choices.rename.clone(), strict_checks: choices.strict_checks, ..Default::default() }, asked);
             if force {
                 problems.retain(|p| !DESTRUCTIVE.contains(&p.code));
             }
@@ -10104,7 +10161,8 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
         // DSQL takes no lock, and runs one DDL statement in a transaction: each is a file of its own.
         let dsql = matches!(shadows.server, Server::Dsql { .. });
         let existing = if d == Dialect::Postgres && !dsql { crate::locks::existing(shadows.db(c)).await? } else { Default::default() };
-        let mut split = if dsql { None } else { crate::locks::lock_safe(&plan, &existing) };
+        let strict_checks = choices.strict_checks.unwrap_or(opts.strict_checks) && moves.is_empty();
+        let mut split = if dsql { None } else { crate::locks::lock_safe_with(&plan, &existing, strict_checks) };
         let commits = plan.statements.iter().filter(|s| *s == crate::diff::COMMIT).count();
         // The plan runs on the replay as `deploy` will run its files: one file in one transaction (on
         // SQLite with foreign keys off until it is checked), on MySQL a file per statement, and the
@@ -10150,7 +10208,7 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
         // (a statement that needs a constraint validated, or a column not null, before the last file).
         let mut notes = Vec::new();
         if split.is_some() && (failed.is_some() || reached != wanted) {
-            let dropping_first = crate::locks::lock_safe_dropping_first(&plan, &existing).filter(|f| Some(f) != split.as_ref());
+            let dropping_first = crate::locks::lock_safe_dropping_first_with(&plan, &existing, strict_checks).filter(|f| Some(f) != split.as_ref());
             let mut tries = vec![None];
             if dropping_first.is_some() {
                 tries.insert(0, dropping_first);

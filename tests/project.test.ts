@@ -64,6 +64,8 @@ test("without a project file, DATABASE_URL comes from the environment, then .env
   // The sqlcommenter comment is on unless the project file turns it off.
   assert.equal(local.sqlcommenter, true);
   assert.equal(resolveProject(e, tree({ "package.json": "{}", ".reylo.yaml": "direct_url: file:./x.db\nsqlcommenter: false\n" }), {}).sqlcommenter, false);
+  // `migrate.strict_checks` is accepted by the project file parser.
+  assert.equal(resolveProject(e, tree({ "package.json": "{}", ".reylo.yaml": "direct_url: file:./x.db\nmigrate:\n  strict_checks: false\n" }), {}).error, undefined);
 });
 
 test("inside a dry run's command, the analyses read its shadow, over direct_url and DATABASE_URL", async () => {

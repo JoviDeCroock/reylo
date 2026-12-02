@@ -112,6 +112,7 @@ impl Migrator {
                 old_lock: false,
             })),
             exclude: serde_json::from_str(self.exclude).unwrap_or_default(),
+            strict_checks: true,
         };
         // A run holds a session, which a transaction pooler shares out: its lock would stay on
         // whichever session the pooler gave it, and stop the next run.

@@ -89,11 +89,16 @@ impl Js {
 pub struct Migrate {
     #[serde(default, skip_serializing_if = "Exclude::is_empty")]
     pub exclude: Exclude,
+    /// Whether `reylo migrate new` prepends a lock-free `do $$` pre-check before split Postgres
+    /// `check` and `set not null` constraints (`not valid`), failing the first migration before
+    /// any constraint is dropped or added when existing rows break it. On when absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strict_checks: Option<bool>,
 }
 
 impl Migrate {
     fn is_empty(&self) -> bool {
-        self.exclude.is_empty()
+        self.exclude.is_empty() && self.strict_checks.is_none()
     }
 }
 
@@ -407,6 +412,13 @@ mod tests {
     fn reads_the_migrations_keys() {
         let p = parse("dir: db\nshadow_url: ${SHADOW_URL}\n").unwrap();
         assert_eq!(serde_json::to_value(&p).unwrap(), serde_json::json!({ "dir": "db", "shadow_url": "${SHADOW_URL}" }));
+        assert_eq!(p.migrate.strict_checks, None);
+        let off = parse("migrate:\n  strict_checks: false\n").unwrap();
+        assert_eq!(off.migrate.strict_checks, Some(false));
+        assert_eq!(serde_json::to_value(&off).unwrap(), serde_json::json!({ "migrate": { "strict_checks": false } }));
+        let on = parse("migrate:\n  strict_checks: true\n").unwrap();
+        assert_eq!(on.migrate.strict_checks, Some(true));
+        assert!(parse("migrate:\n  strict_checks: always\n").is_err());
         assert!(parse("migrate:\n  lock: true\n").is_err(), "the lock is always kept, and needs no setting");
         assert_eq!(parse("shadow_url: null\n").unwrap().shadow_url, None, "null is the default the docs show");
     }

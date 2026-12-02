@@ -371,8 +371,6 @@ $ reylo migrate new tags_not_null
   + column users.tags text[] not null
   + constraint users_tags_no_nulls on users: check ((array_position(tags, null::text) is null))
   - column users.tags text[]
-
-» Backfill existing rows before add constraint … not valid: Postgres enforces a not valid check on every row update (even unrelated columns), and it stays applied if validation fails
 ```
 
 ## Migrations

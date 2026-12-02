@@ -197,3 +197,14 @@ On Postgres, a table's, a trigger's or a routine's name starts with its schema, 
 | `publications` | ✓ | | |
 | `event_triggers` | ✓ | | |
 | `events` | | ✓ | |
+
+## `migrate.strict_checks`
+
+On Postgres, `reylo migrate new` prepends a lock-free pre-check to split `CHECK` and `SET NOT NULL` migrations by default. Set `migrate.strict_checks: false` to leave it out:
+
+```yaml title=".reylo.yaml"
+migrate:
+  strict_checks: false
+```
+
+The pre-check runs before `ADD CONSTRAINT … NOT VALID`, so bad existing rows roll back the migration without blocking writes. Override the setting for one command with `--no-strict-checks` or `--strict-checks`.

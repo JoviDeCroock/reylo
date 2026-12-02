@@ -102,6 +102,7 @@ Commands:
     --drop <names>         Accept what it drops: tables, columns and partitions
     --rename <old>=<new>   Say a table or column was renamed
     --blocking             Accept a statement that blocks writes while it reads every row
+    --no-strict-checks     Skip the pre-check before split Postgres check constraints
   dev                      Apply pending migrations, rewinding if needed (may drop data), and write the lockfile
   deploy                   Run what the lock lists, with no shadow database
     --dry-run              Try it on a shadow database, running nothing here
@@ -267,6 +268,7 @@ fn settings(args: &Args) -> Result<Options, String> {
         root: project.root.clone(),
         embedded: None,
         exclude: project.config.migrate.exclude.clone(),
+        strict_checks: project.config.migrate.strict_checks.unwrap_or(true),
     })
 }
 
@@ -356,7 +358,7 @@ fn group_command_checked(group: &str, args: &[String]) -> Result<i32, String> {
     let takes: &[&str] = match command {
         "db push" => &["watch", "force"],
         "migrate deploy" => &["dry-run"],
-        "migrate new" => &["blocking"],
+        "migrate new" => &["blocking", "strict-checks", "no-strict-checks"],
         _ => &[],
     };
     let short = args[..words].join(" ");
@@ -379,6 +381,9 @@ fn group_command_checked(group: &str, args: &[String]) -> Result<i32, String> {
     }
     if json && has("watch") {
         return Ok(usage_error(group, args, "reylo db push --watch runs until it's stopped, so it can't print one JSON object", ""));
+    }
+    if has("strict-checks") && has("no-strict-checks") {
+        return Ok(usage_error(group, args, "reylo migrate new takes --strict-checks or --no-strict-checks, not both", ""));
     }
     if !matches!(command, "migrate new" | "db push") && !parsed.drops.is_empty() {
         return refused("--drop");
@@ -468,7 +473,14 @@ fn run_group(command: &str, parsed: &Args, then: Option<&[String]>, log: reylo_m
         match command {
             "migrate init" => reylo_migrate::init(&opts, &parsed.schemas, &mut log).await,
             "migrate new" => {
-                let choices = reylo_migrate::Choices { drop: parsed.drops.clone(), rename: parsed.renames.clone(), blocking: has("blocking") };
+                let strict_checks = if has("no-strict-checks") {
+                    Some(false)
+                } else if has("strict-checks") {
+                    Some(true)
+                } else {
+                    None
+                };
+                let choices = reylo_migrate::Choices { drop: parsed.drops.clone(), rename: parsed.renames.clone(), blocking: has("blocking"), strict_checks };
                 reylo_migrate::create(&opts, parsed.rest.first().map(String::as_str).unwrap_or_default(), &choices, &mut log).await
             }
             "migrate history push" => reylo_migrate::history_push(&opts, &mut log).await,
