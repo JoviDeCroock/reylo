@@ -532,6 +532,8 @@ $ reylo migrate new check_order_total
     reylo/migrations/20261201003839_check_order_total.sql
     reylo/migrations/20261201003840_check_order_total_2.sql
   + constraint orders_total_check on orders: check ((total >= (0)::numeric))
+
+» Backfill existing rows before add constraint … not valid: Postgres enforces a not valid check on every row update (even unrelated columns), and it stays applied if validation fails
 ```
 
 The first adds the check without reading a row, and the second reads every row without blocking writes:
@@ -543,6 +545,8 @@ alter table orders add constraint orders_total_check check (total >= 0) not vali
 ```sql title="20261201003840_check_order_total_2.sql" tab="Validate"
 alter table orders validate constraint orders_total_check;
 ```
+
+Postgres enforces a `CHECK` constraint on every `UPDATE` to a row, even on unrelated columns and while `NOT VALID`. Backfill existing rows before `ADD CONSTRAINT … NOT VALID`, not between the two files. If the column is new, add it in an earlier migration and backfill it before adding the check. To change a JSON Schema or union check live, widen it first and deploy readers accepting both shapes. Switch all writers to the new shape, backfill old rows and tighten the check later.
 
 On MySQL, a foreign key added to an existing table needs `--blocking`. MySQL blocks writes to the table while it reads every row.
 

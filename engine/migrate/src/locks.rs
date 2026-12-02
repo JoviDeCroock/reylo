@@ -911,6 +911,58 @@ pub fn file_texts(plan: &Plan, files: &[Vec<String>]) -> Vec<String> {
         .collect()
 }
 
+/// Whether `files` adds an unvalidated `check` or `not null` constraint (`not valid`) on a
+/// surviving table in `existing` and validates it in a later file. Postgres checks such a
+/// constraint on every `update` to a row, even on unrelated columns, and the earlier file stays
+/// applied if the later validation fails — so existing rows that break it must be backfilled
+/// before that `add constraint` runs.
+pub fn has_unvalidated_check(files: &[String], existing: &Existing) -> bool {
+    if existing.relations.is_empty() || files.len() < 2 {
+        return false;
+    }
+    syntax::postgres::on_deep_stack(|| {
+        let mut made: BTreeSet<String> = BTreeSet::new();
+        let mut added: Vec<(usize, String, String)> = Vec::new();
+        let mut validated: Vec<(usize, String, String)> = Vec::new();
+        for (file_idx, sql) in files.iter().enumerate() {
+            let Ok(result) = syntax::postgres::parse(sql, 0) else { continue };
+            for raw in &result.protobuf.stmts {
+                match raw.stmt.as_ref().and_then(|s| s.node.as_ref()) {
+                    Some(N::CreateStmt(c)) => {
+                        if let Some(rel) = c.relation.as_ref().map(named) {
+                            made.insert(existing.relations.get(&rel).cloned().unwrap_or(rel));
+                        }
+                    }
+                    Some(N::CreateTableAsStmt(c)) => {
+                        if let Some(rel) = c.into.as_ref().and_then(|i| i.rel.as_ref()).map(named) {
+                            made.insert(existing.relations.get(&rel).cloned().unwrap_or(rel));
+                        }
+                    }
+                    Some(N::AlterTableStmt(a)) => {
+                        let Some(rel) = a.relation.as_ref().map(named) else { continue };
+                        let Some(table) = existing.relations.get(&rel) else { continue };
+                        for cmd in &a.cmds {
+                            let Some(N::AlterTableCmd(cmd)) = &cmd.node else { continue };
+                            if is(cmd.subtype, At::AtAddConstraint) {
+                                let Some(N::Constraint(c)) = cmd.def.as_ref().and_then(|d| d.node.as_ref()) else { continue };
+                                if (is(c.contype, ConstrType::ConstrCheck) || is(c.contype, ConstrType::ConstrNotnull)) && c.skip_validation && !c.conname.is_empty() {
+                                    added.push((file_idx, table.clone(), c.conname.clone()));
+                                }
+                            } else if is(cmd.subtype, At::AtValidateConstraint) && !cmd.name.is_empty() {
+                                validated.push((file_idx, table.clone(), cmd.name.clone()));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        added.iter().any(|(add_file, table, name)| {
+            !made.contains(table) && validated.iter().any(|(val_file, vtable, vname)| val_file > add_file && vtable == table && vname == name)
+        })
+    })
+}
+
 /// A lock a statement holds on a table that already has rows, for as long as it reads them all.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hazard {
@@ -3045,5 +3097,23 @@ mod tests {
         let long = "c".repeat(70);
         assert!(not_null_check(&long).len() <= 63);
         assert_eq!(not_null_check("email"), "email_not_null");
+    }
+
+    #[test]
+    fn spots_unvalidated_checks_on_existing_tables() {
+        let at = existing(&["users", "billing.invoices"]);
+        // Split check (add not valid in file 1, validate in file 2) and Postgres 18 not null.
+        assert!(has_unvalidated_check(&["alter table users add constraint c check (n > 0) not valid;".into(), "alter table users validate constraint c;".into()], &at));
+        assert!(has_unvalidated_check(&["alter table users drop constraint c;\nalter table users add constraint c check (n > 0) not valid;".into(), "alter table users validate constraint c;".into()], &at));
+        assert!(has_unvalidated_check(&["alter table billing.invoices add constraint inv_n_nn not null n not valid;".into(), "alter table billing.invoices validate constraint inv_n_nn;".into()], &at));
+        // Single-file plans (no separate validation file, or validated in the same transaction) don't trigger it.
+        assert!(!has_unvalidated_check(&["alter table users add constraint c check (n > 0) not valid;".into()], &at));
+        assert!(!has_unvalidated_check(&["alter table users add constraint c check (n > 0) not valid;\nalter table users validate constraint c;".into()], &at));
+        // Validated checks, foreign keys, indexes, new tables and dropped-and-recreated tables don't trigger it.
+        assert!(!has_unvalidated_check(&["alter table users add constraint c check (n > 0);".into(), "select 1;".into()], &at));
+        assert!(!has_unvalidated_check(&["alter table users add constraint fk foreign key (team_id) references teams(id) not valid;".into(), "alter table users validate constraint fk;".into()], &at));
+        assert!(!has_unvalidated_check(&["create index concurrently users_n_idx on users (n);".into(), "select 1;".into()], &at));
+        assert!(!has_unvalidated_check(&["create table fresh (id int); alter table fresh add constraint c check (id > 0) not valid;".into(), "alter table fresh validate constraint c;".into()], &at));
+        assert!(!has_unvalidated_check(&["drop table users; create table users (id int); alter table users add constraint c check (id > 0) not valid;".into(), "alter table users validate constraint c;".into()], &at));
     }
 }
