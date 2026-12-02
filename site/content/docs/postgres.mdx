@@ -63,7 +63,7 @@ create table events (
 
 Reylo types each query from Postgres's own analysis of it.
 
-Reylo sends each query to your live database [prepared](https://www.postgresql.org/docs/current/sql-prepare.html) to read Postgres's parameter and column types. It then reads constraints, keys and nullability from the catalog.
+Reylo sends each query to your live database [prepared](https://www.postgresql.org/docs/current/sql-prepare.html) to read Postgres's parameter and column types. It then reads constraints, keys and nullability from the catalog. If a later migration retypes a column, Reylo warns at run time and flags it on [`reylo:query`](/docs/typescript#schema-drift).
 
 ## Data types
 

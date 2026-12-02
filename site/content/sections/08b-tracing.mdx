@@ -4,7 +4,9 @@ title: "Tracing"
 
 ## Observability
 
-Trace every query Reylo runs.
+Trace queries and catch Postgres schema drift at run time.
+
+### Tracing
 
 Subscribe to Node's [tracing channel](https://nodejs.org/api/diagnostics_channel.html#class-tracingchannel) `reylo:query`, and wrap each query in a span:
 
@@ -38,6 +40,46 @@ queries.subscribe({
 });
 ```
 
-Each event carries the `query`, its `params` and the `client`. A later event adds the `result` or the `error`. Calls to `.runSync()` and `.trySync()` set `sync` and end on `end`. Every other call ends on `asyncEnd`.
+Each event carries the `query`, its `params` and the `client`. A later event adds `result` or `error` and sets `changed` when a Postgres column changed type ([Schema drift](#schema-drift)). Calls to `.runSync()` and `.trySync()` set `sync` and end on `end`. Every other call ends on `asyncEnd`.
 
 The channel is there on Node, on Bun, and on Cloudflare Workers with the `nodejs_compat` flag. Elsewhere, queries run untraced.
+
+### Schema drift [#schema-drift]
+
+On Postgres, Reylo compares each result column's type OID against the type your query was built with. No extra query runs.
+
+When a migration retypes a column, Reylo emits a `REYLO_COLUMN_RETYPED` warning once per query per process:
+
+```text
+(node:4821) [REYLO_COLUMN_RETYPED] Warning: queries/get_user.sql: "cm_id" came back as int, but the query was built when it was text. Until the next build, its values may not match the query's types.
+```
+
+Route it to your logger through `process.on("warning")`, or silence it with `--no-warnings`. Runtimes without `process.emitWarning` log with `console.warn` instead:
+
+```ts
+process.on("warning", (warning) => {
+  if (warning.code === "REYLO_COLUMN_RETYPED") {
+    logger.warn(warning.message);
+  }
+});
+```
+
+Each `reylo:query` event also sets `changed` to the list of retyped columns before `asyncEnd`, and before `error` when reading the result failed:
+
+```ts
+queries.subscribe({
+  asyncEnd({ query, changed }) {
+    if (changed) {
+      logger.warn(`${query.source}: ${changed.join(", ")} changed type since the build`);
+    }
+  },
+});
+```
+
+When every column matches or the driver doesn't report column types, `changed` is omitted. Drift detection works on every Postgres driver whose result carries column type OIDs, and skips five cases:
+
+- **Dropped `NOT NULL`.** The column's type doesn't change, so `null` can still return where TypeScript expects a value.
+- **Added columns under `select *`.** Extra columns are skipped so you can add columns before deploying new code.
+- **Same kind of value.** Retypes Reylo reads the same way, like `int4` to `int2` or `varchar` to `text`.
+- **Types your database created.** A retype to an enum, a composite or an extension's type, like `hstore` or `vector`.
+- **Other databases.** MySQL and SQLite aren't checked, and [ClickHouse](/docs/clickhouse#nullability) throws on any mismatch.

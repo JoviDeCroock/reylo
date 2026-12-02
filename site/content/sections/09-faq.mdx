@@ -69,4 +69,9 @@ Cast the parameter to `nullable(…)` in the SQL, as in `where user_id = coalesc
 Reylo publishes every query it runs on Node's tracing channel `reylo:query`. Your tracer or logger can [wrap each one in a span](/docs/typescript#observability).
 
 </Accordion>
+<Accordion title="What happens if a migration changes a column after a build?" id="faq-schema-drift">
+
+Built queries keep the types they compiled against, so add new columns before dropping or retyping old ones. On a [build-before-migrate host](/docs/deployment#build-before-migrate), build against a dry-run shadow of the pending migrations. On Postgres, Reylo emits a `REYLO_COLUMN_RETYPED` warning and sets `changed` on [`reylo:query`](/docs/typescript#schema-drift).
+
+</Accordion>
 </Accordions>

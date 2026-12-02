@@ -17,7 +17,7 @@ import { installPostgresCatalog, postgres, postgresCatalog, postgresDrivers } fr
 import { mysql, mysqlDrivers } from "./decode-mysql.ts";
 import { sqlite, sqliteDrivers } from "./decode-sqlite.ts";
 import { clickhouse } from "./decode-clickhouse.ts";
-import { listening, type QueryTrace } from "./trace.ts";
+import { listening, retypedOf, warnRetyped, type QueryTrace } from "./trace.ts";
 import { buildTime, type AnalyzeInput, type StatementDescriptor } from "./build-time.ts";
 
 export type { ClickhouseClient, ClientFor, Dialect, Inputs, MysqlClient, PostgresClient, SqliteClient, SyncClientFor } from "./execute.ts";
@@ -367,25 +367,40 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
   // call each (src/trace.ts).
   function run(client: ClientFor<D>, params: Params): Promise<Materialize<Row, C>> {
     const tracing = listening();
-    return tracing ? tracing.tracePromise(() => runOnce(client, params), trace(client, params as Record<string, unknown>, false)) : runOnce(client, params);
+    if (!tracing) return runOnce(client, params);
+    const context = trace(client, params as Record<string, unknown>, false);
+    return tracing.tracePromise(() => runOnce(client, params, context), context);
   }
   function trace(client: unknown, params: Record<string, unknown>, sync: boolean): QueryTrace {
     return { query: query as unknown as QueryTrace["query"], client, params, sync };
   }
   // A synchronous client answers before run returns, but its rows and its error still come
   // back through the promise, so run means the same on every client.
-  function runOnce(client: ClientFor<D>, params: Params): Promise<Materialize<Row, C>> {
+  function runOnce(client: ClientFor<D>, params: Params, context?: QueryTrace): Promise<Materialize<Row, C>> {
     try {
       const rows = execute(client, module, params as Record<string, unknown>);
       return Array.isArray(rows)
         ? Promise.resolve(materialize(rows as Row[]))
         : rows.then(
-            (rows) => materialize(rows as Row[]),
-            (error) => Promise.reject(named(error)),
+            (rows) => materialize(retyped(rows, context) as Row[]),
+            (error) => Promise.reject(named(retyped(error, context))),
           );
     } catch (error) {
       return Promise.reject(named(error));
     }
+  }
+  // The columns the decoder found retyped since the build (src/trace.ts, `markRetyped`): on the
+  // call's trace, and in one warning per query in a process.
+  let warned = false;
+  function retyped<T>(rows: T, context: QueryTrace | undefined): T {
+    const changed = retypedOf(rows);
+    if (changed === undefined) return rows;
+    if (context) context.changed = changed.map(([column]) => column);
+    if (!warned) {
+      warned = true;
+      warnRetyped(def.source, changed);
+    }
+    return rows;
   }
   // Reylo's errors about a parameter's value or a column's value take the file, as the row counts'
   // below do. The driver's own errors, and Reylo's about the client, pass through as they are.

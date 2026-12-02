@@ -433,7 +433,7 @@ Both the type check and Reylo Migrate read [`direct_url`](/docs/configuration#di
 direct_url: ${DATABASE_URL_UNPOOLED}
 ```
 
-With Prisma Migrate on a [build-before-migrate host](/docs/deployment#build-before-migrate), migrate a temporary database and point `direct_url` at it. Because built queries keep the types they compiled against, add new columns before dropping or retyping old ones.
+With Prisma Migrate on a [build-before-migrate host](/docs/deployment#build-before-migrate), migrate a temporary database and point `direct_url` at it. Because built queries keep the types they compiled against, add new columns before dropping or retyping old ones. On Postgres, a retyped column triggers a `REYLO_COLUMN_RETYPED` warning and sets `changed` on [`reylo:query`](/docs/typescript#schema-drift).
 
 ## Subtle differences
 

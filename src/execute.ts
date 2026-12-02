@@ -9,6 +9,7 @@
 // this module never imports: a query reaches them through its module, so that a bundle holds only
 // the databases its queries are written for.
 
+import { readingRetyped, retypedOf } from "./trace.ts";
 import type { QueryError } from "./query-error.ts";
 import { given, isLevel, ParameterError, stale, type numbersInJson, type withinDimensions, type writeJson, rowMasks, vectorText, type Columns, type JsonNumbers, type Kind } from "./values.ts";
 import { schemaOf, type EngineType } from "./engine-type.ts";
@@ -409,8 +410,10 @@ export function execute<D extends Dialect>(
   const rows = executeAsync(c, query, params);
   const plans = jsonPlans(query);
   const after = runtime.after;
-  if (!plans.length && !after) return withCodecs(query, rows);
-  return withCodecs(query, rows.then((r) => (after ? after(query, inJson(query, r, plans)) : inJson(query, r, plans))));
+  const codecs = query.codecs !== undefined && Object.keys(query.codecs).length > 0;
+  if (!plans.length && !after && !codecs) return rows;
+  // What a later step throws carries the columns the decoder found retyped, which are often why.
+  return rows.then((r) => readingRetyped(retypedOf(r), () => withCodecs(query, after ? after(query, inJson(query, r, plans)) : inJson(query, r, plans)) as unknown[]));
 }
 
 /**

@@ -31,6 +31,16 @@ export const mysqlLive = !MYSQL ? "REYLO_TEST_MYSQL names no server" : !existsSy
 export const clickhouseLive = !CLICKHOUSE ? "REYLO_TEST_CLICKHOUSE names no server" : !existsSync(join(DRIVERS, "@clickhouse", "client")) ? "lab/drivers is not installed" : false;
 
 /** A driver as `lab/drivers` installs it: an ES module's default export, as postgres.js 4's. */
+/**
+ * Whether the test file expects REYLO_COLUMN_RETYPED warnings, which it says by setting `expected`.
+ * Elsewhere one fails the file: a module run on the schema it was built against never warns, so
+ * every type the suites run is checked for a false warning.
+ */
+export const retypedWarnings = { expected: false };
+process.on("warning", (w: Error & { code?: string }) => {
+  if (w.code === "REYLO_COLUMN_RETYPED" && !retypedWarnings.expected) throw new Error(`a module warned of a retyped column on a schema no migration changed: ${w.message}`);
+});
+
 export function driver(name: string): any {
   const pkg = name.startsWith("@") ? name.split("/").slice(0, 2).join("/") : name.split("/")[0]!;
   const m = createRequire(join(DRIVERS, pkg, "package.json"))(name);
