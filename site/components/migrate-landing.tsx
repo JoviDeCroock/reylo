@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { CompareTable } from './compare-table';
 import { DATABASES, HOSTS, type Logo } from './host-logos';
-import { Install, Nav } from './home-chrome';
+import { Foot, Install, Nav } from './home-chrome';
 import { VARIADIC_SQUARE, VARIADIC_SQUARES } from './variadic-mark';
 import { githubUrl, migrateCompareUrl, migrateDocsUrl } from '@/lib/layout.shared';
 
@@ -50,20 +50,16 @@ export function MigrateLanding({ stars, agentPrompt }: { stars?: number; agentPr
         <Install centered docs={migrateDocsUrl} />
       </section>
 
-      <footer className="ml-foot">
-        <a className="ml-variadic" href="https://variadic.sh">
-          <VariadicMark />A Variadic project
-        </a>
-        <div className="ml-foot-links">
-          <a href={migrateDocsUrl}>Docs</a>
-          <a href="/docs/migrate/cli">CLI</a>
-          <a href={migrateCompareUrl}>Comparison</a>
-          <a href="/">Reylo</a>
-          <a href={githubUrl}>GitHub</a>
-          <a href="https://www.npmjs.com/package/reylo">npm</a>
-        </div>
-        <span className="ml-license">Released under the MIT License.</span>
-      </footer>
+      <Foot
+        links={[
+          ['Docs', migrateDocsUrl],
+          ['CLI', '/docs/migrate/cli'],
+          ['Comparison', migrateCompareUrl],
+          ['Reylo', '/'],
+          ['GitHub', githubUrl],
+          ['npm', 'https://www.npmjs.com/package/reylo'],
+        ]}
+      />
     </div>
   );
 }
