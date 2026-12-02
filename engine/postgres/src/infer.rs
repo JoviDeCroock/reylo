@@ -295,6 +295,31 @@ pub const POSTGRES_GROUPED_NEVER_NULL: &[&str] = &["array_agg"];
 /// value written as a JSON null (a NULL key is an error).
 pub const POSTGRES_GROUPED_JSON: &[&str] = &["json_agg", "jsonb_agg", "json_object_agg", "jsonb_object_agg"];
 
+/// What a call of a built-in aggregate of these families gives, which both readings of a call
+/// take, whether or not a user also defined the name: a JSON document, an array of its argument's
+/// values, or one value of its argument's of the type [`aggregate_type`] names. Where the call has
+/// its rows ([`Reader::has_its_rows`]) each is NULL only as its argument makes it; anywhere else it
+/// may see no rows and be NULL.
+#[derive(Clone, Copy)]
+enum Aggregate {
+    Json,
+    Array,
+    Value(Ty),
+}
+
+fn aggregate(name: &str, arity: usize) -> Option<Aggregate> {
+    if !matches!(arity, 1 | 2) {
+        return None;
+    }
+    if POSTGRES_GROUPED_JSON.contains(&name) {
+        Some(Aggregate::Json)
+    } else if POSTGRES_GROUPED_NEVER_NULL.contains(&name) {
+        Some(Aggregate::Array)
+    } else {
+        POSTGRES_GROUPED.contains(&name).then(|| Aggregate::Value(aggregate_type(name)))
+    }
+}
+
 /// Every operator name a Postgres rule reads, which is what a host asks the catalog about, as of
 /// the function names ([`postgres_function_names`]): the ones it trusts to answer for every pair of
 /// non-null operands, and the ones it reads as strict.
@@ -2740,6 +2765,18 @@ impl Reader<'_> {
                 _ => call,
             };
         }
+        if let (Dialect::Postgres, Some(aggregate)) = (self.dialect, aggregate(&name, f.args.len()).filter(|_| self.trust.builtin(&name))) {
+            let rows = self.has_its_rows(f);
+            match aggregate {
+                Aggregate::Json if rows => return Expr::NonNull(None),
+                Aggregate::Json => {}
+                Aggregate::Array => return Expr::Array { non_null: rows, items: f.args.iter().take(1).map(|a| self.read(a)).collect(), converted: None },
+                Aggregate::Value(ty) => {
+                    let value = Expr::Every(self.args(f, projection).into_iter().take(1).collect(), ty);
+                    return if rows { value } else { Expr::Nullable(Box::new(value)) };
+                }
+            }
+        }
         match (self.dialect, name.as_str(), f.args.len()) {
             // `count(*)`, `count(x)`, `count(DISTINCT x)`, filtered or windowed: a count of
             // nothing is 0.
@@ -2761,28 +2798,6 @@ impl Reader<'_> {
             (Dialect::Sqlite, "total", 1) => Expr::Nullable(Box::new(Expr::NonNull(Some(oid::FLOAT8)))),
             // "The ifnull() function is equivalent to coalesce() with two arguments."
             (Dialect::Sqlite, "ifnull", 2) => Expr::Any(f.args.iter().map(|a| self.read(a)).collect(), Ty::Shared),
-            // Under a plain GROUP BY every group has a row, and a window frame that always holds
-            // the current row has that row, so there an aggregate that is NULL only over no rows
-            // or only NULLs follows its argument. A FILTER can leave it no rows, any other frame
-            // can be empty, and SQLite's sum of `1e999` and `-1e999` is NaN, stored as NULL.
-            (Dialect::Postgres, n, 1 | 2) if f.agg_filter.is_none() && self.has_a_row(f) && self.trust.builtin(n) && (POSTGRES_GROUPED.contains(&n) || POSTGRES_GROUPED_NEVER_NULL.contains(&n) || POSTGRES_GROUPED_JSON.contains(&n)) => {
-                if POSTGRES_GROUPED_JSON.contains(&n) {
-                    Expr::NonNull(None)
-                } else if POSTGRES_GROUPED_NEVER_NULL.contains(&n) {
-                    Expr::Array { non_null: true, items: f.args.iter().take(1).map(|a| self.read(a)).collect(), converted: None }
-                } else {
-                    Expr::Every(self.args(f, projection).into_iter().take(1).collect(), aggregate_type(n))
-                }
-            }
-            // Anywhere else, filtered or over a frame that may be empty, it may see no rows and be
-            // NULL, and is otherwise what a group's is, of the same type, as a user's overload of
-            // the name that resolves to the built-in is ([`Reader::builtin_claim`]).
-            (Dialect::Postgres, n, 1 | 2) if self.trust.builtin(n) && POSTGRES_GROUPED.contains(&n) => {
-                Expr::Nullable(Box::new(Expr::Every(self.args(f, projection).into_iter().take(1).collect(), aggregate_type(n))))
-            }
-            // Anywhere else `array_agg` may see no rows and be NULL, but its elements are still the
-            // values of its argument.
-            (Dialect::Postgres, "array_agg", 1) if self.trust.builtin("array_agg") => Expr::Array { non_null: false, items: f.args.iter().map(|a| self.read(a)).collect(), converted: None },
             // `random(min, max)` is strict, and raises rather than answering NULL where `min > max`.
             (Dialect::Postgres, "random", 2) if self.trust.builtin("random") => Expr::Every(self.args(f, projection), Ty::Unknown),
             (Dialect::Postgres, n, args) if POSTGRES_NEVER_NULL.contains(&n) && (args == 0 || !POSTGRES_NO_ARGUMENT.contains(&n)) && self.trust.builtin(n) => Expr::NonNull(never_null_type(n)),
@@ -2849,6 +2864,12 @@ impl Reader<'_> {
         }
     }
 
+    /// Whether an aggregate call sees its rows and no others: no FILTER, which can leave it none,
+    /// and a row to aggregate ([`Reader::has_a_row`]).
+    fn has_its_rows(&self, f: &protobuf::FuncCall) -> bool {
+        f.agg_filter.is_none() && self.has_a_row(f)
+    }
+
     /// Whether an aggregate call always has a row to aggregate: a plain one under a plain `GROUP
     /// BY`, and a window call whose frame always holds the current row
     /// ([`frame_holds_current_row`]).
@@ -2905,6 +2926,15 @@ impl Reader<'_> {
     /// reads it, in terms of its arguments, with the types of its first argument for which it
     /// holds; `None` where no rule reads the call.
     fn builtin_claim(&self, f: &protobuf::FuncCall, name: &str) -> Option<(Claim, Option<(usize, &'static [u32])>)> {
+        if let Some(aggregate) = aggregate(name, f.args.len()) {
+            let rows = self.has_its_rows(f);
+            return match aggregate {
+                Aggregate::Json if rows => Some((Claim::NonNull(None), None)),
+                Aggregate::Json => None,
+                Aggregate::Array => Some((Claim::Array(rows), None)),
+                Aggregate::Value(ty) => Some((if rows { Claim::Every(Some(1), ty) } else { Claim::Nullable(ty) }, None)),
+            };
+        }
         let window = f.over.is_some();
         Some(match (name, f.args.len()) {
             ("count", 0 | 1) => (Claim::NonNull(Some(oid::INT8)), None),
@@ -2912,18 +2942,6 @@ impl Reader<'_> {
             ("percent_rank" | "cume_dist", 0) if window => (Claim::NonNull(Some(oid::FLOAT8)), None),
             ("ntile", 1) if window => (Claim::Every(None, Ty::Is(oid::INT4)), None),
             ("lag" | "lead", 3) if window => (Claim::Every(None, Ty::Unknown), None),
-            (n, 1 | 2) if self.grouped && !window && f.agg_filter.is_none() && (POSTGRES_GROUPED.contains(&n) || POSTGRES_GROUPED_NEVER_NULL.contains(&n) || POSTGRES_GROUPED_JSON.contains(&n)) => {
-                if POSTGRES_GROUPED_JSON.contains(&n) {
-                    (Claim::NonNull(None), None)
-                } else if POSTGRES_GROUPED_NEVER_NULL.contains(&n) {
-                    (Claim::Array(true), None)
-                } else {
-                    (Claim::Every(Some(1), aggregate_type(n)), None)
-                }
-            }
-            // Anywhere else, filtered or over a frame, it may see no rows and be NULL.
-            (n, 1 | 2) if POSTGRES_GROUPED.contains(&n) => (Claim::Nullable(aggregate_type(n)), None),
-            ("array_agg", 1) => (Claim::Array(false), None),
             ("array_remove", 2) => (Claim::Removed(is_null_literal(&f.args[1])), None),
             ("random", 2) => (Claim::Every(None, Ty::Unknown), None),
             (n, args) if POSTGRES_NEVER_NULL.contains(&n) && (args == 0 || !POSTGRES_NO_ARGUMENT.contains(&n)) => (Claim::NonNull(never_null_type(n)), None),

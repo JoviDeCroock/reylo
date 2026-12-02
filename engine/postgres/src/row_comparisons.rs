@@ -6,17 +6,23 @@
 //! comparisons joined by `OR`, and `NOT IN` by `AND` (`transformAExprIn`). The parse is read in
 //! that shape, once, where every parse of the engine is made ([`crate::stack::parse`]), so that
 //! every rule that reads an equality (a key a filter or a join matches, a column a test is strict
-//! in, a join a WHERE reduces) reads it written either way. A row whose field is a row itself is
-//! compared with the record type's operator, and one that expands a `*` has as many fields as the
-//! relation has columns; neither is rewritten.
+//! in, a join a WHERE reduces) reads it written either way. A row compared with a subquery's one
+//! row, `(a, b) = (SELECT x, y …)`, is read the same way, each field against that field of the
+//! row, `a = (SELECT f1 FROM (SELECT x, y …) AS r(f1, f2)) AND …`: the server compares the row it
+//! finds, so a row passes only where each field equals its own. A row whose field is a row itself
+//! is compared with the record type's operator, and one that expands a `*` has as many fields as
+//! the relation has columns; neither is rewritten.
 
 use syntax::postgres::generated_names::c::{AEXPR_OP, AND_EXPR, OR_EXPR};
 use syntax::postgres::generated_names::{f, t};
 use syntax::postgres::nodes::V;
 
-/// `AEXPR_IN` of `A_Expr_Kind`, as the grammar's values number it: the grammar's actions write
-/// no such node themselves, so the generated names leave it out.
+/// `AEXPR_IN` of `A_Expr_Kind` and `EXPR_SUBLINK` of `SubLinkType`, as the grammar's values
+/// number them, which the generated names leave out.
 const AEXPR_IN: i64 = 6;
+const EXPR_SUBLINK: i64 = 4;
+/// The names a subquery's row is projected by, which no statement reads.
+const ROW: &str = "reylo_row";
 
 /// Rewrite every row comparison under `list`, the grammar's list of statements, in place.
 pub fn expand(list: &V) {
@@ -62,10 +68,11 @@ fn expanded(value: &V) -> Option<V> {
     let (left, right, location) = (value.get(f::F_lexpr), value.get(f::F_rexpr), value.get(f::F_location));
     let fields = fields(&left)?;
     match value.get(f::F_kind).int() {
-        AEXPR_OP => compared(&operator, &fields, &right, &location),
+        AEXPR_OP => Some(compared(&operator, &fields, row(&right, fields.len()).or_else(|| projected(&right, fields.len()))?, &location)),
         // An IN list of rows: one comparison per row, any of them true (`<>`: all of them).
-        AEXPR_IN if right.is_a(t::T_List) => {
-            let rows = right.items().iter().map(|row| compared(&operator, &fields, row, &location)).collect::<Option<Vec<V>>>()?;
+        // Each row's comparison has its own copy of the left fields.
+        AEXPR_IN if right.is_a(t::T_List) && (right.len() < 2 || !fields.iter().any(holds_copier)) => {
+            let rows = right.items().iter().map(|r| Some(compared(&operator, &fields, row(r, fields.len())?, &location))).collect::<Option<Vec<V>>>()?;
             Some(joined(if operator == "=" { OR_EXPR } else { AND_EXPR }, rows, &location))
         }
         _ => None,
@@ -96,11 +103,78 @@ fn fields(value: &V) -> Option<Vec<V>> {
     (!fields.is_empty() && fields.iter().all(plain)).then_some(fields)
 }
 
-/// `left` compared with the row `right` by `operator`, pair by pair: the pairs' comparisons joined
-/// by `AND` for `=` and by `OR` for `<>`, and one pair's comparison alone. `None` where `right`
-/// is no row of as many fields.
-fn compared(operator: &str, left: &[V], right: &V, location: &V) -> Option<V> {
-    let right = fields(right).filter(|r| r.len() == left.len())?;
+/// The fields of `value` where it is a row of `count` fields written field by field.
+fn row(value: &V, count: usize) -> Option<Vec<V>> {
+    fields(value).filter(|r| r.len() == count)
+}
+
+/// Each of the `count` fields of the one row a scalar subquery returns, as a subquery of its own:
+/// `(SELECT reylo_row.f2 FROM (<the subquery>) AS reylo_row(f1, f2))` for the second.
+/// Each field has its own copy of the subquery.
+fn projected(value: &V, count: usize) -> Option<Vec<V>> {
+    if !value.is_a(t::T_SubLink) || value.get(f::F_subLinkType).int() != EXPR_SUBLINK || !value.get(f::F_subselect).is_a(t::T_SelectStmt) || holds_copier(&value.get(f::F_subselect)) {
+        return None;
+    }
+    let string = |text: &str| {
+        let s = V::node(t::T_String);
+        s.set(f::F_sval, V::s(text));
+        s
+    };
+    let location = value.get(f::F_location);
+    Some(
+        (1..=count)
+            .map(|at| {
+                let alias = V::node(t::T_Alias);
+                alias.set(f::F_aliasname, V::s(ROW));
+                alias.set(f::F_colnames, V::list((1..=count).map(|i| string(&format!("f{i}"))).collect()));
+                let from = V::node(t::T_RangeSubselect);
+                from.set(f::F_lateral, V::Int(0));
+                from.set(f::F_subquery, value.get(f::F_subselect).copied());
+                from.set(f::F_alias, alias);
+                let column = V::node(t::T_ColumnRef);
+                column.set(f::F_fields, V::list(vec![string(ROW), string(&format!("f{at}"))]));
+                column.set(f::F_location, location.clone());
+                let target = V::node(t::T_ResTarget);
+                target.set(f::F_val, column);
+                target.set(f::F_location, location.clone());
+                let select = V::node(t::T_SelectStmt);
+                select.set(f::F_targetList, V::list(vec![target]));
+                select.set(f::F_fromClause, V::list(vec![from]));
+                let link = V::node(t::T_SubLink);
+                link.set(f::F_subLinkType, V::Int(EXPR_SUBLINK));
+                link.set(f::F_subselect, select);
+                link.set(f::F_location, location.clone());
+                link
+            })
+            .collect(),
+    )
+}
+
+/// Whether `value` holds anywhere a comparison whose reading copies part of it: a row compared
+/// with a subquery, which copies the subquery once per field, and a row in an IN list of several,
+/// which copies the row once per entry. A comparison that copies a part holding another is left
+/// as written, so that copies never multiply however deeply they nest.
+fn holds_copier(value: &V) -> bool {
+    let mut pending = vec![value.clone()];
+    while let Some(value) = pending.pop() {
+        if value.is_a(t::T_A_Expr) && value.get(f::F_lexpr).is_a(t::T_RowExpr) {
+            let right = value.get(f::F_rexpr);
+            if right.is_a(t::T_SubLink) || (value.get(f::F_kind).int() == AEXPR_IN && right.len() > 1) {
+                return true;
+            }
+        }
+        match &value {
+            V::Node(node) => pending.extend(node.fields().into_iter().map(|(_, child)| child)),
+            V::List(items) => pending.extend(items.borrow().iter().cloned()),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// `left` compared with `right`, pair by pair, by `operator`: the pairs' comparisons joined by
+/// `AND` for `=` and by `OR` for `<>`, and one pair's comparison alone.
+fn compared(operator: &str, left: &[V], right: Vec<V>, location: &V) -> V {
     let pairs: Vec<V> = left
         .iter()
         .zip(right)
@@ -116,7 +190,7 @@ fn compared(operator: &str, left: &[V], right: &V, location: &V) -> Option<V> {
             pair
         })
         .collect();
-    Some(joined(if operator == "=" { AND_EXPR } else { OR_EXPR }, pairs, location))
+    joined(if operator == "=" { AND_EXPR } else { OR_EXPR }, pairs, location)
 }
 
 /// One comparison as it is, or several joined by a boolean operator.
@@ -157,6 +231,22 @@ mod tests {
     }
 
     #[test]
+    fn a_row_compared_with_a_subquery_is_each_field_against_its_own() {
+        assert_eq!(
+            read("SELECT 1 FROM t WHERE (a, b) = (SELECT x, y FROM u ORDER BY 2 LIMIT 1)"),
+            "SELECT 1 FROM t WHERE a = (SELECT reylo_row.f1 FROM (SELECT x, y FROM u ORDER BY 2 LIMIT 1) reylo_row(f1, f2)) AND b = (SELECT reylo_row.f2 FROM (SELECT x, y FROM u ORDER BY 2 LIMIT 1) reylo_row(f1, f2))"
+        );
+        assert_eq!(read("SELECT 1 FROM t WHERE ROW(a) <> (SELECT 1)"), "SELECT 1 FROM t WHERE a <> (SELECT reylo_row.f1 FROM (SELECT 1) reylo_row(f1))");
+        // One whose subquery compares a row with a subquery in turn is left as written, and so is
+        // an IN list of several rows whose row holds one, so that nesting never multiplies the
+        // copies.
+        let nested = "SELECT 1 FROM t WHERE (a, b) = (SELECT x, y FROM u WHERE (x, y) = (SELECT 1, 2))";
+        assert_eq!(read(nested), syntax::postgres::parse_at_most(nested, stack::MAX_DEPTH as u32).unwrap().deparse(Default::default()).unwrap().replace("(x, y) = (SELECT 1, 2)", "x = (SELECT reylo_row.f1 FROM (SELECT 1, 2) reylo_row(f1, f2)) AND y = (SELECT reylo_row.f2 FROM (SELECT 1, 2) reylo_row(f1, f2))"));
+        let listed = "SELECT 1 FROM t WHERE ((SELECT 1 WHERE (x, 0) IN ((1, 0), (2, 0))), 0) IN ((1, 0), (2, 0))";
+        assert_eq!(read(listed), syntax::postgres::parse_at_most(listed, stack::MAX_DEPTH as u32).unwrap().deparse(Default::default()).unwrap().replace("(x, 0) IN ((1, 0), (2, 0))", "(x = 1 AND 0 = 0) OR (x = 2 AND 0 = 0)"));
+    }
+
+    #[test]
     fn a_comparison_postgres_reads_otherwise_is_left_as_written() {
         // Ordering comparisons are a row comparison of their own (`RowCompareExpr`).
         for sql in [
@@ -165,8 +255,7 @@ mod tests {
             "SELECT 1 FROM t WHERE ((a, b), c) = ((1, 2), 3)",
             // A `*` expands to every column.
             "SELECT 1 FROM t WHERE ROW(t.*) = ROW(u.*)",
-            // A subquery compares its rows.
-            "SELECT 1 FROM t WHERE (a, b) = (SELECT 1, 2)",
+            // A subquery of rows is a semi-join, never one row.
             "SELECT 1 FROM t WHERE (a, b) IN (SELECT x, y FROM u)",
             // An operator named with its schema, a row against a whole-row value, and rows of different widths, which the server refuses.
             "SELECT 1 FROM t WHERE (a, b) OPERATOR(pg_catalog.=) (1, 2)",

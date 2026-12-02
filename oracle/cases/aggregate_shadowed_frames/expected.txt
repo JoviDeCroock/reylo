@@ -1,0 +1,3 @@
+frames.sql: many () -> { m: int4, later: int4? }
+grouped.sql: many () -> { id: int4, m: int4, filtered: int4? } key (id)
+ungrouped.sql: one () -> { m: int8, bare: int4? }

@@ -1,11 +1,17 @@
 join_key.sql: at_most_one (id: int8, at: timestamptz) -> { v: text(¬NUL), label: text(¬NUL) }
+key_derived_row_star.sql: many (at: timestamptz) -> { v: text(¬NUL) }
+key_derived_subquery.sql: at_most_one (label: text(¬NUL), at: timestamptz) -> { v: text(¬NUL) }
 key_equal.sql: at_most_one (id: int8, at: timestamptz) -> { v: text(¬NUL) }
 key_in_one.sql: at_most_one (id: int8, at: timestamptz) -> { v: text(¬NUL) }
 key_in_two.sql: many () -> { v: text(¬NUL) }
 key_row.sql: at_most_one (id: int8, at: timestamptz) -> { v: text(¬NUL) }
+key_subquery.sql: at_most_one (label: text(¬NUL)) -> { v: text(¬NUL) }
+key_subquery_correlated.sql: many () -> { v: text(¬NUL) }
 left_join_kept.sql: at_most_one (id: int8, at: timestamptz) -> { v: text(¬NUL), label: text(¬NUL)? }
 left_join_reduced.sql: many () -> { v: text(¬NUL), label: text(¬NUL), id: int8 }
 not_equal.sql: many () -> { parent: int8? }
+not_equal_subquery.sql: many () -> { parent: int8? }
 not_in.sql: many () -> { parent: int8? }
 strict_fields.sql: many (parent: int8, v: text(¬NUL)) -> { parent: int8 }
+strict_subquery.sql: many () -> { parent: int8 }
 values.sql: many () -> { same: bool, same_parent: bool?, listed: bool, nested: bool?, before: bool }

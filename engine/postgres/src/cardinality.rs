@@ -2351,17 +2351,52 @@ fn only_relation<'s>(sub: &'s SelectStmt, ctes: &[String]) -> Option<(String, &'
     Some((catalog_name(rv), rv.alias.as_ref().map_or(rv.relname.as_str(), |a| a.aliasname.as_str())))
 }
 
-/// The type of a column of the one relation `sub` reads, named by `c`: bare, or qualified by the
-/// relation's name.
+/// The type of a column of the one item `sub` reads, named by `c`: bare, or qualified by the
+/// item's name. The item is a relation, or a subquery whose output column it is, renamed by
+/// position where its alias lists names (`(SELECT r.b FROM (SELECT x, y FROM u) AS r(a, b))`).
 fn projected(sub: &SelectStmt, c: &protobuf::ColumnRef, ctes: &[String], catalog: &Catalog) -> Option<u32> {
-    let (relation, alias) = only_relation(sub, ctes)?;
     let parts: Vec<&str> = c.fields.iter().filter_map(field_name).collect();
-    let column = match parts.as_slice() {
-        [column] => *column,
-        [q, column] if *q == alias => *column,
-        _ => return None,
+    let column = |alias: &str| match parts.as_slice() {
+        [column] => Some(*column),
+        [q, column] if *q == alias => Some(*column),
+        _ => None,
     };
-    catalog.column_types.get(&relation)?.get(column).copied()
+    if let Some((relation, alias)) = only_relation(sub, ctes) {
+        return catalog.column_types.get(&relation)?.get(column(alias)?).copied();
+    }
+    if sub.with_clause.is_some() || sub.larg.is_some() || !sub.values_lists.is_empty() {
+        return None;
+    }
+    let [only] = sub.from_clause.as_slice() else { return None };
+    let Some(NodeEnum::RangeSubselect(r)) = only.node.as_ref() else { return None };
+    let alias = r.alias.as_ref()?;
+    let Some(NodeEnum::SelectStmt(inner)) = r.subquery.as_deref()?.node.as_ref() else { return None };
+    let name = column(&alias.aliasname)?;
+    if alias.colnames.is_empty() {
+        return output_type(inner, name, ctes, catalog);
+    }
+    // A name the alias lists is the inner target at its place, where each target is one column: a
+    // `*`, `t.*` or `(x).*` is as many as it expands to, which nothing here counts.
+    let values: Vec<&protobuf::Node> = inner.target_list.iter().map(|t| match t.node.as_ref() {
+        Some(NodeEnum::ResTarget(rt)) => rt.val.as_deref(),
+        _ => None,
+    }).collect::<Option<_>>()?;
+    let star = |nodes: &[protobuf::Node]| nodes.last().is_some_and(|f| matches!(f.node, Some(NodeEnum::AStar(_))));
+    if values.iter().any(|v| match v.node.as_ref() {
+        Some(NodeEnum::ColumnRef(c)) => star(&c.fields),
+        Some(NodeEnum::AIndirection(i)) => star(&i.indirection),
+        _ => false,
+    }) {
+        return None;
+    }
+    let value = values.get(alias.colnames.iter().position(|n| field_name(n) == Some(name))?)?;
+    match value.node.as_ref() {
+        Some(NodeEnum::ColumnRef(inner_column)) => projected(inner, inner_column, ctes, catalog),
+        _ => match value_type(value, catalog, &|_| None) {
+            ValueType::Is(t) => Some(t),
+            _ => None,
+        },
+    }
 }
 
 /// The type of the output column `name` of a subquery or WITH query, where the column is one of
