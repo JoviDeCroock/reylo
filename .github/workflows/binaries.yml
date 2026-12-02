@@ -86,9 +86,10 @@ on:
 permissions:
   contents: read
 
-# A pull request's new commit cancels the run of its last one; a push to main's run and a release's are never cancelled.
+# A pull request's new commit cancels the run of its last one, and a release's run is never cancelled. Main's runs
+# queue: one runs at a time, and a newer push takes the place of the one waiting, whose commit it contains.
 concurrency:
-  group: binaries-${{ github.event.pull_request.number || github.run_id }}
+  group: binaries-${{ github.event_name == 'push' && 'main' || github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:

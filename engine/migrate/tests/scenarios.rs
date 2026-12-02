@@ -5804,6 +5804,86 @@ async fn a_mysql_change_past_the_instant_limits_blocks_under_lock_tables() {
     }
 }
 
+/// The project each try of `a_mysql_change_under_lock_tables_says_what_it_blocks` starts from: `base`'s
+/// tables, a migration each, with rows under a disabled index, which `enable keys` builds again from
+/// every row, run in development.
+async fn lock_tables_base(p: &mut P, base: &[String]) {
+    p.schema(&base.concat());
+    for (n, table) in base.iter().enumerate() {
+        p.file(&format!("202601010000{n:02}_base.sql"), table);
+    }
+    p.file("20260101000105_off.sql", "alter table counts disable keys;");
+    p.file("20260101000106_rows.sql", "insert into counts values (1, 1), (2, 2);");
+    p.file("20260101000107_rows.sql", "insert into calm values (1, 1), (2, 2);");
+    p.relock();
+    assert_eq!(p.dev().await, 0, "{}", p.peek());
+}
+
+/// How many projects the tries of `a_mysql_change_under_lock_tables_says_what_it_blocks` share, of each
+/// kind: with the base's FULLTEXT tables, and without them. Each dry run builds an empty copy of the whole
+/// schema, which takes the server seconds, so they run side by side, each project's share in turn.
+const LOCK_TABLES_PROJECTS: usize = 3;
+
+/// Each try, `(table, change, schema, says)`, as a dry run of the file that makes `change` under `lock
+/// tables`, with a change to `posts` after it (`posts`, its table before and after) that it is warned
+/// of whatever came before: each try that said otherwise than `says`.
+async fn lock_tables_tries(base: &[String], tries: Vec<(String, String, String, Option<String>)>, posts: (String, String)) -> Vec<String> {
+    // MySQL takes seconds to make a table with a FULLTEXT index, in every empty copy, so a try that neither
+    // names one of the base's nor changes one runs on a project without them, its schema without them too.
+    let fulltext: Vec<&String> = base.iter().filter(|t| t.contains("fulltext")).collect();
+    let names: Vec<&str> = fulltext.iter().filter_map(|t| t.strip_prefix("create table ")?.split(' ').next()).collect();
+    let named = |text: &str, name: &str| text.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w == name);
+    let without: Vec<String> = base.iter().filter(|t| !t.contains("fulltext")).cloned().collect();
+    let mut shares: Vec<(Vec<String>, Vec<_>)> = (0..2 * LOCK_TABLES_PROJECTS).map(|k| (if k < LOCK_TABLES_PROJECTS { base.to_vec() } else { without.clone() }, Vec::new())).collect();
+    let (mut wide, mut narrow) = (0, 0);
+    for (table, change, schema, says) in tries {
+        if fulltext.iter().any(|t| !schema.contains(t.as_str())) || names.iter().any(|n| table == *n || named(&change, n)) {
+            shares[wide % LOCK_TABLES_PROJECTS].1.push((table, change, schema, says));
+            wide += 1;
+        } else {
+            let schema = fulltext.iter().fold(schema, |s, t| s.replace(t.as_str(), ""));
+            shares[LOCK_TABLES_PROJECTS + narrow % LOCK_TABLES_PROJECTS].1.push((table, change, schema, says));
+            narrow += 1;
+        }
+    }
+    let local = tokio::task::LocalSet::new();
+    let mut wrong: Vec<String> = local
+        .run_until(async {
+            let mut running = tokio::task::JoinSet::new();
+            for (base, share) in shares {
+                let posts = posts.clone();
+                running.spawn_local(async move {
+                    let mut p = P::new(Dialect::Mysql).await.unwrap();
+                    lock_tables_base(&mut p, &base).await;
+                    let mut wrong = Vec::new();
+                    for (table, change, schema, says) in share {
+                        p.schema(&schema.replace(&posts.0, &posts.1));
+                        p.file("20991231000000_locked.sql", &if change.starts_with("lock tables") { change.clone() } else { format!("lock tables {table} write;\nalter table {table} {change};\nunlock tables;") });
+                        p.file("20991231000001_next.sql", "alter table posts modify column v bigint;");
+                        p.relock();
+                        p.output();
+                        let code = p.dry_run().await;
+                        let said = p.output();
+                        let locked: Vec<&str> = said.split("_locked.sql\n").nth(1).and_then(|s| s.split("20991231000001").next()).unwrap_or_default().lines().filter_map(|l| l.trim().strip_prefix("! It ")).collect();
+                        let next = said.contains("_next.sql\n      ! It rewrites posts, copying every row while it blocks writes to it");
+                        if code != 0 || !next || locked != says.iter().flat_map(|s| s.split(" / ")).collect::<Vec<_>>() {
+                            wrong.push(format!("{table} {change}: exit {code}, {locked:?} where {says:?}, and the next file {next}"));
+                        }
+                    }
+                    wrong
+                });
+            }
+            let mut wrong = Vec::new();
+            while let Some(done) = running.join_next().await {
+                wrong.extend(done.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic())));
+            }
+            wrong
+        })
+        .await;
+    wrong.sort();
+    wrong
+}
+
 /// What a file does under `lock tables`, as its dry run says it: each `alter table` as MySQL answers for
 /// it, whatever algorithm, lock or new name it gives, and one that can't be tried is said to be one.
 #[tokio::test(flavor = "current_thread")]
@@ -5814,16 +5894,7 @@ async fn a_mysql_change_under_lock_tables_says_what_it_blocks() {
     let base = [plain("users", "v int"), plain("posts", "v int"), keyed("counts"), keyed("calm"), "create table parts (id int not null, v int, primary key (id), key pv (v)) partition by range (id) (partition p0 values less than (10));\n".to_string()];
     let checked = |name: &str, engine: &str| format!("create table {name} (id int not null, v int, primary key (id), constraint {name}_v check (v < 100)) engine={engine};\n");
     let base = [&base[..], &[checked("kept", "innodb"), checked("copied", "myisam"), plain("pairs", "a int, b bigint"), "create table indexed (id int not null, v int, w int, primary key (id), key iv (v));\n".to_string(), "create table bare (id int not null, v int, w int, key bv (v));\n".to_string(), "create table swapping (id int not null, v int, w int, primary key (id), unique key a (v), key b (w));\n".to_string(), "create table child (id int not null, p int, primary key (id), key child_p (p), constraint child_f foreign key (p) references posts (id));\n".to_string(), "create table shared (id int not null, v int, w int, primary key (id), key shared (v), constraint shared check (id > 0));\n".to_string(), "create table fts (id int not null, FTS_DOC_ID bigint unsigned not null, body text, v int, primary key (id), unique key FTS_DOC_ID_INDEX (FTS_DOC_ID), fulltext key a (body), key b (v));\n".to_string(), "create table ai (id int not null auto_increment, v int, key ai (id), key kv (v));\n".to_string(), "create table uq (id int not null, v int, unique key u (id));\n".to_string(), "create table pk3 (id int not null, v int not null, w int not null, primary key (id));\n".to_string(), "create table pp (id int not null, primary key (id));\n".to_string(), "create table cc (id int not null, p int, primary key (id), key cp (p), constraint cf foreign key (p) references pp (id));\n".to_string(), "create table ck2 (id int not null, v int, w int, primary key (id), key iw (w), constraint cv check (v < w));\n".to_string(), "create table fx (id int not null, FTS_DOC_ID bigint unsigned not null, v text, w varchar(20), primary key (id), fulltext key ft (v), unique key FTS_DOC_ID_INDEX (FTS_DOC_ID), constraint fx_cv check (v <> w));\n".to_string(), "create table fx2 (id int not null, FTS_DOC_ID bigint unsigned not null, v text, w text, primary key (id), fulltext key ft2 (v, w), unique key FTS_DOC_ID_INDEX (FTS_DOC_ID), constraint fx2_cv check (v <> w));\n".to_string(), "create table fx3 (id int not null, FTS_DOC_ID bigint unsigned not null, v text, w text, z int, primary key (id), fulltext key ft3 (v, w), unique key FTS_DOC_ID_INDEX (FTS_DOC_ID), constraint fx3_cv check (v <> cast(z as char)), constraint fx3_cw check (w <> cast(z as char)));\n".to_string(), "create table fx4 (id int not null, FTS_DOC_ID bigint unsigned not null, v text, w text, z int, primary key (id), unique key FTS_DOC_ID_INDEX (FTS_DOC_ID), constraint fx4_cv check (v <> cast(z as char)), constraint fx4_cw check (w <> cast(z as char)));\n".to_string(), "create table fx5 (id int not null, FTS_DOC_ID bigint unsigned not null, v text, w text, z int, primary key (id), fulltext key ft5 (v, w), unique key FTS_DOC_ID_INDEX (FTS_DOC_ID), constraint fx5_cv check (v <> cast(z as char)), constraint fx5_cw check (w <> cast(z as char)));\n".to_string(), "create table fx6 (id int not null, FTS_DOC_ID bigint unsigned not null, v text, w text, z int, primary key (id), fulltext key ft6 (v, w), unique key FTS_DOC_ID_INDEX (FTS_DOC_ID), constraint fx6_cv check (v <> cast(z as char)), constraint fx6_cw check (w <> cast(z as char)));\n".to_string(), "create table fx7 (id int not null, FTS_DOC_ID bigint unsigned not null, v text, w text, z int, primary key (id), fulltext key a (v, w), key b (z), unique key FTS_DOC_ID_INDEX (FTS_DOC_ID), constraint fx7_cv check (v <> cast(z as char)), constraint fx7_cw check (w <> cast(z as char)));\n".to_string()]].concat();
-    p.schema(&base.concat());
-    for (n, table) in base.iter().enumerate() {
-        p.file(&format!("202601010000{n:02}_base.sql"), table);
-    }
-    // Rows under a disabled index, which `enable keys` builds again from every row.
-    p.file("20260101000105_off.sql", "alter table counts disable keys;");
-    p.file("20260101000106_rows.sql", "insert into counts values (1, 1), (2, 2);");
-    p.file("20260101000107_rows.sql", "insert into calm values (1, 1), (2, 2);");
-    p.relock();
-    assert_eq!(p.dev().await, 0, "{}", p.peek());
+    lock_tables_base(&mut p, &base).await;
     let rewrites = "rewrites users, copying every row while it blocks reads and writes to it";
     let reads = "blocks reads and writes to users while it reads every row";
     let untried = "may block reads and writes to users while it reads every row: it couldn't be tried as written on an empty copy";
@@ -6013,22 +6084,7 @@ async fn a_mysql_change_under_lock_tables_says_what_it_blocks() {
     tries.push(("counts".into(), "add column n int, enable keys".into(), base.concat().replace("counts (id int not null, v int,", "counts (id int not null, v int, n int,"), Some("blocks reads and writes to counts while it reads every row".into())));
     tries.push(("counts".into(), "rename to tallies, enable keys".into(), base.concat().replace("table counts", "table tallies"), Some("blocks reads and writes to counts while it reads every row".into())));
     tries.extend(made_again.into_iter().map(|(table, change, schema, says)| (table.to_string(), change.to_string(), schema, Some(says.join(" / ")))));
-    let mut wrong = Vec::new();
-    for (table, change, schema, says) in tries {
-        // The next file is a change of its own, which is warned of whatever came before it.
-        p.schema(&schema.replace(&base[1], &plain("posts", "v bigint")));
-        p.file("20991231000000_locked.sql", &if change.starts_with("lock tables") { change.clone() } else { format!("lock tables {table} write;\nalter table {table} {change};\nunlock tables;") });
-        p.file("20991231000001_next.sql", "alter table posts modify column v bigint;");
-        p.relock();
-        p.output();
-        let code = p.dry_run().await;
-        let said = p.output();
-        let locked: Vec<&str> = said.split("_locked.sql\n").nth(1).and_then(|s| s.split("20991231000001").next()).unwrap_or_default().lines().filter_map(|l| l.trim().strip_prefix("! It ")).collect();
-        let next = said.contains("_next.sql\n      ! It rewrites posts, copying every row while it blocks writes to it");
-        if code != 0 || !next || locked != says.iter().flat_map(|s| s.split(" / ")).collect::<Vec<_>>() {
-            wrong.push(format!("{table} {change}: exit {code}, {locked:?} where {says:?}, and the next file {next}"));
-        }
-    }
+    let wrong = lock_tables_tries(&base, tries, (base[1].clone(), plain("posts", "v bigint"))).await;
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     // A table a pending migration makes has no rows, in the dry run and in what `new` writes.
     p.schema(&format!("{}{}", base.concat(), plain("fresh", "v bigint")));
