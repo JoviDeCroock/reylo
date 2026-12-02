@@ -228,6 +228,8 @@ export type QueryModule<D extends Dialect = Dialect> = {
   readonly ordered?: boolean | undefined;
   /** How many rows the statement returns, which a query's Standard Query says beside its `decode`. */
   readonly cardinality?: "many" | "one" | "maybeOne" | "none" | undefined;
+  /** Whether the engine finds nothing in the statement that could write: the query's `readOnly`, which lets a driver whose cancel rejects before the database answers take a signal. */
+  readonly readOnly?: boolean | undefined;
   /** Whether the result is its one column's values, a column the statement gives no name, so that whatever name the database makes up for it says nothing. */
   readonly value?: boolean | undefined;
   /** The columns that hold a family the project file's `js.codecs` gives another type, by name, each with where in its value the codecs stand (src/codecs.ts). */
@@ -271,7 +273,7 @@ export type DriverClient<D extends Dialect = Dialect, P = Bound> = {
   /** The rows of the statement on a client `atOnce` took: at once, or a promise where its statement answers with one. */
   runSync?(c: AnyClient, prepared: P): unknown[] | Promise<unknown[]>;
   /** The rows of `run` on a connection a wrapper lends (a Knex instance's), or undefined where `c` is no such wrapper. */
-  lend?(c: AnyClient, dialect: Dialect, run: (connection: AnyClient) => unknown[] | Promise<unknown[]>): Promise<unknown[]> | undefined;
+  lend?(c: AnyClient, dialect: Dialect, run: (connection: AnyClient) => unknown[] | Promise<unknown[]>, signal?: AbortSignal): Promise<unknown[]> | undefined;
 };
 
 /** The drivers a query runs on: a module passes them, and a query defined by hand with `defineQuery` has every one. */
@@ -290,10 +292,10 @@ function unwrapped(query: QueryModule, c: AnyClient): AnyClient {
 }
 
 /** The rows of `run` on a connection a wrapper lends (a Knex instance), by the drivers that know one, or undefined where `c` is no such wrapper. */
-function lent(query: QueryModule, c: AnyClient, run: (connection: AnyClient) => unknown[] | Promise<unknown[]>): Promise<unknown[]> | undefined {
-  if (!query.drivers) return query.runtime.wrappers?.knex(c, query.dialect, run);
+function lent(query: QueryModule, c: AnyClient, run: (connection: AnyClient) => unknown[] | Promise<unknown[]>, signal: AbortSignal | undefined): Promise<unknown[]> | undefined {
+  if (!query.drivers) return query.runtime.wrappers?.knex(c, query.dialect, run, signal);
   for (const d of query.drivers) {
-    const rows = d.lend?.(c, query.dialect, run);
+    const rows = d.lend?.(c, query.dialect, run, signal);
     if (rows !== undefined) return rows;
   }
   return undefined;
@@ -342,8 +344,141 @@ export type Runtime<D extends Dialect = Dialect> = {
 /** Placeholders' places in a statement: `[start, end]` for each, at JavaScript's offsets, in text order. */
 export type Marks = readonly (readonly [number, number])[];
 
-/** The statement as Reylo sends it, its values in binding order, the parameter each binds, and each placeholder's place in the text sent, where the module carries them. */
-export type Bound = { text: string; values: unknown[]; names: readonly string[]; marks: Marks | undefined };
+/** The statement as Reylo sends it, its values in binding order, the parameter each binds, each placeholder's place in the text sent, where the module carries them, and the call's signal, which a driver that can cancel a statement it sent cancels it on. */
+export type Bound = { text: string; values: unknown[]; names: readonly string[]; marks: Marks | undefined; signal?: AbortSignal | undefined; taken?: boolean };
+
+/**
+ * An AbortSignal, as Reylo reads one: typed here rather than by the DOM's or Node's lib, which a
+ * project that type-checks Reylo's sources may leave out. Every runtime Reylo runs on has the class.
+ */
+export type AbortSignal = {
+  readonly aborted: boolean;
+  readonly reason: any;
+  addEventListener(type: "abort", listener: () => void, options?: { once?: boolean }): void;
+  removeEventListener(type: "abort", listener: () => void): void;
+};
+
+/** What `.run()` and `.try()` take after the parameters. */
+export type RunOptions = {
+  /**
+   * Cancels the statement. Already aborted, the call rejects with `signal.reason` and sends nothing;
+   * aborted while the statement runs, the driver cancels it where it takes the signal, and a statement
+   * that then fails rejects with `signal.reason`; on any other driver the statement runs to its end,
+   * with the database's own outcome. One the database finished first resolves as it would have,
+   * except where a cancel can leave a write behind it (Drizzle's Postgres driver, Neon's HTTP and
+   * mysql2, which reject the moment the signal aborts, and ClickHouse), which take it only for a
+   * statement that writes nothing (`readOnly`).
+   */
+  readonly signal?: AbortSignal | undefined;
+};
+
+/**
+ * A connection a pool or a wrapper hands out, waited for no longer than `signal` lasts: aborted
+ * first, it rejects with the signal's reason, and the connection, once it comes, goes straight back
+ * through `giveBack`, having run nothing.
+ */
+export function checkedOut<T>(getting: PromiseLike<T>, signal: AbortSignal | undefined, giveBack: (connection: T) => unknown): Promise<T> {
+  const got = Promise.resolve(getting);
+  if (signal === undefined) return got;
+  return new Promise<T>((resolve, reject) => {
+    let gone = false;
+    const abort = () => {
+      gone = true;
+      reject(signal.reason);
+    };
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+    got.then(
+      (connection) => {
+        signal.removeEventListener("abort", abort);
+        if (!gone) return resolve(connection);
+        try {
+          Promise.resolve(giveBack(connection)).catch(() => {});
+        } catch {}
+      },
+      (error) => {
+        signal.removeEventListener("abort", abort);
+        reject(error);
+      },
+    );
+  });
+}
+
+/**
+ * The call's signal, for a driver that hands it to its own cancellation, which marks it taken: a
+ * statement that then fails with the cancellation's own error (`cancellation`) rejects with the
+ * signal's reason, where on any other driver, or with any other error, the statement's own stands. `readOnly` alone: where the driver's cancel can leave a write behind
+ * it, one that rejects the moment its signal aborts, before the database has answered (Neon's HTTP,
+ * Drizzle's driver, mysql2), and ClickHouse, which keeps what a killed write wrote, a statement that
+ * may write takes none, so that a write the database made is never reported as cancelled.
+ */
+export function takeSignal(query: QueryModule, bound: Bound, readOnly: boolean): AbortSignal | undefined {
+  if (bound.signal === undefined || (readOnly && query.readOnly !== true)) return undefined;
+  bound.taken = true;
+  return bound.signal;
+}
+
+/**
+ * Whether `error` is the cancellation's own, which a statement its driver cancelled on the signal
+ * fails with: the signal's reason, an AbortError, or Postgres's query_canceled (57014), which
+ * postgres.js also gives a query it cancels before sending it, itself or as what the driver's error
+ * wraps (`cause`, or Neon's `sourceError`). ClickHouse's cancellation is Reylo's own abort of its
+ * request (src/decode-clickhouse.ts). Any other error, a unique violation or a lost connection, is
+ * the statement's own, and the call rejects with it.
+ */
+function cancellation(error: unknown, signal: AbortSignal): boolean {
+  let e: unknown = error;
+  for (let depth = 0; depth < 4; depth++) {
+    if (e === signal.reason) return true;
+    if (e === null || typeof e !== "object") return false;
+    const { name, code, cause, sourceError } = e as { name?: unknown; code?: unknown; cause?: unknown; sourceError?: unknown };
+    if (name === "AbortError" || code === "57014") return true;
+    e = cause ?? sourceError;
+  }
+  return false;
+}
+
+/** The signal of a call's options (`RunOptions`), refused where the options are anything else, so that a mistyped one never runs a statement that cannot be cancelled. */
+export function signalOf(options: unknown): AbortSignal | undefined {
+  if (options === undefined) return undefined;
+  if (options === null || typeof options !== "object" || isSignal(options)) throw new TypeError(`The options after the parameters are an object, { signal }; got ${isSignal(options) ? "an AbortSignal itself: pass { signal }" : String(options)}.`);
+  for (const key of Object.keys(options)) if (key !== "signal") throw new TypeError(`The options after the parameters take signal alone; got ${JSON.stringify(key)}.`);
+  const { signal } = options as RunOptions;
+  if (signal === undefined || isSignal(signal)) return signal;
+  throw new TypeError(`The option signal takes an AbortSignal; got ${signal === null ? "null" : typeof signal}.`);
+}
+
+const isSignal = (s: unknown): s is AbortSignal => s !== null && typeof s === "object" && typeof (s as AbortSignal).aborted === "boolean" && typeof (s as AbortSignal).addEventListener === "function" && typeof (s as AbortSignal).removeEventListener === "function";
+
+/**
+ * `running`, with `cancel` run once if `signal` aborts before it settles: the driver's own way of
+ * cancelling the statement it sent. The listener is removed once `running` settles, so a signal
+ * that outlives many statements holds none of them, and the result waits for a cancel that
+ * started to finish.
+ */
+export function whileRunning<T>(running: Promise<T>, signal: AbortSignal | undefined, cancel: () => unknown): Promise<T> {
+  if (signal === undefined) return running;
+  let cancelling: Promise<unknown> | undefined;
+  const abort = () => {
+    try {
+      // A cancel that fails leaves the statement to finish as it would have.
+      cancelling = Promise.resolve(cancel()).catch(() => {});
+    } catch {}
+  };
+  if (signal.aborted) abort();
+  else signal.addEventListener("abort", abort, { once: true });
+  const settle = () => {
+    signal.removeEventListener("abort", abort);
+    return cancelling;
+  };
+  return running.then(
+    async (value) => (await settle(), value),
+    async (error) => {
+      await settle();
+      throw error;
+    },
+  );
+}
 
 /**
  * Each parameter by name: `type` is the engine's type for it. The run time reads it where a
@@ -401,13 +536,18 @@ export function execute<D extends Dialect>(
   client: ClientFor<D>,
   query: QueryModule<D>,
   params: ParamsInput = {},
+  signal?: AbortSignal,
 ): unknown[] | Promise<unknown[]> {
   const { runtime } = query;
   const c = unwrapped(query, client as AnyClient);
-  const onConnection = lent(query, c, (connection) => execute(connection as ClientFor<D>, query, params));
+  const onConnection = lent(query, c, (connection) => execute(connection as ClientFor<D>, query, params, signal), signal);
   if (onConnection) return onConnection;
-  if (runtime.answersAtOnce?.(c, query)) return withCodecs(query, syncRows(c, query, params));
-  const rows = executeAsync(c, query, params);
+  if (runtime.answersAtOnce?.(c, query)) {
+    // A connection a wrapper lent may have come after the signal aborted.
+    if (signal?.aborted) throw signal.reason;
+    return withCodecs(query, syncRows(c, query, params));
+  }
+  const rows = executeAsync(c, query, params, signal);
   const plans = jsonPlans(query);
   const after = runtime.after;
   const codecs = query.codecs !== undefined && Object.keys(query.codecs).length > 0;
@@ -487,13 +627,13 @@ const knexDrivers: Readonly<Record<string, Dialect>> = { pg: "postgres", mysql2:
  * rolled back has given its connection back to the pool, so it is refused, as Knex refuses it. Its
  * type cannot say which database an instance is for, so one for another database is refused here.
  */
-async function onKnexConnection(knex: AnyClient, dialect: Dialect, run: (connection: AnyClient) => unknown[] | Promise<unknown[]>): Promise<unknown[]> {
+async function onKnexConnection(knex: AnyClient, dialect: Dialect, run: (connection: AnyClient) => unknown[] | Promise<unknown[]>, signal?: AbortSignal): Promise<unknown[]> {
   const driver: unknown = knex.client.driverName;
   const database = typeof driver === "string" && Object.hasOwn(knexDrivers, driver) ? knexDrivers[driver] : undefined;
   if (typeof driver === "string" && database === undefined) throw new TypeError(`reylo cannot run on a Knex instance over ${driver}: it reads the connections of ${Object.keys(knexDrivers).join(", ")}.`);
   if (database !== undefined && database !== dialect) throw new TypeError(`reylo cannot run a ${dialect} statement on a Knex instance for ${driver}, a ${database} driver: pass a Knex instance for ${dialect}.`);
   if (typeof knex.isCompleted === "function" && knex.isCompleted()) throw new Error("reylo cannot run a statement on a Knex transaction that has already committed or rolled back: its connection is back in the pool.");
-  const connection = await knex.client.acquireConnection();
+  const connection: AnyClient = await checkedOut(knex.client.acquireConnection(), signal, (connection) => knex.client.releaseConnection(connection));
   try {
     return await run(connection);
   } finally {
@@ -506,14 +646,14 @@ export type Wrappers = {
   /** The driver's client a Drizzle database runs on (`underneath`), else `c` itself. */
   underneath(c: AnyClient): AnyClient;
   /** The rows of `run` on a connection a Knex instance lends, or undefined where `c` is none. */
-  knex(c: AnyClient, dialect: Dialect, run: (connection: AnyClient) => unknown[] | Promise<unknown[]>): Promise<unknown[]> | undefined;
+  knex(c: AnyClient, dialect: Dialect, run: (connection: AnyClient) => unknown[] | Promise<unknown[]>, signal?: AbortSignal): Promise<unknown[]> | undefined;
 };
-export const wrappers: Wrappers = { underneath, knex: (c, dialect, run) => (isKnex(c) ? onKnexConnection(c, dialect, run) : undefined) };
+export const wrappers: Wrappers = { underneath, knex: (c, dialect, run, signal) => (isKnex(c) ? onKnexConnection(c, dialect, run, signal) : undefined) };
 
 /** A Knex instance, transaction or savepoint over one of the dialect's drivers: Reylo runs on a connection it lends. */
 export const knexDriver: DriverClient = {
   label: "a Knex instance over one of them",
-  lend: (c, dialect, run) => (isKnex(c) ? onKnexConnection(c, dialect, run) : undefined),
+  lend: (c, dialect, run, signal) => (isKnex(c) ? onKnexConnection(c, dialect, run, signal) : undefined),
 };
 
 /** The synchronous path alone, for `runSync`: any other client is refused before anything runs. */
@@ -550,7 +690,7 @@ export function isDurableObjectSql(c: AnyClient | null | undefined): boolean {
   return c != null && typeof c.exec === "function" && typeof c.prepare !== "function" && typeof c.all !== "function" && "databaseSize" in c;
 }
 
-async function executeAsync(c: AnyClient | null | undefined, query: QueryModule, params: ParamsInput): Promise<unknown[]> {
+async function executeAsync(c: AnyClient | null | undefined, query: QueryModule, params: ParamsInput, signal: AbortSignal | undefined): Promise<unknown[]> {
   if (c == null || (typeof c !== "object" && typeof c !== "function")) throw unsupported(c, query);
   // Effect SQL's client has an unsafe() whose statement is an Effect, which an await never runs:
   // taken for Bun.sql's on SQLite, a read gave no rows and a write ran nothing. Effect 4 brands
@@ -559,7 +699,19 @@ async function executeAsync(c: AnyClient | null | undefined, query: QueryModule,
   checkParams(query, params);
   // Only a database with a check to make awaits one, so that a driver is handed the statement before anything else is awaited where none is made.
   if (query.runtime.before) await query.runtime.before(c, query);
-  const rows = await query.runtime.run(c, query, statement(query, params));
+  const bound = statement(query, params);
+  // A signal that aborted while a check or a wrapper's connection was awaited sends nothing.
+  if (signal !== undefined) {
+    if (signal.aborted) throw signal.reason;
+    bound.signal = signal;
+  }
+  let rows: unknown[] | undefined;
+  try {
+    rows = await query.runtime.run(c, query, bound);
+  } catch (error) {
+    if (bound.taken && signal?.aborted && cancellation(error, signal)) throw signal.reason;
+    throw error;
+  }
   if (rows === undefined) throw unsupported(c, query);
   return rows;
 }

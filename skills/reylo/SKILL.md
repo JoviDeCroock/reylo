@@ -48,7 +48,7 @@ try {
 }
 ```
 
-On an error the database raised, `.run()` throws the driver's own error and `.try()` returns `{ error }`, where a query that succeeds gives `{ value }`. On Postgres an error aborts the transaction it is in, even one `.try()` returned. On postgres.js and Bun's `SQL`, a transaction is `db.begin(async (tx) => …)`, with `tx` passed to `.run()`.
+On an error the database raised, `.run()` throws the driver's own error and `.try()` returns `{ error }`, where a query that succeeds gives `{ value }`. On Postgres an error aborts the transaction it is in, even one `.try()` returned. On postgres.js and Bun's `SQL`, a transaction is `db.begin(async (tx) => …)`, with `tx` passed to `.run()`. Pass `{ signal }` as the third argument to `.run()` or `.try()` (after `{}` or `undefined` when the query takes no parameters) to cancel with an `AbortSignal`: a cancelled call always rejects with `signal.reason`, never returns `{ error }`, and `.runSync()` / `.trySync()` take no signal (`references/running.md` lists which drivers cancel on the server).
 
 ## Before changing anything
 

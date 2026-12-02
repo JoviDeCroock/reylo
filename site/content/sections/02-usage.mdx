@@ -929,6 +929,34 @@ const program = Effect.gen(function* () {
 await Effect.runPromise(program.pipe(Effect.provide(db)));
 ```
 
+#### Cancellation
+
+To cancel a query or give it a timeout, pass `{ signal }` after its parameters:
+
+```ts twoslash dialect="postgres"
+import getUser from "./get_user.sql";
+import listPosts from "./list_posts.sql";
+
+const controller = new AbortController();
+const user = await getUser.run(db, { id: 1 }, { signal: controller.signal });
+
+// a query with no parameters takes {} (or undefined) before the options
+const posts = await listPosts.run(db, {}, { signal: AbortSignal.timeout(5000) });
+```
+
+If the signal is already aborted, `.run()` rejects with `signal.reason` without contacting the database. A statement the database finishes before the cancel lands resolves as usual. Inside a transaction, a cancelled statement fails the transaction as any error does.
+
+What an abort mid-statement does depends on your driver:
+
+| Driver | Mid-statement abort |
+| --- | --- |
+| `postgres.js` 4.2 | Cancels the running query on Postgres |
+| `@clickhouse/client`, `@clickhouse/client-web` | Runs `KILL QUERY` by query ID on a query that writes nothing (`.readOnly`); one that may write runs to its end |
+| Pools of `drizzle-orm/postgres/client`, Neon HTTP | Stops a query that writes nothing (`.readOnly`) at once; one that may write runs to its end |
+| `pg`, `postgres.js` before 4.2, `mysql2`, PGlite, `pg-promise`, Slonik, `Bun.sql`, `mariadb`, Drizzle `connect()`, PlanetScale, SQLite drivers | Checked before sending only; running statements finish normally |
+
+Drizzle or Knex over one of these drivers cancels as that driver does, and Knex stops waiting for a pool's connection when the signal aborts. A cancelled call rejects with `signal.reason`, and Reylo removes its listener, so one signal can serve many calls. A bare `AbortSignal`, an unknown option, or a `signal` among the parameters rejects with a `TypeError`. `.runSync()` takes no signal.
+
 ### `.runSync()`
 
 For databases that support synchronous operations, you can use `.runSync()`.
@@ -1054,6 +1082,7 @@ The lists are `postgresErrors`, `mysqlErrors` and `clickhouseErrors`. A bundle h
 Reylo also narrows each error to the names it can carry. A unique violation names one of the unique keys of the tables the query writes. A trigger or function of your own turns this off. Your database's page lists what it narrows.
 
 - Each driver's error is read into the same fields, and the driver's own error is the `cause`. Any other error, such as a refused connection, still throws.
+- A cancelled query rejects with `signal.reason` instead of returning `{ error }`, even when the database reports a cancel error.
 - The file exports the error's type as `QueryError`. On a synchronous SQLite driver, `.trySync()` returns the result itself.
 - On Postgres, any error aborts its transaction, even one `.try()` returned. Every later statement in it fails, and the transaction rolls back. MySQL and SQLite keep it open after most errors. On Postgres, [a savepoint](/docs/postgres#database-errors) lets a transaction carry on after one.
 
