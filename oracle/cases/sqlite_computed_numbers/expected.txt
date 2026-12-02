@@ -1,5 +1,5 @@
 abs.sql: many () -> { a: float(11,52)?, b: int64 | float(11,52)?, c: int64, d: float(11,52), e: int64 | float(11,52)?, f: int64 | float(11,52)? }
-arithmetic.sql: many () -> { a: int64 | float(11,52)?, b: int64 | float(11,52)?, c: float(11,52), d: int64, e: int64 | float(11,52)?, f: int64 | float(11,52)?, g: int64 }
+arithmetic.sql: many () -> { a: int64 | float(11,52)?, b: int64 | float(11,52)?, c: float(11,52), d: INTEGER(int64 | float(11,52) | text(UTF-8, ill-formed) | bytes), e: int64 | float(11,52)?, f: int64 | float(11,52)?, g: INTEGER(int64 | float(11,52) | text(UTF-8, ill-formed) | bytes) }
 in_json.sql: many () -> { doc: json { n: int64, m: int64 } }
 mixed.sql: many () -> { a: int64, b: int64 | float(11,52), c: int64 | float(11,52), d: int64 | float(11,52) }
 parameter.sql: many (p: float(11,52)) -> { n: INTEGER(int64 | float(11,52) | text(UTF-8, ill-formed) | bytes) }

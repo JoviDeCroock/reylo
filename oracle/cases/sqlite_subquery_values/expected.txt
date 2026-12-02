@@ -1,6 +1,6 @@
 derived_random.sql: many () -> { id: INTEGER }
-distinct_random.sql: many () -> { id: int64 }
-distinct_random_where.sql: many () -> { id: int64 }
+distinct_random.sql: many () -> { id: INTEGER(int64 | float(11,52) | text(UTF-8, ill-formed) | bytes) }
+distinct_random_where.sql: many () -> { id: INTEGER(int64 | float(11,52) | text(UTF-8, ill-formed) | bytes) }
 key_correlated.sql: many () -> { id: INTEGER }
 key_filter_correlated.sql: many () -> { id: INTEGER }
 key_filter_own.sql: at_most_one () -> { id: INTEGER }

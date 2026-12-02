@@ -5,7 +5,7 @@ derived_distinct_key.sql: at_most_one (u: int64) -> { user_id: INTEGER(int64 | f
 derived_group_key.sql: at_most_one (u: int64) -> { user_id: INTEGER(int64 | float(11,52) | text(UTF-8, ill-formed) | bytes), n: int64 }
 derived_join_key.sql: at_most_one (id: int64) -> { id: INTEGER, name: TEXT(text(UTF-8, ill-formed) | bytes) }
 derived_key.sql: at_most_one (id: int64) -> { id: INTEGER, name: TEXT(text(UTF-8, ill-formed) | bytes) }
-derived_key_computed.sql: many (id: int64) -> { id: int64 }
+derived_key_computed.sql: many (id: int64) -> { id: INTEGER(int64 | float(11,52) | text(UTF-8, ill-formed) | bytes) }
 derived_key_nested.sql: at_most_one (id: int64) -> { id: INTEGER }
 derived_key_renamed.sql: at_most_one (id: int64) -> { user_id: INTEGER }
 derived_no_key.sql: many (n: text(UTF-8, ill-formed)) -> { name: TEXT(text(UTF-8, ill-formed) | bytes) }

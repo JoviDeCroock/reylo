@@ -140,7 +140,7 @@ from orders
 
 **Values of another kind**
 
-Outside a `STRICT` table, a value of another kind makes `.run()` throw a `TypeError` that names the column. An example is the text `'abc'` in an `INTEGER` column. The exception is a `REAL` such as `0.5` there, which `.run()` returns as the number it is. So that column, and what's computed from it, is typed as a number. To read whatever the column holds, cast it:
+Outside a `STRICT` table, a value of another kind makes `.run()` throw a `TypeError` that names the column. An example is the text `'abc'` in an `INTEGER` column. The exception is a `REAL` such as `0.5` there, which `.run()` returns as the number it is. So that column, and what's computed from it, is typed as a number. Integer arithmetic that can overflow 64 bits is typed as a number too, since SQLite returns it as a `REAL`. To read whatever the column holds, cast it:
 
 <InferenceCard>
 
@@ -901,7 +901,7 @@ What Reylo can't type on SQLite, and what to do instead:
 | Attached databases and `TEMP` tables, since the type check reads one database file | None: a query on one is an error in the type check |
 | Virtual table modules on a driver the type check doesn't run the query on, such as `bun:sqlite`, SQLite Wasm or a Durable Object: Reylo's SQLite has FTS3, FTS4, FTS5, R-tree, Geopoly and `dbstat` | Check that driver's SQLite yourself |
 | `REAL` arithmetic with no answer, such as `1e999 * 0`, which SQLite returns as `NULL` where Reylo types a number | Write `coalesce(price * qty, 0)` where a `REAL` may hold an infinity |
-| Integer arithmetic past 64 bits, such as `9223372036854775807 + 1`, which SQLite returns as a `REAL` where Reylo types an integer: `node:sqlite` returns that number, and `better-sqlite3` and libSQL throw an error | Cast an operand to `real` where a result may pass 2^63, as `cast(n as real) * 2` |
+| Integer arithmetic that overflows 64 bits, such as `9223372036854775807 + 1` or `(9223372036854775807 + 1) / 2`: SQLite returns a `REAL`, and `.run()` throws on whole numbers from 2^53 through 2^63 (and their negatives) on `better-sqlite3`, libSQL and `sqlite3`, plus in built JSON where the number reads back in that range, because they can't be told from a rounded integer | Cast an operand to `real` where a result may overflow 64 bits, as `cast(n as real) + 1` |
 | A statement other than a query, such as `create index` or `pragma table_info(users)` | None: it returns nothing, or rows whose columns are all `unknown` and nullable |
 | A file of several statements, such as a migration | Put each statement in a file of its own |
 | A string in double quotes, such as `select "hello"`, which SQLite reads as text when no column has that name: `better-sqlite3`, `node:sqlite`, libSQL, Turso and SQLite Wasm refuse it, so the type check does too, with SQLite's message, though `sqlite3`, `sqlite` and `bun:sqlite` run it | Write the string in single quotes, `select 'hello'` |

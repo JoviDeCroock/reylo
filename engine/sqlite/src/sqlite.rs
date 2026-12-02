@@ -931,7 +931,8 @@ fn as_number(t: &Ty) -> Ty {
 
 /// An INTEGER that may be a REAL: a column of INTEGER affinity outside a STRICT table, which keeps
 /// a REAL it cannot convert (`0.5`, `1e20`, the text `'1.5'`), and what passes its value through
-/// or computes from it (`coalesce(n, 0)`, `max(n)`, `n + 1`, `sum(n)`). Its descriptor is the
+/// or computes from it (`coalesce(n, 0)`, `max(n)`, `n + 1`, `sum(n)`), and an INTEGER's
+/// arithmetic that may pass 64 bits ([`overflowing`]). Its descriptor is the
 /// column's union, under `INTEGER`, which the run time reads as a number: it returns the REAL as
 /// it is and refuses the text and the BLOB the union also holds. A parameter beside one is an
 /// INTEGER's ([`unlax`]).
@@ -1938,7 +1939,7 @@ impl Analyzer<'_> {
             }
             "+" | "-" | "*" => {
                 let (l, r) = (arg(&n.left), arg(&n.right));
-                Fact { ty: arithmetic(&l.ty, &r.ty), non_null: l.non_null && r.non_null }
+                Fact { ty: overflowing(n, arithmetic(&l.ty, &r.ty)), non_null: l.non_null && r.non_null }
             }
             "/" | "%" => {
                 // A zero divisor gives NULL; a literal divisor is one the statement rules out. `%`
@@ -1947,7 +1948,9 @@ impl Analyzer<'_> {
                 let (l, r) = (arg(&n.left), arg(&n.right));
                 let divisor = n.right.as_deref().filter(|d| matches!(d.op.as_str(), "integer" | "float")).and_then(|d| d.value.as_deref()?.parse::<f64>().ok());
                 let literal_divisor = divisor.is_some_and(|v| if n.op == "%" { v as i64 != 0 } else { v != 0.0 });
-                Fact { ty: arithmetic(&l.ty, &r.ty), non_null: l.non_null && r.non_null && literal_divisor }
+                // `%` takes a divisor of -1 as 1, so it never overflows; `/` does.
+                let ty = if n.op == "/" { overflowing(n, arithmetic(&l.ty, &r.ty)) } else { arithmetic(&l.ty, &r.ty) };
+                Fact { ty, non_null: l.non_null && r.non_null && literal_divisor }
             }
             "||" => {
                 let (l, r) = (arg(&n.left), arg(&n.right));
@@ -1969,7 +1972,7 @@ impl Analyzer<'_> {
             "neg" if n.left.as_deref().is_some_and(is_two_to_the_63) => Fact::new("integer", true),
             "neg" => {
                 let l = arg(&n.left);
-                Fact { ty: as_number(&l.ty), non_null: l.non_null }
+                Fact { ty: overflowing(n, as_number(&l.ty)), non_null: l.non_null }
             }
             // Unary plus does nothing to any storage class: `+name` is the text 'bob'. SQLite's
             // parser also writes a one-element `x IN (e)` as `x = +e`.
@@ -4088,8 +4091,9 @@ fn cursors(n: &Node) -> Option<Vec<i64>> {
     Some(out)
 }
 
-/// The type of `a op b` for `+`, `-`, `*`, `/`, `%`: two integers give an integer, or a REAL
-/// where an operand may be one ([`LAX`], a 64-bit column's), and a REAL on either side a REAL.
+/// The type of `a op b` for `+`, `-`, `*`, `/`, `%`: two integers give an integer (a REAL where
+/// it passes 64 bits, [`overflowing`]), or a REAL where an operand may be one ([`LAX`], a 64-bit
+/// column's), and a REAL on either side a REAL.
 /// Each side is converted to a number first, so where neither is a REAL and one may hold text
 /// (`s + 0`), or either storage class, the result is either.
 fn arithmetic(l: &Ty, r: &Ty) -> Ty {
@@ -4098,6 +4102,32 @@ fn arithmetic(l: &Ty, r: &Ty) -> Ty {
         (Some("integer" | "int8" | LAX), Some("integer" | "int8" | LAX)) => Ty::Scalar { name: LAX.into() },
         (Some("real"), _) | (_, Some("real")) => Ty::Scalar { name: "real".into() },
         _ => Ty::Scalar { name: "number".into() },
+    }
+}
+
+/// An INTEGER's `+`, `-`, `*` or `/`, or its minus, where it may pass 64 bits: SQLite gives a REAL
+/// there (`9223372036854775807 + 1` is 9.22337203685478e+18, and so are `-(-9223372036854775808)`
+/// and `-9223372036854775808 / -1`), so the result is an INTEGER that may be a REAL ([`LAX`]). Of
+/// literals alone, the result is worked out, and stays an INTEGER where it fits.
+fn overflowing(n: &Node, ty: Ty) -> Ty {
+    if scalar_name(&ty) != Some("integer") || folded(n).is_some() {
+        return ty;
+    }
+    Ty::Scalar { name: LAX.into() }
+}
+
+/// The value of an expression of integer literals alone, where every step fits 64 bits.
+fn folded(n: &Node) -> Option<i64> {
+    let side = |x: &Option<Box<Node>>| x.as_deref().and_then(folded);
+    match n.op.as_str() {
+        "integer" => n.value.as_deref()?.parse::<i64>().ok(),
+        "pos" => side(&n.left),
+        "neg" => side(&n.left)?.checked_neg(),
+        "+" => side(&n.left)?.checked_add(side(&n.right)?),
+        "-" => side(&n.left)?.checked_sub(side(&n.right)?),
+        "*" => side(&n.left)?.checked_mul(side(&n.right)?),
+        "/" => side(&n.left)?.checked_div(side(&n.right).filter(|d| *d != 0)?),
+        _ => None,
     }
 }
 

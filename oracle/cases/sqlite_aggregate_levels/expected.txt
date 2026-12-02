@@ -7,7 +7,7 @@ bare_outer_filter.sql: many () -> { n: int64? }
 bare_outer_json.sql: many () -> { names: json text(UTF-8, ill-formed)[]? }
 bare_outer_json_object.sql: many () -> { names: json ({ name: text(UTF-8, ill-formed) })[]? }
 bare_outer_limit.sql: many () -> { n: int64? }
-bare_outer_nested.sql: many () -> { n: int64? }
+bare_outer_nested.sql: many () -> { n: INTEGER(int64 | float(11,52) | text(UTF-8, ill-formed) | bytes)? }
 bare_outer_total.sql: many () -> { n: float(11,52)? }
 bare_outer_using.sql: many () -> { n: int64? }
 bare_outer_with.sql: many () -> { n: int64? }
