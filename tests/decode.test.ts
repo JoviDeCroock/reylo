@@ -192,6 +192,8 @@ test("Bun.sql on MySQL: the result's column type tells a BIGINT's digits from a 
   assert.deepEqual(bunRows(bunResult([row()], columns), kinds, BUN_MYSQL), [{ n: 12n, d: "12", at: "2026-01-02T03:04:05.500000", at3: "2026-01-02T03:04:05.000", at0: "2026-01-02T03:04:05", zero: "2026-01-02T03:04:05.000000" }]);
   // Before Bun 1.4.4, which describes no columns: digits without a point are a BIGINT's, and the fraction is what the Date kept.
   assert.deepEqual(bunRows(bunResult([row()]), kinds, BUN_MYSQL), [{ n: 12n, d: 12n, at: "2026-01-02T03:04:05.5", at3: "2026-01-02T03:04:05", at0: "2026-01-02T03:04:05", zero: "2026-01-02T03:04:05" }]);
+  // A table whose columns are in another order than the one the query was built against: each column's type is the one of its name.
+  assert.deepEqual(bunRows(bunResult([row()], [...columns].reverse()), kinds, BUN_MYSQL), [{ n: 12n, d: "12", at: "2026-01-02T03:04:05.500000", at3: "2026-01-02T03:04:05.000", at0: "2026-01-02T03:04:05", zero: "2026-01-02T03:04:05.000000" }]);
 });
 
 test("Bun.sql: a query defined by hand reads each column by the type the result describes, as on the other drivers", () => {
@@ -262,9 +264,12 @@ test("pg Client: a module's columns give the created types their kinds, so no ca
   const [row] = (await execute(client, built, { id: 1 })) as Record<string, unknown>[];
   same(row, declared);
   assert.equal(db.catalogQueries.length, 0);
-  // What the columns said is kept for the client, delimiter and all, for a query defined by hand.
+  // What the columns said holds for their query alone: one defined by hand reads the catalog, once for the client.
   same((await execute(client, probe, { id: 1 }))[0], declared);
-  assert.equal(db.catalogQueries.length, 0);
+  assert.equal(db.catalogQueries.length, 1);
+  same((await execute(client, probe, { id: 1 }))[0], declared);
+  same((await execute(client, built, { id: 1 }))[0], declared);
+  assert.equal(db.catalogQueries.length, 1);
 });
 
 test("pg Client: a type created after Reylo read the catalog comes back decoded, after one lookup of that oid", async () => {
