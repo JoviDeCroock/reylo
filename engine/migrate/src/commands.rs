@@ -1885,6 +1885,59 @@ fn refuse(problems: &[Problem], log: Log<'_>) -> i32 {
 /// What every command calls a database changed by hand since its last migration.
 const CHANGED_OUTSIDE: &str = "This database was changed outside its migrations";
 
+/// The fix for a change outside the migrations that holds what they don't make, which another tool
+/// may have made: a sync tool's table, the trigger it puts on the project's, its functions.
+fn left_out_fix(problem: Problem) -> Problem {
+    problem.fix("If another tool made it, leave it out in .reylo.yaml under migrate.exclude", &["https://reylo.dev/docs/configuration#migrateexclude"])
+}
+
+/// Whether `added`, catalog lines a database has that its migrations don't make, name an object
+/// `migrate.exclude` can leave out on `d` that none of `removed`, the lines the migrations make that
+/// it doesn't have, names too: a column or an index is its table's, which the list would leave out
+/// whole, an object whose definition changed is the migrations', and SQLite keeps every trigger in
+/// the migrations.
+fn excludable(added: &[String], removed: &[String], d: Dialect) -> bool {
+    let kinds: &[&str] = match d {
+        Dialect::Postgres => &["schema", "table", "view", "materialized view", "foreign table", "sequence", "function", "trigger", "publication", "event trigger"],
+        Dialect::Mysql => &["table", "view", "function", "procedure", "trigger", "event"],
+        Dialect::Sqlite => &["table", "view"],
+    };
+    // A line's object: its kind and its name, past the words a routine's definition opens with.
+    let object = |line: &str| -> Option<(String, String)> {
+        let kind = kinds.iter().filter(|k| line.strip_prefix(**k).is_some_and(|rest| rest.starts_with(' '))).max_by_key(|k| k.len())?;
+        let rest = &line[kind.len()..];
+        // MySQL's line of a table's options names the table after `options`; a table named so has its engine next.
+        if d == Dialect::Mysql && *kind == "table" && rest.starts_with(" options ") && !rest[" options ".len()..].starts_with("engine=") {
+            return None;
+        }
+        const OPENING: [&str; 7] = ["create", "or", "replace", "function", "procedure", "trigger", "constraint"];
+        let name = rest.split_whitespace().find(|w| !OPENING.contains(&w.to_ascii_lowercase().as_str()))?;
+        let mut name = name.split('(').next().unwrap_or(name).to_ascii_lowercase();
+        // A MySQL trigger's line writes its name unquoted, before its timing and event.
+        if *kind == "trigger" && d == Dialect::Mysql {
+            static MYSQL_TRIGGER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^ (.+?) (?:BEFORE|AFTER) (?:INSERT|UPDATE|DELETE) on ").expect("a valid pattern"));
+            if let Some(c) = MYSQL_TRIGGER.captures(rest) {
+                name = c[1].to_ascii_lowercase();
+            }
+        }
+        // On Postgres a trigger's name is its table's, two tables each having one of a name: the table
+        // is the name after the first ON outside quotes, which a column's quoted name may hold. A
+        // MySQL trigger's name is the schema's own.
+        if *kind == "trigger" && d == Dialect::Postgres {
+            let def = rest.trim_start().strip_prefix("CREATE ").unwrap_or(rest);
+            let def = def.strip_prefix("CONSTRAINT ").unwrap_or(def);
+            if let Some((trigger, after)) = def.strip_prefix("TRIGGER ").map(first_name) {
+                if let Some((_, on)) = outside_quotes(after.trim_start(), " ON ") {
+                    name = format!("{} on {}", trigger, first_name(on).0);
+                }
+            }
+        }
+        Some((kind.to_string(), name))
+    };
+    let made: std::collections::BTreeSet<(String, String)> = removed.iter().filter_map(|l| object(l)).collect();
+    added.iter().filter_map(|l| object(l)).any(|o| !made.contains(&o))
+}
+
 /// One thing a check refuses: its heading, and the lines under it, the SQL first and what to run last.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Problem {
@@ -3004,16 +3057,24 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
         // No replay: the fingerprint says whether the database is as Reylo's last run left it.
         if unchanged == Some(false) {
             let mut problem = Problem::new("database-changed", CHANGED_OUTSIDE);
+            // Unknown where no catalog was stored: then it may hold something new.
+            let mut added = true;
             if let Some(stored) = match applied.last() {
                 Some(last) => stored_catalog(db, &last.name).await?,
                 None => None,
             } {
-                problem = problem.lines(changed_lines(&stored, &fingerprinted(&live, db.dialect()), db.dialect()));
+                let now = fingerprinted(&live, db.dialect());
+                let (gone, came) = difference(&stored, &now);
+                added = excludable(&came, &gone, db.dialect());
+                problem = problem.lines(changed_lines(&stored, &now, db.dialect()));
             }
-            let problem = problem
+            let mut problem = problem
                 .fix("If a migration makes this change, record it here, running nothing", &["reylo migrate history push"])
                 .fix("If none does, write one and run it in development, then record it here", &["reylo migrate new <name>", "reylo migrate dev", "reylo migrate history push"])
                 .fix("To see which migrations it matches", &["reylo migrate deploy --dry-run"]);
+            if added {
+                problem = left_out_fix(problem);
+            }
             return Ok(Plan { problems: with_stamp(vec![problem]), ..Plan::default() });
         }
         // A first run is on an empty database: there is no history to say what else this one holds.
@@ -3188,6 +3249,9 @@ async fn drift(shadows: &mut Shadows<'_>, target: &mut Db, run: &Run<'_>, checkp
         problem = problem.fix(format!("Migration {it} makes exactly this change: record it here, running nothing, and deploy runs {rest} after it"), &["reylo migrate history push"]);
     } else {
         problem = keep_fixes(problem, run.schema_sql.is_some().then_some(run.schema.as_str()), only_live.is_empty(), only_history.is_empty());
+        if excludable(&only_live, &only_history, run.d) {
+            problem = left_out_fix(problem);
+        }
     }
     Ok(vec![problem])
 }
@@ -7735,18 +7799,21 @@ async fn status_on(db: &mut Db, opts: &Options, log: Log<'_>) -> Result<i32, Err
                 } else {
                     database = "changed";
                     let mut problem = Problem::new("database-changed", CHANGED_OUTSIDE);
+                    let mut added = true;
                     if let Some(last) = history.iter().rfind(|r| r.applied) {
                         if let Some(stored) = stored_catalog(db, &last.name).await? {
-                            let lines = changed_lines(&stored, &fingerprinted(&now_lines, db.dialect()), db.dialect());
+                            let now = fingerprinted(&now_lines, db.dialect());
+                            let (gone, came) = difference(&stored, &now);
+                added = excludable(&came, &gone, db.dialect());
+                            let lines = changed_lines(&stored, &now, db.dialect());
                             changes = lines.iter().map(|l| l.trim().to_string()).collect();
                             problem = problem.lines(lines);
                         }
                     }
-                    problems.push(
-                        problem
-                            .fix("On a development database, see how to keep it or undo it", &["reylo migrate dev"])
-                            .fix("Elsewhere, see which migrations make it", &["reylo migrate deploy --dry-run"]),
-                    );
+                    let problem = problem
+                        .fix("On a development database, see how to keep it or undo it", &["reylo migrate dev"])
+                        .fix("Elsewhere, see which migrations make it", &["reylo migrate deploy --dry-run"]);
+                    problems.push(if added { left_out_fix(problem) } else { problem });
                 }
             }
             None => said.push(uncompared_line()),
@@ -8111,7 +8178,8 @@ async fn history_as_it_stands(db: &mut Db, server: &mut Server, opts: &Options) 
     };
     let problem = problem.note("Files written from its history wouldn't make it either.");
     let schema = opts.schema_exists().then(|| shown(&opts.schema));
-    Ok((history, vec![keep_fixes(problem, schema.as_deref(), only_live.is_empty(), only_history.is_empty())]))
+    let problem = keep_fixes(problem, schema.as_deref(), only_live.is_empty(), only_history.is_empty());
+    Ok((history, vec![if excludable(&only_live, &only_history, db.dialect()) { left_out_fix(problem) } else { problem }]))
 }
 
 /// `reylo migrate new <name>`: a migration named with the current UTC time, refused while any
@@ -12119,6 +12187,10 @@ async fn unexplained(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, kep
         Some(statements) => problem.fix("To undo it", &[&format!("reylo run {}", shell_word(&statements.join(" ")))]),
         None => problem.note("To undo it, change it back by hand."),
     };
+    let unexplained: Vec<String> = extra.iter().filter(|l| !explained_extra(l)).cloned().collect();
+    if excludable(&unexplained, &missing, d) {
+        problem = left_out_fix(problem);
+    }
     Ok(Some(problem.fix("To rebuild this database from the migrations, losing its rows", &["reylo db reset"])))
 }
 
@@ -12834,6 +12906,39 @@ fn table_lines(table: &crate::db::Table) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    fn lines(l: &[&str]) -> Vec<String> {
+        l.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn the_exclude_hint_is_for_a_new_object_the_list_can_leave_out() {
+        // A new table, view, trigger or routine: another tool's, maybe.
+        assert!(excludable(&lines(&["table public.sync_state"]), &[], Dialect::Postgres));
+        assert!(excludable(&lines(&["function CREATE OR REPLACE FUNCTION public.track() RETURNS trigger"]), &[], Dialect::Postgres));
+        assert!(excludable(&lines(&["table options engine=InnoDB collate=utf8mb4_0900_ai_ci"]), &[], Dialect::Mysql));
+        // A column or an index is its table's; a table's options are its table's.
+        assert!(!excludable(&lines(&["column public.users.hotfix bigint", "index public.users_hotfix on users (hotfix)"]), &[], Dialect::Postgres));
+        assert!(!excludable(&lines(&["table options users row_format=compressed"]), &[], Dialect::Mysql));
+        // A table named `options` is a table, and only MySQL writes a table's options on a line.
+        assert!(excludable(&lines(&["table options strict"]), &[], Dialect::Sqlite));
+        // A trigger on another table, of a name one has, is new.
+        assert!(excludable(&lines(&["trigger CREATE TRIGGER touch AFTER UPDATE ON public.orders FOR EACH ROW EXECUTE FUNCTION f()"]), &lines(&["trigger CREATE TRIGGER touch AFTER UPDATE ON public.users FOR EACH ROW EXECUTE FUNCTION f()"]), Dialect::Postgres));
+        // A quoted table's name and a quoted column's that holds ON are read as Postgres reads them.
+        assert!(excludable(&lines(&[r#"trigger CREATE TRIGGER touch AFTER UPDATE ON public."Order Lines" FOR EACH ROW EXECUTE FUNCTION f()"#]), &lines(&[r#"trigger CREATE TRIGGER touch AFTER UPDATE ON public."Order Items" FOR EACH ROW EXECUTE FUNCTION f()"#]), Dialect::Postgres));
+        assert!(!excludable(&lines(&["trigger CREATE TRIGGER touch AFTER UPDATE ON public.users FOR EACH ROW EXECUTE FUNCTION f()"]), &lines(&[r#"trigger CREATE TRIGGER touch AFTER UPDATE OF "available on date" ON public.users FOR EACH ROW EXECUTE FUNCTION f()"#]), Dialect::Postgres));
+        // A MySQL trigger's whole name, spaces and all.
+        assert!(excludable(&lines(&["trigger sync orders AFTER INSERT on orders order=1 set @x = 1"]), &lines(&["trigger sync users AFTER INSERT on users order=1 set @x = 1"]), Dialect::Mysql));
+        // Its body, which may hold words like its header's, changed, is the same trigger.
+        assert!(!excludable(&lines(&["trigger touch AFTER INSERT on users order=1 set @x = 'audit BEFORE INSERT on users'"]), &lines(&["trigger touch AFTER INSERT on users order=1 set @x = 'BEFORE INSERT on users'"]), Dialect::Mysql));
+        // A MySQL trigger moved to another table is the one the migrations make.
+        assert!(!excludable(&lines(&["trigger touch AFTER UPDATE on orders order=1 set @x = 1"]), &lines(&["trigger touch AFTER UPDATE on users order=1 set @x = 1"]), Dialect::Mysql));
+        // A view the migrations make, defined anew, is theirs.
+        assert!(!excludable(&lines(&["view v select 2"]), &lines(&["view v select 1"]), Dialect::Sqlite));
+        assert!(!excludable(&lines(&["function CREATE OR REPLACE FUNCTION public.f() RETURNS int AS 2"]), &lines(&["function CREATE OR REPLACE FUNCTION public.f() RETURNS int AS 1"]), Dialect::Postgres));
+        // SQLite keeps every trigger in the migrations.
+        assert!(!excludable(&lines(&["trigger t on orders"]), &[], Dialect::Sqlite));
+    }
+
     /// A read that would write is told from any other that fails by the server's code, on the servers
     /// `REYLO_TEST_PG` and `REYLO_TEST_MYSQL` name and skipped without them.
     #[cfg(feature = "cli")]
