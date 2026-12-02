@@ -8,6 +8,7 @@
     "start": "vite preview --outDir build/client --port 3311",
     "capture": "nub scripts/capture-types.ts",
     "capture-typedefs": "nub scripts/capture-typedefs.ts",
+    "check-versions": "nub scripts/check-version-floor.ts",
     "playground-engine": "node scripts/playground-engine.ts",
     "build:play": "vite build --config vite.play.config.ts"
   },

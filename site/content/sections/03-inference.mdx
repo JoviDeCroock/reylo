@@ -889,7 +889,7 @@ On Postgres 18, an update can return its values from before and after, as `old` 
 
 <InferenceCard>
 
-```sql file="old_and_new_values.sql" dialect="postgres" play="Old and new values"
+```sql file="old_and_new_values.sql" dialect="postgres" play="Old and new values" min_version="18"
 update users
 set name = :name
 where id = :id

@@ -634,8 +634,8 @@ export function remarkMapper() {
     } catch (e) {
       throw new Error((e as Error).message.startsWith(page) ? (e as Error).message : `${page}: ${(e as Error).message}`);
     }
-    // The dialect and the file name are read (and `play`, by lib/live/inference.ts); Shiki and Twoslash do not know the attributes.
-    for (const { node } of blocks) if (node.meta) node.meta = node.meta.replace(/(?:^|\s)(?:dialect|file|strict|play)=(?:"[^"]*"|'[^']*'|\S+)/g, '').trim();
+    // The dialect and the file name are read (and `play`, by lib/live/inference.ts, and `min_version`, by scripts/check-version-floor.ts); Shiki and Twoslash do not know the attributes.
+    for (const { node } of blocks) if (node.meta) node.meta = node.meta.replace(/(?:^|\s)(?:dialect|file|strict|play|min_version)=(?:"[^"]*"|'[^']*'|\S+)/g, '').trim();
     for (const b of blocks) {
       // A statement in every dialect is one node with a block per dialect: it takes the first's tables.
       if ((b.node.lang ?? '') !== 'sql' || b.name === SCHEMA_FILE || b.inferenceCard || /(?:^|\s)tables=/.test(b.node.meta ?? '')) continue;

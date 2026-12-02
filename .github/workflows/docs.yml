@@ -1,0 +1,136 @@
+# .github/workflows/docs.yml
+
+name: docs
+
+# Every Postgres and MySQL statement the docs show with its types, prepared on the oldest server the docs say Reylo
+# supports (site/scripts/check-version-floor.ts). The docs are captured on newer servers, which take syntax the oldest
+# refuse. It runs on a pull request that changes the docs and on each push to main, since a docs change can land on
+# main without one.
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - site/content/**
+      - site/lib/sql-modules.json
+      - site/lib/remark-mapper.ts
+      - site/lib/page-files.ts
+      - site/package.json
+      - site/pnpm-lock.yaml
+      - site/scripts/check-version-floor.ts
+      - .github/workflows/docs.yml
+      - .github/scripts/json-schema-validators.sh
+  push:
+    branches:
+      - main
+    paths:
+      - site/content/**
+      - site/lib/sql-modules.json
+      - site/lib/remark-mapper.ts
+      - site/lib/page-files.ts
+      - site/package.json
+      - site/pnpm-lock.yaml
+      - site/scripts/check-version-floor.ts
+      - .github/workflows/docs.yml
+      - .github/scripts/json-schema-validators.sh
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  versions:
+    if: ${{ !github.event.repository.private }}
+    name: Docs examples on the oldest supported versions
+    # The image, packages and validator builds of test.yml's postgres-14 oracle shard, under the same cache keys, so a
+    # run here restores what that shard saved on main. Postgres runs on the runner rather than in a container, since
+    # the docs' schemas create pg_jsonschema, which is built into it.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      mysql:
+        image: mysql:8.0.38
+        env:
+          MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
+        ports:
+          - 23306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 --silent"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 60
+    env:
+      PG_MAJOR: "14"
+      PG_BIN: /usr/lib/postgresql/14/bin
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The key of the Postgres packages
+        id: debs
+        run: |
+          test -n "$ImageOS" && test -n "$ImageVersion"
+          echo "key=postgres-$PG_MAJOR-debs-$ImageOS-$ImageVersion" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: debs-cache
+        with:
+          path: ~/postgres-debs
+          key: ${{ steps.debs.outputs.key }}
+      - name: Download Postgres 14, pgvector and PostGIS
+        if: steps.debs-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          mkdir -p ~/postgres-debs/partial
+          sudo apt-get install -y --no-install-recommends --download-only -o Dir::Cache::archives="$HOME/postgres-debs" "postgresql-$PG_MAJOR" "postgresql-$PG_MAJOR-pgvector" "postgresql-$PG_MAJOR-postgis-3"
+          sudo rm -rf ~/postgres-debs/partial ~/postgres-debs/lock
+          sudo chown -R "$USER" ~/postgres-debs
+      - if: steps.debs-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/postgres-debs
+          key: ${{ steps.debs.outputs.key }}
+      - name: Install Postgres 14
+        id: pg
+        run: |
+          sudo DEBIAN_FRONTEND=noninteractive dpkg -i ~/postgres-debs/*.deb
+          version=$("$PG_BIN/postgres" --version | awk '{print $3}')
+          test -n "$version"
+          echo "key=$ImageOS-pg$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: validators
+        with:
+          path: ~/json-schema-validators
+          key: json-schema-validators-${{ steps.pg.outputs.key }}-${{ hashFiles('.github/scripts/json-schema-validators.sh') }}
+      - name: Build the JSON Schema validators
+        if: steps.validators.outputs.cache-hit != 'true'
+        run: |
+          [ -f /etc/apt/sources.list.d/pgdg.sources ] || [ -f /etc/apt/sources.list.d/pgdg.list ] || sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y --no-install-recommends "postgresql-server-dev-$PG_MAJOR"
+          sh .github/scripts/json-schema-validators.sh ~/json-schema-validators "$RUNNER_TEMP/validators" "$PG_BIN/pg_config"
+      - if: steps.validators.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/json-schema-validators
+          key: ${{ steps.validators.outputs.cache-primary-key }}
+      - name: Install the validators and start Postgres 14
+        run: |
+          sudo cp -R ~/json-schema-validators/. /
+          "$PG_BIN/initdb" -D "$RUNNER_TEMP/pg" -U postgres --auth=trust --no-sync -E UTF8 --locale=C
+          "$PG_BIN/pg_ctl" -D "$RUNNER_TEMP/pg" -o "-p 25432 -c listen_addresses=localhost -c unix_socket_directories=$RUNNER_TEMP" -l "$RUNNER_TEMP/postgres.log" -w start
+      - uses: nubjs/setup-nub@c7b970ec04655a2f0a111cd436cc182a3b660e7a # v0.6.0
+        with:
+          nub-version: "0.9.6"
+          node-version: "24"
+      # The site's code imports the run time's from src/, which resolves the root's packages.
+      - run: nub install --frozen-lockfile
+      - run: nub install --frozen-lockfile
+        working-directory: site
+      - name: Prepare every example on Postgres 14 and MySQL 8.0.38
+        working-directory: site
+        env:
+          REYLO_FLOOR_POSTGRES: postgres://postgres@127.0.0.1:25432/postgres
+          REYLO_FLOOR_MYSQL: mysql://root@127.0.0.1:23306
+        run: nub run check-versions
