@@ -54,6 +54,8 @@ Commands:
 <Rust>
     --format rust          Print each statement's Rust module for sqlx
 </Rust>
+  lint <paths>             Report each filter or join no index serves
+    --url <url>            The database, in place of the project's
   generate <generator>     Write every .sql file's module into one file
     --out <file>           The file to write
   migrate <command>        Write, check and run your migrations
@@ -194,6 +196,57 @@ queries/broken.sql:4:7: column u.emial does not exist (42703)
   where u.emial = :email
         ^^^^^^^
 ```
+
+Filters or joins with no serving index print a warning on stderr without changing stdout or the exit code:
+
+```terminal
+$ reylo analyze q > types.json
+q/by_name.sql:1:16: warning: SQLite reads every row of users: no index serves its filter on name
+  select id from users where name = :name
+                 ^^^^^
+```
+
+## `reylo lint`
+
+Plans each statement with `EXPLAIN` and reports filters or joins that scan a table without an index. Nothing executes and no rows are needed, so a dev database works:
+
+```terminal
+$ reylo lint q
+q/calls_by_status.sql:1:20: Postgres reads every row of calls: no index serves its filter status = :status
+  select id, at from calls where status = :status
+                     ^^^^^
+q/workspace_calls.sql:2:6: Postgres reads every row of workspaces: no index serves its filter name = :workspace
+  from workspaces w
+       ^^^^^^^^^^
+
+✗ 2 of 4 statements read every row of a table that an index could narrow
+```
+
+After adding indexes on `calls (status)` and `workspaces (name)`:
+
+```terminal
+$ reylo lint q
+✓ An index serves every filter and join in 4 statements
+```
+
+Pass files, directories or quoted globs, or `-` for standard input. Pass `--url` to target another database:
+
+```sh
+reylo lint q/calls_by_status.sql
+reylo lint q
+reylo lint 'q/**/*.sql'
+reylo lint - < q/calls_by_status.sql
+```
+
+The command exits with 0 when every filter and join uses an index. It exits with 1 on any finding or SQL error, and 2 if the database or files cannot be read.
+
+What `reylo lint` checks:
+
+- **Filters and joins.** Reports unindexed filters (on Postgres and SQLite, including expressions like `lower(name) = :name`) and unindexed join columns. A query that asks for every row of a table, and an `order by` sort, are not reported.
+- **Dialects.** Supports Postgres, MySQL and SQLite. ClickHouse is skipped because its sort key is its index and full-part reads are normal there.
+- **MySQL lookups.** MySQL plans with parameter values filled in. When an earlier key lookup finds no row, MySQL stops planning and skips joined tables after it.
+
+The same note shows in your editor hover and `reylo generate typescript` doc comments, without failing the type check.
 
 ## `reylo migrate`
 

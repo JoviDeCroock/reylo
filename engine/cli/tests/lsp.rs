@@ -287,6 +287,20 @@ fn an_editor_gets_types_completion_jumps_and_errors() {
 }
 
 #[test]
+fn a_table_read_whole_where_an_index_could_narrow_it_is_a_warning_on_its_name() {
+    let project = Project::new("scan");
+    let mut client = Client::start(&project.0);
+    let uri = project.uri("by_name.sql");
+    let text = "select id from users where name = :name";
+    client.open(&uri, text);
+    let found = client.wait_for(&uri, "SQLite reads every row of users: no index serves its filter on name");
+    let warning = found.as_array().unwrap().iter().find(|d| d["message"].as_str().unwrap().contains("reads every row")).unwrap().clone();
+    assert_eq!(warning["severity"], 2, "{found}");
+    assert_eq!(warning["range"], json!({ "start": { "line": 0, "character": 15 }, "end": { "line": 0, "character": 20 } }));
+    client.finish();
+}
+
+#[test]
 fn a_completion_in_an_unclosed_quote_keeps_the_rest_of_the_file() {
     let project = Project::new("quote");
     let mut client = Client::start(&project.0);

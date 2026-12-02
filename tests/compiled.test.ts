@@ -219,6 +219,22 @@ test("Postgres: Slonik runs a built statement split at the engine's places of it
   }
 });
 
+test("Postgres: the hover says where a statement reads every row of a table that an index could narrow, and fails nothing", { skip: pgLive }, async () => {
+  const own = await postgresDatabase("reylo_scan_note", "create table calls (id int8 primary key, workspace_id int8 not null, status text not null); create index on calls (workspace_id)");
+  const root = project(new URL(own.url).href, "postgres");
+  try {
+    const declared = await declarations(root, {
+      "by_status.sql": "select id from calls where status = :status\n",
+      "by_workspace.sql": "select id from calls where workspace_id = :workspace\n",
+    });
+    assert.ok(declared["by_status.sql"]!.includes("Postgres reads every row of calls: no index serves its filter status = :status."), declared["by_status.sql"]!);
+    assert.ok(!declared["by_workspace.sql"]!.includes("reads every row"), declared["by_workspace.sql"]!);
+  } finally {
+    await closeSessions();
+    await own.drop();
+  }
+});
+
 test("Postgres: the hover says where a function's volatile label keeps Postgres from planning it into the query, and only there", { skip: pgLive }, async () => {
   const own = await postgresDatabase("reylo_volatile_note");
   const url = new URL(own.url);

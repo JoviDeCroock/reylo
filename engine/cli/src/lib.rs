@@ -26,8 +26,10 @@
 
 mod analyze;
 mod compact_json;
+mod lint;
 mod lsp;
 mod matched;
+mod scans;
 mod typescript;
 mod yaml;
 
@@ -47,6 +49,8 @@ Commands:
     --url <url>            The database, in place of the project's
     --format <format>      json, the default, yaml or typescript
     --format rust          Print each statement's Rust module for sqlx
+  lint <paths>             Report each filter or join no index serves
+    --url <url>            The database, in place of the project's
   generate <generator>     Write every .sql file's module into one file
     --out <file>           The file to write
   migrate <command>        Write, check and run your migrations
@@ -629,6 +633,7 @@ pub fn main() {
             0
         }
         Some("analyze") => analyze::run(&args[1..]),
+        Some("lint") => lint::run(&args[1..]),
         Some("lsp") => lsp::run(&args[1..]),
         Some("engine") => engine_command(&args[1..]),
         Some("play") => {

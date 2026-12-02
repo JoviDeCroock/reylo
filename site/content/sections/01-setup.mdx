@@ -365,7 +365,7 @@ echo "postgres://localhost:5432/$db"
 
 ### Editor [#editors]
 
-Hover over a query to see its types and the associated SQL statement.
+Hover over a query to see its types and the associated SQL statement. If a filter or join has no [serving index](/docs/cli#reylo-lint), the hover notes it without failing the type check.
 
 ```sql tab="get_user.sql" dialect="postgres,mysql,sqlite" errors
 select id, nmae, email

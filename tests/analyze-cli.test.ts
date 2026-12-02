@@ -227,6 +227,14 @@ test("analyze prints a statement the engine cannot analyze as its line with one 
   assert.deepEqual([diagnostic.start, diagnostic.end, diagnostic.code], [0, broken.length, undefined]);
 });
 
+test("analyze warns on standard error of a table a statement reads whole where an index could narrow it, and still exits 0", () => {
+  const root = project({ "q/by_name.sql": "select id from users where name = :name\n", "q/by_id.sql": "select name from users where id = :id\n" });
+  const run = spawnSync(nativeBinary(), ["analyze", "q"], { cwd: root, env: inherited(), encoding: "utf8" });
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout.split("\n").filter(Boolean).length, 2);
+  assert.equal(run.stderr, ["q/by_name.sql:1:16: warning: SQLite reads every row of users: no index serves its filter on name", "  select id from users where name = :name", "                 ^^^^^", ""].join("\n"));
+});
+
 test("analyze reads a relative SQLite path in --url from the working directory, and the project's from its root", () => {
   const root = project({});
   mkdirSync(join(root, "sub"));

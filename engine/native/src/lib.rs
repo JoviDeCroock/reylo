@@ -65,6 +65,8 @@ pub mod clients;
 
 pub mod server_errors;
 
+pub mod scans;
+
 /// Why a client could not answer the engine at all: a lost connection, a catalog query the
 /// database refused, a describe the server failed for a reason of its own rather than the
 /// statement's ([`server_errors`]). A describe refused for the statement's reason is not one: the

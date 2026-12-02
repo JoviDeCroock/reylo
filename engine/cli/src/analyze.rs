@@ -64,12 +64,12 @@ struct Settings {
 }
 
 /// One statement to analyze, and the file it was read from.
-struct Input {
+pub(crate) struct Input {
     /// The file as messages and the output name it.
-    file: Option<String>,
+    pub(crate) file: Option<String>,
     /// The file on disk, whose Rust crate its module is for.
-    path: Option<PathBuf>,
-    sql: String,
+    pub(crate) path: Option<PathBuf>,
+    pub(crate) sql: String,
 }
 
 /// One database's statements, over one connection.
@@ -128,6 +128,19 @@ impl Session {
             Session::Clickhouse(s) => s.analyze(sql),
         }
     }
+
+    /// The tables the statement `sql`, analyzed as `analysis`, reads every row of where an index
+    /// could narrow the read ([`reylo_engine::scans`]). ClickHouse reports none: its one index is
+    /// the sort key a table's parts are stored in, and reading every part is the ordinary plan of an
+    /// analytic query there, not a missing index.
+    pub(crate) async fn scans(&mut self, sql: &str, analysis: &Analysis) -> Result<reylo_engine::scans::Planned, Failure> {
+        match self {
+            Session::Postgres(s) => s.scans(sql, analysis).await,
+            Session::Mysql(s) => s.scans(analysis).await,
+            Session::Sqlite(s) => s.scans(analysis),
+            Session::Clickhouse(_) => Ok(Default::default()),
+        }
+    }
 }
 
 pub fn run(args: &[String]) -> i32 {
@@ -164,47 +177,11 @@ pub fn run(args: &[String]) -> i32 {
     if sql.is_none() && paths.is_empty() {
         return usage("name a .sql file, a directory, - for standard input, or --sql");
     }
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    // Read as Node reads it, a variable that is not UTF-8 lossily, rather than refused.
-    let env: HashMap<String, String> = std::env::vars_os().map(|(name, value)| (name.to_string_lossy().into_owned(), value.to_string_lossy().into_owned())).collect();
-    let project = match Project::resolve(&cwd, env) {
-        Ok(project) => project,
+    let target = match Target::read("analyze", sql, &paths, url) {
+        Ok(target) => target,
         Err(message) => return fail(&message),
     };
-    if let Some(notice) = project.notice() {
-        eprintln!("reylo analyze: {notice}");
-    }
-    let mut inputs: Vec<Input> = sql.map(|sql| Input { file: None, path: None, sql }).into_iter().collect();
-    // The files a directory's search left out because git ignores them, which a message saying none
-    // was found names.
-    let mut ignored = Vec::new();
-    for path in &paths {
-        match read_inputs(path, &cwd, &mut ignored) {
-            Ok(found) => inputs.extend(found),
-            Err(message) => return fail(&message),
-        }
-    }
-    if inputs.is_empty() {
-        return fail(&reylo_build::files::none_found(&paths, &ignored, &cwd));
-    }
-    let given = url.is_some();
-    // The URL, and where it came from, which a message about it names as the type check does.
-    let (url, source) = match url.map(|url| Ok(Some((url, "--url".to_string())))).unwrap_or_else(|| project.analysis_url()) {
-        Ok(Some((url, source))) if !url.is_empty() => (url, source),
-        Ok(_) => return fail(&project.missing_url()),
-        Err(message) => return fail(&message),
-    };
-    let Some(dialect) = project::dialect_of(&url) else {
-        return fail(&format!("Cannot tell the database from the URL ({source}): reylo reads postgres://, postgresql://, mysql://, file: and sqlite: URLs, and for ClickHouse clickhouse+http:// or clickhouse+https://, the URL of its HTTP interface."));
-    };
-    // A relative SQLite path in a URL typed on the command line is the shell's, from the working
-    // directory; one in the project's URL is from the project's root, as the type check reads it.
-    let base = if given { cwd.clone() } else { project.root.clone() };
-    if dialect == "sqlite" {
-        if let Err(why) = project::sqlite_path(&url, &base) {
-            return fail(&format!("Cannot read the SQLite URL {url} ({source}): {why}."));
-        }
-    }
+    let (dialect, project, cwd) = (target.dialect, &target.project, target.cwd.clone());
     // The Rust crate runs its queries on sqlx, which has no ClickHouse driver.
     if dialect == "clickhouse" && format == Format::Rust {
         return fail("Cannot print a Rust module for ClickHouse: the Rust crate runs its queries on sqlx, which has no ClickHouse driver. Its types print with --format typescript.");
@@ -212,11 +189,82 @@ pub fn run(args: &[String]) -> i32 {
     let settings = Settings {
         codecs: serde_json::to_value(&project.config.js.codecs).unwrap_or(Value::Null),
         allow_nested_arrays: project.config.allow_nested_arrays.unwrap_or(false),
-        cwd: cwd.clone(),
+        cwd,
         terminal: std::io::stdout().is_terminal(),
     };
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
-    runtime.block_on(analyze_all(dialect, url, given, &base, &project, inputs, format, &settings))
+    runtime.block_on(analyze_all(&target, format, &settings))
+}
+
+/// What a command that reads a project's statements reads: the project, its statements, and the
+/// database it names, as `reylo analyze` and `reylo lint` find them.
+pub(crate) struct Target {
+    pub(crate) project: Project,
+    pub(crate) inputs: Vec<Input>,
+    /// The database's URL, and where it came from, which a message about it names as the type check does.
+    pub(crate) url: String,
+    /// Whether `--url` gave the URL.
+    pub(crate) given: bool,
+    pub(crate) dialect: &'static str,
+    /// The directory a relative SQLite path in the URL is read from.
+    pub(crate) base: PathBuf,
+    pub(crate) cwd: PathBuf,
+}
+
+impl Target {
+    /// The project around the working directory, the statements `sql` and `paths` name, and the
+    /// database `url` names, else the project's; `command` names the command in a notice.
+    pub(crate) fn read(command: &str, sql: Option<String>, paths: &[String], url: Option<String>) -> Result<Target, String> {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        // Read as Node reads it, a variable that is not UTF-8 lossily, rather than refused.
+        let env: HashMap<String, String> = std::env::vars_os().map(|(name, value)| (name.to_string_lossy().into_owned(), value.to_string_lossy().into_owned())).collect();
+        let project = Project::resolve(&cwd, env)?;
+        if let Some(notice) = project.notice() {
+            eprintln!("reylo {command}: {notice}");
+        }
+        let mut inputs: Vec<Input> = sql.map(|sql| Input { file: None, path: None, sql }).into_iter().collect();
+        // The files a directory's search left out because git ignores them, which a message saying
+        // none was found names.
+        let mut ignored = Vec::new();
+        for path in paths {
+            inputs.extend(read_inputs(path, &cwd, &mut ignored)?);
+        }
+        if inputs.is_empty() {
+            return Err(reylo_build::files::none_found(paths, &ignored, &cwd));
+        }
+        let given = url.is_some();
+        let (url, source) = match url.map(|url| Ok(Some((url, "--url".to_string())))).unwrap_or_else(|| project.analysis_url()) {
+            Ok(Some((url, source))) if !url.is_empty() => (url, source),
+            Ok(_) => return Err(project.missing_url()),
+            Err(message) => return Err(message),
+        };
+        let Some(dialect) = project::dialect_of(&url) else {
+            return Err(format!("Cannot tell the database from the URL ({source}): reylo reads postgres://, postgresql://, mysql://, file: and sqlite: URLs, and for ClickHouse clickhouse+http:// or clickhouse+https://, the URL of its HTTP interface."));
+        };
+        // A relative SQLite path in a URL typed on the command line is the shell's, from the working
+        // directory; one in the project's URL is from the project's root, as the type check reads it.
+        let base = if given { cwd.clone() } else { project.root.clone() };
+        if dialect == "sqlite" {
+            if let Err(why) = project::sqlite_path(&url, &base) {
+                return Err(format!("Cannot read the SQLite URL {url} ({source}): {why}."));
+            }
+        }
+        Ok(Target { project, inputs, url, given, dialect, base, cwd })
+    }
+
+    /// A session on the database. A command in `direct_url` that makes a short-lived token is run
+    /// again once the token is refused, as the type check runs it again.
+    pub(crate) async fn open(&self) -> Result<Session, String> {
+        match Session::open(self.dialect, &self.url, &self.base).await {
+            Ok(session) => Ok(session),
+            Err(Failure::Refused(_)) if !self.given && self.project.url_runs_command() => match self.project.analysis_url() {
+                Ok(Some((fresh, _))) => Session::open(self.dialect, &fresh, &self.base).await.map_err(|f| f.to_string()),
+                Ok(None) => Err(self.project.missing_url()),
+                Err(message) => Err(message),
+            },
+            Err(failure) => Err(failure.to_string()),
+        }
+    }
 }
 
 fn format_of(name: &str) -> Option<Format> {
@@ -229,21 +277,11 @@ fn format_of(name: &str) -> Option<Format> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn analyze_all(dialect: &str, url: String, given: bool, base: &Path, project: &Project, inputs: Vec<Input>, format: Format, settings: &Settings) -> i32 {
-    let mut session = match Session::open(dialect, &url, base).await {
+async fn analyze_all(target: &Target, format: Format, settings: &Settings) -> i32 {
+    let (dialect, project) = (target.dialect, &target.project);
+    let mut session = match target.open().await {
         Ok(session) => session,
-        // A command in `direct_url` that makes a short-lived token is run again once the token is
-        // refused, as the type check runs it again.
-        Err(Failure::Refused(_)) if !given && project.url_runs_command() => match project.analysis_url() {
-            Ok(Some((fresh, _))) => match Session::open(dialect, &fresh, base).await {
-                Ok(session) => session,
-                Err(failure) => return fail(&failure.to_string()),
-            },
-            Ok(None) => return fail(&project.missing_url()),
-            Err(message) => return fail(&message),
-        },
-        Err(failure) => return fail(&failure.to_string()),
+        Err(message) => return fail(&message),
     };
     let version = DialectVersion { name: dialect.to_string(), version: session.version().to_string() };
     let engine_dialect = match dialect {
@@ -259,8 +297,8 @@ async fn analyze_all(dialect: &str, url: String, given: bool, base: &Path, proje
     let mut crates = std::collections::BTreeMap::new();
     // A run of one statement prints it alone, since the caller named its file; a run of several
     // names each one's file, which tells them apart.
-    let several = inputs.len() > 1;
-    for (at, input) in inputs.into_iter().enumerate() {
+    let several = target.inputs.len() > 1;
+    for (at, input) in target.inputs.iter().enumerate() {
         // The analysis, for the formats that read more than the descriptor; none where the engine
         // could not analyze the statement.
         let mut analyzed: Option<Value> = None;
@@ -269,6 +307,17 @@ async fn analyze_all(dialect: &str, url: String, given: bool, base: &Path, proje
                 let mut descriptor = analysis.descriptor(&input.sql, version.clone());
                 if project.strict_params() && analysis.diagnostics.is_empty() {
                     descriptor.diagnostics.extend(untyped_params(&input.sql, &analysis, engine_dialect, project));
+                }
+                // A table the statement reads whole, where an index could narrow the read, is a
+                // warning on standard error, which fails nothing (`reylo lint` fails on it).
+                // A plan that fails says nothing, and stops nothing: the next analysis finds a lost
+                // connection.
+                if descriptor.diagnostics.is_empty() {
+                    if let Ok(planned) = session.scans(&input.sql, &analysis).await {
+                        for line in crate::scans::reported(dialect, input.file.as_deref(), &input.sql, &planned.scans, true) {
+                            eprintln!("{line}");
+                        }
+                    }
                 }
                 if matches!(format, Format::TypeScript | Format::Rust) {
                     analyzed = serde_json::to_value(&analysis).ok();
@@ -378,23 +427,22 @@ fn report(file: Option<&str>, sql: &str, diagnostics: &[Diagnostic]) {
 /// The lines [`report`] writes. A line ends at `\n`, `\r\n` or a lone `\r`, as the language server
 /// counts them, the column counts characters, and a place that runs past its line is marked to the
 /// line's end.
-fn reported(file: Option<&str>, sql: &str, diagnostics: &[Diagnostic]) -> Vec<String> {
+pub(crate) fn reported(file: Option<&str>, sql: &str, diagnostics: &[Diagnostic]) -> Vec<String> {
+    diagnostics.iter().flat_map(|d| placed(file, sql, byte_offset(sql, d.start), byte_offset(sql, d.end), &d.message, |marks| marks)).collect()
+}
+
+/// The lines of one message about the bytes `start..end` of `sql`: `file:line:column: message`,
+/// the line, and the marks under the place, which `mark` may paint.
+pub(crate) fn placed(file: Option<&str>, sql: &str, start: usize, end: usize, message: &str, mark: impl Fn(String) -> String) -> Vec<String> {
     let lines = Lines::new(sql);
-    let mut out = Vec::new();
-    for diagnostic in diagnostics {
-        let start = byte_offset(sql, diagnostic.start);
-        let end = byte_offset(sql, diagnostic.end).max(start);
-        let (line, range) = lines.line(sql, start);
-        let (line_start, line_end) = (range.start, range.end.max(start));
-        let column = sql[line_start..start].chars().count() + 1;
-        // A tab before the place stays a tab, so the caret lines up where the terminal puts it.
-        let lead: String = sql[line_start..start].chars().map(|c| if c == '\t' { '\t' } else { ' ' }).collect();
-        let marks = sql[start..end.min(line_end)].chars().count().max(1);
-        out.push(format!("{}:{}:{column}: {}", file.unwrap_or("<statement>"), line + 1, diagnostic.message));
-        out.push(format!("  {}", sql[line_start..line_end].trim_end_matches(['\r', '\n'])));
-        out.push(format!("  {lead}{}", "^".repeat(marks)));
-    }
-    out
+    let end = end.max(start);
+    let (line, range) = lines.line(sql, start);
+    let (line_start, line_end) = (range.start, range.end.max(start));
+    let column = sql[line_start..start].chars().count() + 1;
+    // A tab before the place stays a tab, so the caret lines up where the terminal puts it.
+    let lead: String = sql[line_start..start].chars().map(|c| if c == '\t' { '\t' } else { ' ' }).collect();
+    let marks = sql[start..end.min(line_end)].chars().count().max(1);
+    vec![format!("{}:{}:{column}: {message}", file.unwrap_or("<statement>"), line + 1), format!("  {}", sql[line_start..line_end].trim_end_matches(['\r', '\n'])), format!("  {lead}{}", mark("^".repeat(marks)))]
 }
 
 /// The UTF-8 byte offset of a UTF-16 offset into `text`, as a diagnostic counts its place: the

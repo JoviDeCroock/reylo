@@ -415,7 +415,25 @@ impl Analyzer {
                     };
                     diagnostics.extend(untyped_params(&text, &analysis, dialect, project));
                 }
-                let found = diagnostics.iter().map(|d| diagnostic(&text, &lines, byte_of(&text, d.start), byte_of(&text, d.end), &d.message, d.code.as_deref())).collect();
+                let mut found: Vec<Value> = diagnostics.iter().map(|d| diagnostic(&text, &lines, byte_of(&text, d.start), byte_of(&text, d.end), &d.message, d.code.as_deref())).collect();
+                // A table the statement reads whole, where an index could narrow the read, is a
+                // warning on the table's name. A plan that fails or runs out of time says nothing.
+                if found.is_empty() {
+                    let planned = runtime.block_on(async { tokio::time::timeout(TIMEOUT, session.scans(&text, &analysis)).await });
+                    // A plan cut off part way may leave its transaction open on the session, which
+                    // is given up on, as an analysis that runs out of time is.
+                    if planned.is_err() {
+                        place.session = None;
+                    }
+                    if let Ok(Ok(planned)) = planned {
+                        for scan in &planned.scans {
+                            let (start, end) = crate::scans::located(crate::scans::grammar(name), &text, scan);
+                            let mut warning = diagnostic(&text, &lines, start, end, &scan.message(crate::scans::database_name(name)), None);
+                            warning["severity"] = json!(2);
+                            found.push(warning);
+                        }
+                    }
+                }
                 (Some(Box::new(analysis)), found)
             }
             // A wait for another session's lock, given up on, says nothing of the statement: the

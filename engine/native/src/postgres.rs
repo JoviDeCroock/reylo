@@ -196,6 +196,49 @@ impl Connection {
             Err(e) => Err(json!({ "status": "error", "message": e.to_string() })),
         }
     }
+
+    /// The tables the statement `sql` reads every row of where an index could narrow the read
+    /// ([`crate::scans::postgres`]), from the plan Postgres makes for any values of the parameters
+    /// (a generic plan, which `explain execute` of a prepared statement gives on every version)
+    /// with sequential scans and partition pruning off, held to the catalog's indexes. `analysis`
+    /// is the statement's, whose rewritten text is the one Postgres prepares. The whole plan is one
+    /// batch inside a transaction it ends itself, so a transaction pooler keeps it on one session
+    /// and nothing of it outlives the batch. A statement Postgres won't plan so reports none.
+    async fn scans(&mut self, sql: &str, analysis: &Analysis) -> Result<crate::scans::Planned, Value> {
+        self.ready().await?;
+        let client = &self.client;
+        let values = if analysis.rewritten.order.is_empty() { String::new() } else { format!("({})", vec!["null"; analysis.rewritten.order.len()].join(", ")) };
+        // The statement's text ends on a line of its own, so a `--` comment at its end ends there.
+        // A name of its own each time, so that a statement a failed batch leaves on a pooled
+        // session never stops a later one from being prepared.
+        static PLANS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let name = format!("reylo_scans_{}_{}", std::process::id(), PLANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let batch = format!("begin; set local enable_seqscan = off; set local enable_partition_pruning = off; set local plan_cache_mode = force_generic_plan; prepare {name} as {}\n; explain (verbose, format json, costs off) execute {name}{values}; deallocate {name}; rollback", analysis.rewritten.sql);
+        let planned = client.simple_query(&batch).await;
+        if planned.is_err() && !client.is_closed() {
+            // The batch stopped at its error inside its transaction: end that, then let go of the
+            // statement if it was prepared, which a rollback leaves.
+            let _ = client.batch_execute("rollback").await;
+            let _ = client.batch_execute(&format!("deallocate {name}")).await;
+        }
+        let rows = match planned {
+            Ok(rows) => rows,
+            Err(e) if client.is_closed() => return Err(lost(&e.to_string())),
+            Err(e) => return Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with an error: {}", e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_string()))) }),
+        };
+        let Some(plan) = rows.iter().find_map(|m| match m {
+            tokio_postgres::SimpleQueryMessage::Row(row) => row.get(0).and_then(|text| serde_json::from_str::<Value>(text).ok()),
+            _ => None,
+        }) else {
+            return Ok(Default::default());
+        };
+        // Without the catalog no candidate is confirmed, so none is reported.
+        let catalog = match scan_catalog(client, &crate::scans::postgres_relations(&plan)).await {
+            Ok(catalog) => catalog,
+            Err(e) => return Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with its indexes unread: {e}")) }),
+        };
+        Ok(crate::scans::Planned { scans: crate::scans::postgres(&plan, &crate::scans::placeholders(sql, &analysis.rewritten), &catalog), unchecked: None })
+    }
 }
 
 /// Why an analysis can't run through the transaction pooler a URL names: Supabase's pooler on port
@@ -328,6 +371,50 @@ fn server_version(reported: &str) -> String {
     reported.split_whitespace().next().unwrap_or_default().to_string()
 }
 
+/// The catalog's word on the relations a plan reads ([`crate::scans::PgCatalog`]): each one's
+/// partitioned table, and the first column of each index on it, by schema and name.
+async fn scan_catalog(client: &Client, relations: &[(String, String)]) -> Result<crate::scans::PgCatalog, tokio_postgres::Error> {
+    let mut catalog = crate::scans::PgCatalog::default();
+    if relations.is_empty() {
+        return Ok(catalog);
+    }
+    let (schemas, names): (Vec<String>, Vec<String>) = relations.iter().cloned().unzip();
+    let rows = client
+        .query(
+            "select n.nspname::pg_catalog.text, c.relname::pg_catalog.text, rn.nspname::pg_catalog.text, r.relname::pg_catalog.text, i.relname::pg_catalog.text, a.attname::pg_catalog.text, \
+             coalesce(am.amname OPERATOR(pg_catalog.=) 'btree' and x.indisvalid and x.indpred is null, false), \
+             coalesce(a.atttypid OPERATOR(pg_catalog.=) ANY ('{text,varchar,bpchar,name}'::pg_catalog.regtype[]::pg_catalog.oid[]), false) \
+             from pg_catalog.pg_class c \
+             join pg_catalog.pg_namespace n on n.oid OPERATOR(pg_catalog.=) c.relnamespace \
+             left join pg_catalog.pg_class r on r.oid OPERATOR(pg_catalog.=) pg_catalog.pg_partition_root(c.oid)::pg_catalog.oid \
+             left join pg_catalog.pg_namespace rn on rn.oid OPERATOR(pg_catalog.=) r.relnamespace \
+             left join pg_catalog.pg_index x on x.indrelid OPERATOR(pg_catalog.=) c.oid \
+             left join pg_catalog.pg_class i on i.oid OPERATOR(pg_catalog.=) x.indexrelid \
+             left join pg_catalog.pg_am am on am.oid OPERATOR(pg_catalog.=) i.relam \
+             left join pg_catalog.pg_attribute a on a.attrelid OPERATOR(pg_catalog.=) c.oid and a.attnum OPERATOR(pg_catalog.=) x.indkey[0] \
+             where (n.nspname::pg_catalog.text, c.relname::pg_catalog.text) in (select * from rows from (pg_catalog.unnest($1::pg_catalog.text[]), pg_catalog.unnest($2::pg_catalog.text[])))",
+            &[&schemas, &names],
+        )
+        .await?;
+    for row in rows {
+        let key = (row.get::<_, String>(0), row.get::<_, String>(1));
+        if let (Some(schema), Some(root)) = (row.get::<_, Option<String>>(2), row.get::<_, Option<String>>(3)) {
+            catalog.roots.insert(key.clone(), (schema, root));
+        }
+        let leading = catalog.leading.entry(key.clone()).or_default();
+        if let (Some(index), Some(column)) = (row.get::<_, Option<String>>(4), row.get::<_, Option<String>>(5)) {
+            if row.get::<_, bool>(6) && !leading.contains(&column) {
+                leading.push(column.clone());
+            }
+            if row.get::<_, bool>(7) {
+                catalog.textual.insert((key.0.clone(), key.1.clone(), column.clone()));
+            }
+            catalog.index_leading.insert((key.0.clone(), index), column);
+        }
+    }
+    Ok(catalog)
+}
+
 /// The statements of one command line's run, analyzed over one connection, which keeps the engine's
 /// answers between them.
 pub struct Session {
@@ -361,6 +448,12 @@ impl Session {
 
     pub async fn analyze(&mut self, sql: &str) -> Result<Analysis, Failure> {
         self.connection.analyze(sql).await.map_err(|answer| Failure::of(&answer))
+    }
+
+    /// The tables the statement `sql` reads every row of where an index could narrow the read
+    /// ([`Connection::scans`]).
+    pub async fn scans(&mut self, sql: &str, analysis: &Analysis) -> Result<crate::scans::Planned, Failure> {
+        self.connection.scans(sql, analysis).await.map_err(|answer| Failure::of(&answer))
     }
 }
 
@@ -397,7 +490,16 @@ impl Program for Postgres {
             "run" => match self.connections.get_mut(&conn) {
                 None => closed(conn),
                 Some(c) => match c.analyze(sql).await {
-                    Ok(analysis) => json!({ "status": "analysis", "analysis": analysis }),
+                    Ok(mut analysis) => {
+                        // A table read whole is a note of the analysis, for the type check's hover.
+                        // A plan that fails says nothing, and fails nothing.
+                        if analysis.diagnostics.is_empty() {
+                            if let Ok(planned) = c.scans(sql, &analysis).await {
+                                crate::scans::note(&mut analysis, &planned.scans, "Postgres");
+                            }
+                        }
+                        json!({ "status": "analysis", "analysis": analysis })
+                    }
                     Err(failure) => failure,
                 },
             },

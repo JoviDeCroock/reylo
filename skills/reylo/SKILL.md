@@ -81,6 +81,7 @@ On an error the database raised, `.run()` throws the driver's own error and `.tr
 ## After a change
 
 - Run the type check. An error in a `.sql` file shows at its line and column, and `tsc` holds back the TypeScript errors while one remains, so fix the SQL first (https://reylo.dev/docs/typescript#editors).
+- Run `npx reylo lint <dir>` (or pass a `.sql` file or quoted glob) on Postgres, MySQL and SQLite to catch filters or joins that scan a whole table without an index (https://reylo.dev/docs/cli#reylo-lint). It plans each statement with `EXPLAIN` without executing it or needing rows, exits 1 on any finding or SQL error, and leaves out queries that ask for every row, `order by` sorts and ClickHouse. Add the missing index to the schema when a finding is real; `reylo analyze` prints the same warnings on stderr, and a query's hover (and generated modules from `reylo generate typescript`) shows them without failing the type check.
 - After a migration, the type check reads the new schema: a dropped column is an error in each `.sql` file that names it and in the code that reads it.
 - `reylo/.cache/` is Reylo's cache of each query's analysis. Never edit it or commit it.
 
