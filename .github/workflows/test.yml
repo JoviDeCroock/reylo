@@ -85,7 +85,7 @@ jobs:
           everything() {
             echo engine=true
             echo 'tests=-p reylo-engine-core -p reylo-sql -p reylo-engine-postgres -p reylo-engine-sqlite -p reylo-engine-mysql -p reylo-engine-clickhouse -p reylo-engine -p reylo-cli -p reylo-oracle -p reylo-build -p reylo --features reylo/mysql,reylo/sqlite,reylo-build/mysql,reylo-build/sqlite'
-            echo 'engine_parts=["crates","migrate","scenarios","diff"]'
+            echo 'engine_parts=["crates","migrate","scenarios-1","scenarios-2","diff-1","diff-2"]'
             echo "shards=[\"postgres-1\",\"postgres-2\",\"sqlite\",\"mysql-1\",\"mysql-2\",\"mysql-slow\",\"clickhouse\"${1-}]"
             echo playground=true
             echo postgres19=true
@@ -107,7 +107,7 @@ jobs:
           # oracle reads, the format's schema and examples the engine's tests and the oracle read, the validators'
           # measurements the engine's tests read, and this workflow and the scripts its jobs run reach every database.
           # The other workflows and their scripts run none of these jobs, so they reach none.
-          if grep -qE '^(\.cargo/|engine/(core|syntax|build-support|native|wasip2)/|engine/build\.sh$|oracle/src/|oracle/Cargo\.toml$|oracle/mutations\.json$|Cargo\.(toml|lock)$|rust-toolchain|src/error-codes-|spec/typedefs\.schema\.json$|spec/examples\.json$|wiki/json-schema-checks/|\.github/workflows/test\.yml$|\.github/actions/|\.github/scripts/(build-playground|json-schema-validators|oracle-shard|postgres-19-extensions|rust-demos|rust-package-check)\.sh$)' <<<"$files"; then
+          if grep -qE '^(\.cargo/|engine/(core|syntax|build-support|native|wasip2)/|engine/build\.sh$|oracle/src/|oracle/Cargo\.toml$|oracle/mutations\.json$|Cargo\.(toml|lock)$|rust-toolchain|src/error-codes-|spec/typedefs\.schema\.json$|spec/examples\.json$|wiki/json-schema-checks/|\.github/workflows/test\.yml$|\.github/actions/|\.github/scripts/(build-playground|json-schema-validators|oracle-shard|postgres-19-extensions|rust-demos|rust-package-check|test-shard)\.sh$)' <<<"$files"; then
             everything >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -134,7 +134,7 @@ jobs:
           # The binary's own crates, the migrations and the command line, which link every database; the
           # migrations' tests run in parts of their own.
           parts='["crates"]'
-          $binary && { tests="$tests -p reylo-cli"; parts='["crates","migrate","scenarios","diff"]'; }
+          $binary && { tests="$tests -p reylo-cli"; parts='["crates","migrate","scenarios-1","scenarios-2","diff-1","diff-2"]'; }
           # The Rust crate on each of its databases, whose own tests (tests/migrate.rs) run on all three.
           $rust && tests="$tests -p reylo-build -p reylo --features reylo/mysql,reylo/sqlite,reylo-build/mysql,reylo-build/sqlite"
           if [ -z "$tests" ]; then
@@ -189,11 +189,17 @@ jobs:
       - if: always()
         run: sccache --show-stats
 
+  # The loader's tests in two halves, each on a runner of its own: Node's test runner gives each half every
+  # other test file. The type check and the build run in the first.
   test:
     # A private copy of this repository runs none of these jobs.
     if: ${{ !github.event.repository.private }}
-    name: Typecheck, test and build on Node 24
+    name: Typecheck, test and build on Node 24 (${{ matrix.half }} of 2)
     needs: binary
+    strategy:
+      fail-fast: false
+      matrix:
+        half: [1, 2]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     # Throwaway servers for the tests that run statements, on ports clear of the defaults and below Linux's ephemeral range (32768 to 60999), where a connection made before a server starts can take its port: the loader's tests skip each database whose URL is unset, and this job fails on any skip. Postgres 18 is pgvector's image of it, Postgres 18 with the extension installed, which a spec example's statement reads (spec/examples.ts). ClickHouse is 26.8, its long-term-support release, reached over HTTP; the image opens its default user to the network only with a password.
@@ -290,13 +296,19 @@ jobs:
       - name: Link the lab the tests load
         run: ln -sfn ../../.. lab/jest/node_modules/reylo
       - run: nub run typecheck
+        if: matrix.half == 1
+      # The test runner's own sharding, which splits by file, taken from NODE_OPTIONS since an option written
+      # after the script's file pattern is ignored.
       - name: Run the tests, none skipped
+        env:
+          NODE_OPTIONS: --test-shard=${{ matrix.half }}/2
         run: |
           set -o pipefail
           nub run test 2>&1 | tee "$RUNNER_TEMP/test.log"
           grep -q '^ℹ skipped 0$' "$RUNNER_TEMP/test.log" || { echo "::error::a test was skipped"; exit 1; }
       # dist/reylo and this machine's platform package, around the binary the tests ran.
       - run: nub scripts/build.ts --binary "$REYLO_ENGINE_PATH"
+        if: matrix.half == 1
 
   # The type check on Windows (windows.yml): on each push to main, within each release and on a dispatch
   # of everything, never on a pull request, which does not wait on it.
@@ -309,9 +321,8 @@ jobs:
   # each C file's object between runs, SQLite's included, which rust-cache does not keep, since they
   # are the workspace's own.
   # In parts side by side, each on a runner of its own: the crates' tests, the build with no warning and the
-  # demos; and the migrations' tests (engine/migrate/tests), where a change reaches them, as their scenarios,
-  # their diff corpus, and the rest, since cargo runs a crate's test files one after another. Each part takes
-  # about ten minutes where a change reaches every crate.
+  # demos; and the migrations' tests (engine/migrate/tests), where a change reaches them, as their scenarios and
+  # their diff corpus, each in two halves, and the rest, since cargo runs a crate's test files one after another.
   engine:
     needs: scope
     if: ${{ !github.event.repository.private && needs.scope.outputs.engine == 'true' }}
@@ -405,7 +416,7 @@ jobs:
       # pg_cron makes itself only in the database cron.database_name names, which no shadow is, and a server
       # loads it only at start: a cluster of its own, for the migrations' pg_cron scenario.
       - name: Start a Postgres 18 that loads pg_cron
-        if: matrix.part == 'scenarios'
+        if: startsWith(matrix.part, 'scenarios')
         run: |
           # The package would make and start a cluster of its own too.
           echo 'create_main_cluster = false' | sudo tee -a /etc/postgresql-common/createcluster.conf
@@ -416,7 +427,7 @@ jobs:
           /usr/lib/postgresql/18/bin/pg_ctl -D "$dir" -l "$dir/log" -w start
           echo "REYLO_TEST_PG_CRON=postgres://postgres@127.0.0.1:25435/postgres" >> "$GITHUB_ENV"
       - name: Install sqld, libSQL's server
-        if: matrix.part == 'scenarios'
+        if: startsWith(matrix.part, 'scenarios')
         run: |
           curl -fsSL -o "$RUNNER_TEMP/sqld.tar.xz" https://github.com/tursodatabase/libsql/releases/download/libsql-server-v0.24.32/libsql-server-x86_64-unknown-linux-gnu.tar.xz
           echo "71720fc8648c19efef416efebd47145ef59b62e198770533530a858e1336879f  $RUNNER_TEMP/sqld.tar.xz" | sha256sum -c
@@ -437,11 +448,12 @@ jobs:
           echo "${targets[*]}"
           cargo test -p reylo-migrate "${targets[@]}"
           cargo test -p reylo-migrate --doc
+      # Each of the two runs half the target's tests, which it lists itself (.github/scripts/test-shard.sh).
       - name: Test the migrations' ${{ matrix.part }}
-        if: matrix.part == 'scenarios' || matrix.part == 'diff'
+        if: startsWith(matrix.part, 'scenarios') || startsWith(matrix.part, 'diff')
         env:
           PART: ${{ matrix.part }}
-        run: cargo test -p reylo-migrate --test "$PART"
+        run: .github/scripts/test-shard.sh reylo-migrate "${PART%-*}" "${PART##*-}" 2
       # Each demo's statements typed by the macro as it compiles, and the modules reylo generate and
       # reylo-build write, built and run, on these servers: the engine's every change reaches them.
       - name: Build and run the Rust crate's demos
@@ -453,10 +465,12 @@ jobs:
         run: sccache --show-stats
 
   # Reylo's Rust crates as crates.io would serve them: each packed and built from its own tarball, then a
-  # new project outside the workspace that depends on them by version, built and run on Postgres.
+  # new project outside the workspace that depends on them by version, built and run on Postgres. Like the
+  # oracle and Postgres 19, it runs on each push to main, each release and a dispatch, and never on a pull
+  # request, whose checks are the ones that catch most breaks; main's runs catch the rest, fixed forward.
   package:
     needs: scope
-    if: ${{ !github.event.repository.private && needs.scope.outputs.engine == 'true' }}
+    if: ${{ !github.event.repository.private && github.event_name != 'pull_request' && needs.scope.outputs.engine == 'true' }}
     name: Build a project from the packed Rust crates
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -524,9 +538,9 @@ jobs:
       - run: nub install --frozen-lockfile
       - run: .github/scripts/build-playground.sh "$RUNNER_TEMP/playground"
 
-  # The soundness oracle (oracle/): every statement of oracle/cases is analyzed by the engine's sources and
-  # run on live servers over seeded edge values, and a value that contradicts its inferred type or row count
-  # fails the case. The cases run in shards side by side (.github/scripts/oracle-shard.sh): Postgres's in two,
+  # The soundness oracle (oracle/), on each push to main, each release and a dispatch, never on a pull
+  # request: every statement of oracle/cases is analyzed by the engine's sources and run on live servers over
+  # seeded edge values, and a value that contradicts its inferred type or row count fails the case. The cases run in shards side by side (.github/scripts/oracle-shard.sh): Postgres's in two,
   # SQLite's, ClickHouse's, and MySQL's in three, one of them mysql_types alone, which takes as long as half the
   # others together. Where no change is being checked
   # (scope above), two more run every case of a database on the oldest version the docs claim, Postgres 14
@@ -535,7 +549,7 @@ jobs:
   # into it; its packages are cached, since Ubuntu's mirror has taken half an hour to send them.
   oracle:
     needs: scope
-    if: ${{ !github.event.repository.private && needs.scope.outputs.shards != '[]' }}
+    if: ${{ !github.event.repository.private && github.event_name != 'pull_request' && needs.scope.outputs.shards != '[]' }}
     name: Soundness oracle (${{ matrix.shard }})
     # Ubuntu 24.04, not the latest image: on 26.04 pgrx 0.16 cannot build the JSON Schema validators against
     # Postgres 18's headers, and PostGIS's packages conflict with the image's MySQL server.
@@ -690,11 +704,11 @@ jobs:
 
   # Postgres 19: the oracle's Postgres cases, in two halves, and Reylo Migrate's scenarios and diff corpus, with
   # 19's pg_dump, on a server the other jobs, on 18, leave untested, each part on a runner of its own; the
-  # loader's tests on it are the job after this one, which alone waits for the binary. It runs when the oracle's
-  # Postgres shard does or the migrations change, and on every push to main and release.
+  # loader's tests on it are the job after this one, which alone waits for the binary. It runs on each push to
+  # main, each release and a dispatch that changes Postgres's engine or the migrations, never on a pull request.
   postgres-19:
     needs: scope
-    if: ${{ !github.event.repository.private && needs.scope.outputs.postgres19 == 'true' }}
+    if: ${{ !github.event.repository.private && github.event_name != 'pull_request' && needs.scope.outputs.postgres19 == 'true' }}
     name: Postgres 19 (${{ matrix.part }})
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -738,7 +752,7 @@ jobs:
   # second Postgres 19, over TLS, for the test of channel binding.
   postgres-19-loader:
     needs: [scope, binary]
-    if: ${{ !github.event.repository.private && needs.scope.outputs.postgres19 == 'true' }}
+    if: ${{ !github.event.repository.private && github.event_name != 'pull_request' && needs.scope.outputs.postgres19 == 'true' }}
     name: Postgres 19 (loader)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
