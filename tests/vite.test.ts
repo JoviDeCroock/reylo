@@ -54,7 +54,7 @@ test("reylo/vite fills reylo's migrations placeholder with the project's, and ke
   assert.deepEqual(plugin.configEnvironment().optimizeDeps.exclude, ["reylo"]);
   const placeholder = join(import.meta.dirname, "..", "src", "embedded-migrations.ts");
   const watched: string[] = [];
-  const load = (id: string) => plugin.load.handler.call({ addWatchFile: (f: string) => watched.push(f) }, id) as Promise<{ code: string } | null>;
+  const load = (id: string) => plugin.load.handler.call({ addWatchFile: (f: string) => watched.push(f), warn: (message: string) => assert.fail(message) }, id) as Promise<{ code: string } | null>;
   for (const id of [placeholder, `${placeholder}?v=1a2b3c`]) {
     assert.ok(plugin.load.filter.id.test(id), id);
     // The locked migrations, for a Durable Object, and the files as they are, which `migrate(client)` hands the deploy.

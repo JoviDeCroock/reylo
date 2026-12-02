@@ -1,4 +1,4 @@
-// What Reylo's Vite and esbuild plugins put in place of src/embedded-migrations.ts: the project's
+// What Reylo's bundler plugins (src/placeholder.ts) put in place of src/embedded-migrations.ts: the project's
 // migrations, which `migrate(ctx.storage)` runs on a Durable Object (src/migrate.ts), and nothing
 // else of the project file, whose `direct_url` can hold a password. The migrations are those
 // `reylo migrate deploy` runs, in its order: the lock's, or with no lock the files' names,
@@ -266,12 +266,21 @@ export async function projectFiles(root: string, reader?: Pick<Engine, "call">):
 }
 
 /** The module that replaces src/embedded-migrations.ts in a bundle of the project at `root`, and what the build watches. */
-export async function embeddedModule(root: string): Promise<{ code: string; watched: string[] }> {
-  const { list, error, watched } = await projectMigrations(root);
-  const raw = await projectFiles(root);
-  const value = error !== undefined ? { error } : list;
-  return {
-    code: `export const embedded = ${value === undefined ? "undefined" : JSON.stringify(value)};\nexport const files = ${raw.error !== undefined ? JSON.stringify({ error: raw.error }) : raw.files === undefined ? "undefined" : JSON.stringify(raw.files)};\n`,
-    watched: [...new Set([...watched, ...raw.watched])],
-  };
+export async function embeddedModule(root: string): Promise<{ code: string; watched: string[]; warning?: string }> {
+  try {
+    const { list, error, watched } = await projectMigrations(root);
+    const raw = await projectFiles(root);
+    const value = error !== undefined ? { error } : list;
+    return {
+      code: `export const embedded = ${value === undefined ? "undefined" : JSON.stringify(value)};\nexport const files = ${raw.error !== undefined ? JSON.stringify({ error: raw.error }) : raw.files === undefined ? "undefined" : JSON.stringify(raw.files)};\n`,
+      watched: [...new Set([...watched, ...raw.watched])],
+    };
+  } catch (e) {
+    // A project whose files can't be read at all, as a `reylo/migrations` that is a file, gives
+    // `migrate` the error to throw, and fails no build that never calls it.
+    // The build says so too, and rebuilds once the project changes.
+    const warning = `Reylo can't read the project's migrations: ${(e as Error).message}`;
+    const error = JSON.stringify({ error: warning });
+    return { code: `export const embedded = ${error};\nexport const files = ${error};\n`, watched: [join(root, ".reylo.yaml"), join(root, ".reylo.yml"), join(root, "reylo")], warning };
+  }
 }

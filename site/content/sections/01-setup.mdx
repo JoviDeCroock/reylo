@@ -237,16 +237,20 @@ See the complete working project in [`examples/esbuild`](https://github.com/reyl
 </Tab>
 <Tab value="webpack" id="setup-webpack">
 
-Load `.sql` files with Reylo's loader in your webpack config:
+Add Reylo's rule to your webpack config to load `.sql` files and bundle migrations for `migrate(client)`:
 
 ```js title="webpack.config.mjs"
+import { rule } from "reylo/webpack";
+
 export default {
   // ...
   module: {
-    rules: [{ test: /\.sql$/, use: "reylo/webpack" }],
+    rules: [rule()],
   },
 };
 ```
+
+Replace `{ test: /\.sql$/, use: "reylo/webpack" }` with `rule()`, since keeping both runs the loader twice and fails the build. If your config keeps `reylo` external, migrations load from `reylo/` at run time instead, so ship that directory.
 
 Compile TypeScript with `swc-loader` or `babel-loader`, since TypeScript 7 has no JavaScript API for `ts-loader`.
 
@@ -255,16 +259,20 @@ See the complete working project in [`examples/webpack`](https://github.com/reyl
 </Tab>
 <Tab value="Rspack" id="setup-rspack">
 
-Load `.sql` files with Reylo's webpack loader in your Rspack config:
+Add Reylo's webpack rule to your Rspack config to load `.sql` files and bundle migrations for `migrate(client)`:
 
 ```js title="rspack.config.mjs"
+import { rule } from "reylo/webpack";
+
 export default {
   // ...
   module: {
-    rules: [{ test: /\.sql$/, use: "reylo/webpack" }],
+    rules: [rule()],
   },
 };
 ```
+
+Replace `{ test: /\.sql$/, use: "reylo/webpack" }` with `rule()`, since keeping both runs the loader twice and fails the build. If your config keeps `reylo` external, migrations load from `reylo/` at run time instead, so ship that directory.
 
 See the complete working project in [`examples/rspack`](https://github.com/reylosql/reylo/tree/main/examples/rspack).
 

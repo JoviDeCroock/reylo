@@ -143,7 +143,7 @@ export class Board extends DurableObject {
 
 How the migrations reach the object:
 
-- Reylo's Vite or esbuild plugin bundles your locked migrations, in the lock's order. A bundle that never calls `migrate` leaves them out.
+- Reylo's bundler plugin bundles your locked migrations, in the lock's order. A bundle that never calls `migrate` leaves them out.
 - Where `reylo migrate deploy` would refuse your files, `migrate` throws the same refusal and runs nothing. A migration the lock doesn't list yet is one such case.
 - Each object runs the ones it hasn't run when it starts, each in a transaction. It records them in `__reylo_migrations`, so a deploy reaches every object the next time it runs.
 - An object that ran a migration the bundle lacks, or one edited since, throws and runs nothing.

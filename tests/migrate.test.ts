@@ -104,7 +104,7 @@ test("a history the bundle doesn't continue is refused before anything runs, nam
 
 test("migrate(ctx.storage) in a bundle Reylo's plugin didn't build says so, running nothing", () => {
   const s = storage();
-  assert.throws(() => migrate(s), /^Error: reylo: this bundle holds no migrations for migrate: build it with reylo\/vite or reylo\/esbuild/);
+  assert.throws(() => migrate(s), /^Error: reylo: this bundle holds no migrations for migrate: build it with Reylo's bundler plugin \(reylo\/vite, reylo\/esbuild, or rule\(\) from reylo\/webpack\)/);
   assert.equal(s.db.prepare("select count(*) as n from sqlite_schema").get()!.n, 0);
 });
 
