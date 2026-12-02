@@ -13,7 +13,7 @@
   },
   "dependencies": {
     "next": "16.4.6",
-    "postgres": "^3.4.9",
+    "postgres": "^4.2.0",
     "react": "19.3.0",
     "react-dom": "19.3.0",
     "reylo": "link:../../dist/reylo"

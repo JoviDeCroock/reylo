@@ -10,7 +10,7 @@
     "start": "node --env-file-if-exists=.env dist/server.mjs"
   },
   "dependencies": {
-    "postgres": "^3.4.9",
+    "postgres": "^4.2.0",
     "reylo": "link:../../dist/reylo"
   },
   "devDependencies": {

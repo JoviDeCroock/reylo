@@ -9,7 +9,7 @@
     "test": "node --env-file-if-exists=.env --import reylo/register --test"
   },
   "dependencies": {
-    "postgres": "^3.4.9",
+    "postgres": "^4.2.0",
     "reylo": "link:../../dist/reylo"
   },
   "devDependencies": {
