@@ -23,10 +23,14 @@ const CODECS: Codecs = { decimal: "number", bytes: "string", date: "Temporal.Pla
 
 /** A package with no project file, and one whose project file sets every codec and lets Postgres arrays nest. */
 function projects(): { plain: string; codecs: string } {
+  // Apps on Bun, whose SQLite the type check can't ask, so that it holds each statement to the
+  // engine's analysis alone, as the binary prints it: an app on node:sqlite would have it refuse
+  // the oracle's calls of libSQL's and sqlean's functions (src/sqlite-drivers.ts).
+  const manifest = JSON.stringify({ devDependencies: { "@types/bun": "*" } });
   const plain = mkdtempSync(join(tmpdir(), "reylo-ts-plain-"));
-  writeFileSync(join(plain, "package.json"), "{}");
+  writeFileSync(join(plain, "package.json"), manifest);
   const codecs = mkdtempSync(join(tmpdir(), "reylo-ts-codecs-"));
-  writeFileSync(join(codecs, "package.json"), "{}");
+  writeFileSync(join(codecs, "package.json"), manifest);
   writeFileSync(join(codecs, ".reylo.yaml"), `allow_nested_arrays: true\njs:\n  codecs:\n${Object.entries(CODECS).map(([k, v]) => `    ${k}: ${v}\n`).join("")}`);
   return { plain, codecs };
 }

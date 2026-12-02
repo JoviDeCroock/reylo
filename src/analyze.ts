@@ -46,7 +46,7 @@ export type Outcome =
  * the schema changes. On SQLite, `drivers` are the app's own, which each statement is prepared on
  * too (src/sqlite-drivers.ts).
  */
-type Io = { analyze(sql: string, label?: string): Promise<{ analysis: Analysis; kept: boolean; after?: string; again?: boolean }>; query(sql: string, params: unknown[]): Promise<unknown[][]>; schema(): Promise<Schema>; forget(): Promise<void>; close(): Promise<void>; drivers?: SqliteDriver[] };
+type Io = { analyze(sql: string, label?: string): Promise<{ analysis: Analysis; kept: boolean; after?: string; again?: boolean }>; query(sql: string, params: unknown[]): Promise<unknown[][]>; schema(): Promise<Schema>; forget(): Promise<void>; close(): Promise<void>; drivers?: () => Promise<SqliteDriver[]> };
 
 const ENTRY_VERSION = 1;
 // How long a schema fingerprint is trusted, as long as a statement answer: a migration shows up
@@ -284,7 +284,7 @@ export class Session {
     const { analysis } = outcome;
     if (analysis.diagnostics.length || this.#schema?.value == null) return outcome;
     const io = await this.#connection().catch(() => undefined);
-    for (const driver of io?.drivers ?? []) {
+    for (const driver of (await io?.drivers?.()) ?? []) {
       let refusal: string | undefined;
       try {
         refusal = await driver.refuses(analysis.rewritten.sql, analysis.rewritten.order.length);
@@ -636,12 +636,30 @@ export class Session {
     // On SQLite the project's directory too, whose package.json names the SQLite engines the app runs.
     const c = await this.#engine.open(target, dialect === "sqlite" ? { project: packageDir(root) } : {});
     let drivers: SqliteDriver[] | undefined;
+    // The drivers are opened again once the package.json that names them changes, so a build step's
+    // session that outlives an edit of it asks the drivers the app has now.
+    let named = dialect === "sqlite" ? JSON.stringify(projectDriverVersions(root)) : "";
     try {
       drivers = dialect === "sqlite" ? await openProjectDrivers(root, target) : undefined;
     } catch (e) {
       await c.close();
       throw e;
     }
+    // One refresh at a time, which every analysis waits on, so that none asks the drivers it replaces.
+    let refreshed: Promise<void> = Promise.resolve();
+    const current = async (): Promise<SqliteDriver[]> => {
+      // A refresh that failed (a package moved as it was read) leaves the next to try again.
+      refreshed = refreshed.catch(() => {}).then(async () => {
+        const now = JSON.stringify(projectDriverVersions(root));
+        if (now === named) return;
+        const old = drivers ?? [];
+        drivers = await openProjectDrivers(root, target);
+        named = now;
+        await Promise.all(old.map((d) => d.close().catch(() => {})));
+      });
+      await refreshed;
+      return drivers ?? [];
+    };
     return {
       analyze: (sql, label) => c.analyzeFor(sql, label),
       query: (text, params) => c.query(text, params),
@@ -651,7 +669,7 @@ export class Session {
         await Promise.all((drivers ?? []).map((d) => d.close().catch(() => {})));
         await c.close();
       },
-      ...(drivers && { drivers }),
+      ...(drivers && { drivers: current }),
     };
   }
 }

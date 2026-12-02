@@ -738,8 +738,8 @@ test("the module a build step emits carries the analysis and reads nothing at ru
     const { code, entry, watched } = await sqlModule(file, SELECT);
     assert.ok(existsSync(entry));
     // A bundler watches the files the module's text reads besides the statement: here the .env
-    // file, the only one of the project's files that exists.
-    assert.deepEqual(watched, [join(root, ".env")]);
+    // file, and the package.json that says which SQLite drivers the statement is prepared on too.
+    assert.deepEqual(watched, [join(root, ".env"), join(root, "package.json")]);
     assert.equal(code, [
       `import { ${["defineSqliteQuery", "nonFiniteCheck", ...drivers].join(", ")} } from "reylo/module";`,
       `export const sql = "select id, name from users where id = ?";`,

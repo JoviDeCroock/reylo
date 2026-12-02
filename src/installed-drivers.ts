@@ -94,6 +94,12 @@ export function installedDrivers(dialect: Dialect, app: string | null, dir?: str
   return { drivers: (evidence ? all.filter(([, from]) => from.some(has)) : all).map(([driver]) => driver), watched: read?.watched ?? [] };
 }
 
+/** The packages that bring a driver of `dialect`, wrappers left out, and whether one of its drivers is Bun's or a runtime's own, which no package brings. */
+export function driverPackages(dialect: Dialect): { packages: string[]; bun: boolean; runtime: boolean } {
+  const from = (DRIVERS[dialect] ?? []).filter(([, , wrapper]) => !wrapper).flatMap(([, f]) => f);
+  return { packages: [...new Set(from.filter((f): f is string => typeof f === "string"))], bun: from.includes(BUN), runtime: from.includes(ALWAYS) };
+}
+
 /** What the app at `app` depends on, with the package of the `.sql` file in `dir` (`Read`), kept while none of the files read has changed. */
 function readApp(app: string, dir: string | undefined): Read {
   const key = `${app}\0${dir ?? ""}`;

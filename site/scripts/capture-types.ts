@@ -267,14 +267,17 @@ function buildSqlite(dir: string, schema: string): string {
 
 /**
  * A project of its own per dialect, as an app using Reylo has: its `package.json` names the driver
- * (which picks the types' defaults), and the driver resolves from the site's node_modules.
+ * (which picks the types' defaults), and the driver resolves from the site's node_modules. SQLite's
+ * names none and runs on Bun, whose SQLite the type check can't ask, so that each block shows what
+ * the engine infers: an app on node:sqlite would have it refuse the Turso page's calls of libSQL's
+ * and sqlean's functions.
  */
 function project(root: string, dialect: Dialect, name: string = dialect): string {
   const dir = path.join(root, name);
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
   const driver = DRIVER[dialect];
-  writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: `reylo-capture-${dialect}`, private: true, type: 'module', dependencies: driver ? { [driver]: '*' } : {} }, null, 2));
+  writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: `reylo-capture-${dialect}`, private: true, type: 'module', dependencies: driver ? { [driver]: '*' } : {}, ...(dialect === 'sqlite' && { devDependencies: { '@types/bun': '*' } }) }, null, 2));
   symlinkSync(path.join(site, 'node_modules'), path.join(dir, 'node_modules'), 'dir');
   return dir;
 }

@@ -44,7 +44,7 @@ function warnUnverified(line: string): void {
  */
 export async function sqlModule(path: string, sql: string, app?: string | null): Promise<SqlModule> {
   const { input, entry, session } = await moduleInputOf(path, sql, app);
-  return { code: moduleCode(input), entry, watched: [...session.project.watched.filter((f) => existsSync(f)), ...(input.driversWatched ?? [])] };
+  return { code: moduleCode(input), entry, watched: [...new Set([...session.project.watched.filter((f) => existsSync(f)), ...(input.driversWatched ?? [])])] };
 }
 
 /**
