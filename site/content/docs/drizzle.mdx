@@ -272,7 +272,7 @@ with input as (
       "role": { "enum": ["admin", "member"] }
     },
     "additionalProperties": false
-  }') as f)
+  }') as f) as f
 )
 select u.id, u.email, u.role
 from users u, input

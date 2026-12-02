@@ -194,7 +194,7 @@ with input as (
       "name": { "type": "string" }
     },
     "additionalProperties": false
-  }') as f)
+  }') as f) as f
 )
 select u.id, u.email, u.name
 from users u, input
