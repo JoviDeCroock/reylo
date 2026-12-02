@@ -11,8 +11,15 @@ export const introUrl = '/docs';
 /** Reylo Migrate's comparison with other migration tools: content/docs/migrate-compare.mdx, beside its docs. */
 export const migrateCompareUrl = '/docs/migrate/compare';
 
-/** A page's address: /docs for the intro, /docs/migrate/<name> for Reylo Migrate's sub-pages, and /docs/<name> for every other page. */
-export const docsUrl = (url: string) => (url === '/' ? introUrl : url.startsWith('/migrate-') ? `/docs/migrate/${url.slice('/migrate-'.length)}` : `/docs${url}`);
+/** A page's address: /docs for the intro, /docs/reylo/<name> and /docs/migrate/<name> for sub-pages, and /docs/<name> for every other page. */
+export const docsUrl = (url: string) =>
+  url === '/'
+    ? introUrl
+    : url.startsWith('/reylo-')
+      ? `/docs/reylo/${url.slice('/reylo-'.length)}`
+      : url.startsWith('/migrate-')
+        ? `/docs/migrate/${url.slice('/migrate-'.length)}`
+        : `/docs${url}`;
 
 /** The docs site's address: reylo.dev, which every other Reylo domain redirects to (wiki/docs-site.md). */
 export const siteUrl = 'https://reylo.dev';
@@ -47,6 +54,7 @@ export const pageGroups = [
       { title: SHOW_RUST ? 'Usage with TypeScript' : 'Usage', href: '/docs/typescript' },
       ...(SHOW_RUST ? [{ title: 'Usage with Rust', href: '/docs/rust' }] : []),
       { title: 'Inference', href: '/docs/inference' },
+      { title: 'CLI', href: '/docs/reylo/cli' },
       { title: 'Comparison', href: '/docs/compare' },
       { title: 'FAQ', href: '/docs/faq' },
     ],
@@ -86,6 +94,7 @@ export const pageGroups = [
     items: [
       { title: '.reylo.yaml', href: '/docs/configuration', code: true },
       { title: 'CLI', href: '/docs/cli' },
+      { title: 'Type Defs', href: '/docs/typedefs', badge: 'Preview' },
       { title: 'Postgres', href: '/docs/postgres' },
       { title: 'MySQL', href: '/docs/mysql' },
       { title: 'SQLite', href: '/docs/sqlite' },

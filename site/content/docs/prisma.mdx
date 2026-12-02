@@ -335,6 +335,8 @@ Each Prisma Client call, as SQL:
 | `$queryRaw` with `Prisma.sql` fragments | a `with` query in one file, or a view or a function across files |
 | A table or column named at run time | your driver's own `query()`, which Reylo doesn't type. It brings `Date` back, and `pg` reads a `timestamp` in the machine's time zone |
 
+Queries on your `pg` pool run outside Prisma's `$transaction`, so convert every call in a transaction together.
+
 ### Counts
 
 To read a page's counts in one round trip, select each as a scalar subquery, with no `from` around them:

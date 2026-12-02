@@ -39,12 +39,20 @@ const CENTERED: Record<string, string> = {
  * the card changes the URL and the caches of X and Slack fetch the new card.
  */
 export async function loader({ params, request }: Route.LoaderArgs) {
-  // All docs live under /docs (app/routes.ts): /docs is index.mdx, /docs/migrate/<name> is
-  // migrate-<name>.mdx, and /docs/<slug> is <slug>.mdx; a prerender asks for each page's data at
-  // its address with `.data` after it.
-  if (params.slug?.startsWith('migrate-')) throw new Response('Not found', { status: 404 });
+  // All docs live under /docs (app/routes.ts): /docs is index.mdx, /docs/reylo/<name> is
+  // reylo-<name>.mdx, /docs/migrate/<name> is migrate-<name>.mdx, and /docs/<slug> is <slug>.mdx;
+  // a prerender asks for each page's data at its address with `.data` after it.
+  if (params.slug?.startsWith('migrate-') || params.slug?.startsWith('reylo-')) throw new Response('Not found', { status: 404 });
   const pathname = new URL(request.url).pathname.replace(/\.data$/, '').replace(/\/$/, '');
-  const slug = params.slug ?? (pathname.startsWith('/docs/migrate/') ? `migrate-${pathname.slice('/docs/migrate/'.length)}` : pathname === introUrl ? '' : undefined);
+  const slug =
+    params.slug ??
+    (pathname.startsWith('/docs/reylo/')
+      ? `reylo-${pathname.slice('/docs/reylo/'.length)}`
+      : pathname.startsWith('/docs/migrate/')
+        ? `migrate-${pathname.slice('/docs/migrate/'.length)}`
+        : pathname === introUrl
+          ? ''
+          : undefined);
   if (slug === undefined) throw new Response('Not found', { status: 404 });
   const page = source.getPage(slug ? [slug] : []);
   if (!page) throw new Response('Not found', { status: 404 });

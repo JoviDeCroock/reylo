@@ -11,13 +11,13 @@ import { markdownOf } from '@/lib/markdown';
 /** Map a sidebar href back to its content/docs slug ('' for index.mdx). */
 function slugOf(href: string): string {
   if (href === '/docs') return '';
+  if (href.startsWith('/docs/reylo/')) return `reylo-${href.slice('/docs/reylo/'.length)}`;
   if (href.startsWith('/docs/migrate/')) return `migrate-${href.slice('/docs/migrate/'.length)}`;
   return href.replace(/^\/docs\//, '');
 }
 
 const EXTRA_GUIDES: readonly { title: string; slug: string }[] = [
   { title: 'Migrating from Prisma', slug: 'prisma' },
-  { title: 'Reylo Type Defs', slug: 'typedefs' },
 ];
 
 const PAGES: readonly string[] = [

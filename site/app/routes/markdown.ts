@@ -6,9 +6,16 @@ import { markdownOf } from '@/lib/markdown';
 // for Markdown (`Accept: text/markdown`, as Claude Code, Cursor and OpenCode send) with this file,
 // as docs-kit's README describes.
 export async function loader({ request }: { request: Request }) {
-  // The address is /docs.md, /docs/<slug>.md or /docs/migrate/<name>.md (with `.data` when the build asks for the route's data).
+  // The address is /docs.md, /docs/<slug>.md, /docs/reylo/<name>.md or /docs/migrate/<name>.md (with `.data` when the build asks for the route's data).
   const path = new URL(request.url).pathname.replace(/\.md(?:\.data)?$/, '');
-  const slug = path === '/docs' ? '' : path.startsWith('/docs/migrate/') ? `migrate-${path.slice('/docs/migrate/'.length)}` : path.replace(/^\/docs\//, '');
+  const slug =
+    path === '/docs'
+      ? ''
+      : path.startsWith('/docs/reylo/')
+        ? `reylo-${path.slice('/docs/reylo/'.length)}`
+        : path.startsWith('/docs/migrate/')
+          ? `migrate-${path.slice('/docs/migrate/'.length)}`
+          : path.replace(/^\/docs\//, '');
   return new Response(await markdownOf(slug), {
     headers: { 'Content-Type': 'text/markdown; charset=utf-8' },
   });

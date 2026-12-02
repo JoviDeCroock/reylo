@@ -15,7 +15,14 @@ import { builtPage } from './lib/rust-content.ts';
 const names = readdirSync('content/docs')
   .filter(builtPage)
   .map((name) => name.slice(0, -'.mdx'.length));
-const docPath = (name: string) => (name === 'index' ? '/docs' : name.startsWith('migrate-') ? `/docs/migrate/${name.slice('migrate-'.length)}` : `/docs/${name}`);
+const docPath = (name: string) =>
+  name === 'index'
+    ? '/docs'
+    : name.startsWith('reylo-')
+      ? `/docs/reylo/${name.slice('reylo-'.length)}`
+      : name.startsWith('migrate-')
+        ? `/docs/migrate/${name.slice('migrate-'.length)}`
+        : `/docs/${name}`;
 const posts = readdirSync('content/blog')
   .filter((name) => name.endsWith('.mdx'))
   .map((name) => `/blog/${name.slice(0, -'.mdx'.length)}`);
