@@ -36,6 +36,12 @@ jobs:
         with:
           nub-version: "0.9.6"
           node-version: "24"
+          # Each job keeps its own cache, keyed on every lockfile in the repository, so the store it restores holds
+          # whatever it installs, with no list of its installs to keep current.
+          cache-key-prefix: ${{ github.job }}
+          cache-dependency-path: |
+            **/pnpm-lock.yaml
+            **/package-lock.json
       # The page imports the run time's code from src/, which resolves the root's packages.
       - run: nub install --frozen-lockfile
       - run: nub install --frozen-lockfile
