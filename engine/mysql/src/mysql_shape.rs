@@ -533,22 +533,25 @@ impl Builder<'_> {
         while let Some(factor) = factors.pop() {
             match factor {
                 TableFactor::Table { name, alias, args: None, .. } => {
-                    let table = match name.0.as_slice() {
-                        [ast::ObjectNamePart::Identifier(i)] => Some(i.value.clone()),
-                        _ => None,
+                    let (table, database) = match name.0.as_slice() {
+                        [ast::ObjectNamePart::Identifier(i)] => (Some(i.value.clone()), None),
+                        [ast::ObjectNamePart::Identifier(d), ast::ObjectNamePart::Identifier(i)] => (Some(i.value.clone()), Some(d.value.clone())),
+                        _ => (None, None),
                     };
                     let listed = alias.as_ref().is_some_and(|a| !a.columns.is_empty());
-                    let source = match &table {
-                        Some(_) if listed => Source::Unknown,
+                    let source = match (&table, &database) {
+                        (Some(_), _) if listed => Source::Unknown,
+                        // A table of a database the statement names, which no WITH query hides.
+                        (Some(t), Some(d)) => Source::Catalog(crate::mysql_names::of_database(d, t)),
                         // A WITH query hides a table of its name. Only the one named exactly as
                         // the reference names it is surely the one read: a name in another case
                         // may be a table where table names are compared as written.
-                        Some(t) => match crate::mysql_names::with_query(self.ctes.iter().map(|c| c.name.as_str()), t) {
+                        (Some(t), None) => match crate::mysql_names::with_query(self.ctes.iter().map(|c| c.name.as_str()), t) {
                             crate::mysql_names::Reads::With(at) if !self.rebound.has(t) => Source::Columns(self.ctes[at].columns.clone()),
                             crate::mysql_names::Reads::With(_) | crate::mysql_names::Reads::Unknown => Source::Unknown,
                             crate::mysql_names::Reads::Table => Source::Catalog(t.clone()),
                         },
-                        None => Source::Unknown,
+                        (None, _) => Source::Unknown,
                     };
                     if let Some(qualifier) = alias.as_ref().map(|a| a.name.value.clone()).or(table) {
                         items.push((qualifier, source));

@@ -18,6 +18,7 @@
 //! character set `utf8mb4` takes the session's `default_collation_for_utf8mb4`, so it counts as naming
 //! none.
 
+use crate::mysql_names::unquote;
 use syntax::mysql::kind_name;
 use syntax::{NodeId, Tree};
 
@@ -175,17 +176,6 @@ fn under(tree: &Tree, parents: &[Option<NodeId>], id: NodeId, wanted: &str) -> b
 fn same(a: &str, b: &str) -> bool {
     let fold = |s: &str| s.chars().map(|c| if c > '\u{FFFF}' { '?' } else { c }).flat_map(char::to_uppercase).flat_map(char::to_lowercase).filter(|&c| c != '\u{0307}').collect::<String>();
     fold(a) == fold(b)
-}
-
-/// A name or a character set's name as MySQL reads it: in backquotes, in double quotes under
-/// ANSI_QUOTES, or in single quotes, its quote doubled inside.
-fn unquote(text: &str) -> String {
-    for q in ['`', '"', '\''] {
-        if let Some(inner) = text.strip_prefix(q).and_then(|t| t.strip_suffix(q)).filter(|_| text.len() > 1) {
-            return inner.replace(&format!("{q}{q}"), &q.to_string());
-        }
-    }
-    text.to_string()
 }
 
 /// A JSON_TABLE's alias, which its own `AS` part holds.
