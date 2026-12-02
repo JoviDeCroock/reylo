@@ -509,6 +509,8 @@ for_each_dialect!(
     new_refuses_a_migration_the_database_ran_differently,
     a_change_by_hand_before_dev_without_schema_sql_is_refused,
     applies_pending_migrations_once,
+    a_database_ahead_of_its_migrations_runs_nothing_and_says_so,
+    a_build_ahead_of_the_files_holds_its_shadow_to_the_database,
     refuses_migrations_that_do_not_add_up,
     column_order_is_not_compared,
     refuses_drift,
@@ -1093,6 +1095,102 @@ async fn a_change_by_hand_before_dev_without_schema_sql_is_refused(mut p: P) {
     p.exec(&undo_in(&out)).await;
     assert_eq!(p.dev().await, 0, "{}", p.peek());
     assert_eq!(p.history().await, ["20261027100000_users.sql", "20261027110000_orders.sql"]);
+}
+
+/// Code rolled back past a migration a newer build ran: the database ran every migration of the
+/// files and then one they don't have. A deploy and its dry run run nothing, say so and succeed;
+/// status still reports it; and once the code rolls forward, what's new runs. A migration the
+/// database ran before one the files have is still refused: the history and the files split.
+async fn a_database_ahead_of_its_migrations_runs_nothing_and_says_so(mut p: P) {
+    let (id, text) = (p.t.id, p.t.text);
+    p.linear();
+    p.file("20261201100000_users.sql", &format!("create table users (id {id}, name {text});"));
+    p.file("20261201110000_display_name.sql", "alter table users rename column name to display_name;");
+    p.lock(&["20261201100000_users.sql", "20261201110000_display_name.sql"]);
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    // The code before display_name, as a rollback deploys it.
+    std::fs::remove_file(p.dir.join("migrations/20261201110000_display_name.sql")).unwrap();
+    p.lock(&["20261201100000_users.sql"]);
+    p.output();
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    assert_has!(p.output(), r"! This database ran a migration these files don't have, so nothing here runs: 20261201110000_display_name\.sql");
+    assert_eq!(p.history().await, ["20261201100000_users.sql", "20261201110000_display_name.sql"]);
+    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    assert_has!(p.output(), r"! This database ran a migration these files don't have, so nothing here runs: 20261201110000_display_name\.sql");
+    assert_ne!(p.status().await, 0, "status reports a database ahead of its files");
+    // A build before the deploy types against what the deploy leaves: the column as renamed, from the text the history kept.
+    let dir = p.dir.display().to_string();
+    let script = format!(r#"case "$REYLO_ANALYSIS_URL" in sqlite:*) cp "${{REYLO_ANALYSIS_URL#sqlite:}}" '{dir}/seen.db';; esac"#);
+    assert_eq!(dry_run_then(&mut p, &script).await, 0, "{}", p.peek());
+    if p.d == Dialect::Sqlite {
+        let mut seen = Db::connect(&format!("sqlite:{dir}/seen.db"), &p.dir).await.unwrap();
+        let columns: Vec<String> = seen.rows("select name from pragma_table_info('users')").await.unwrap().iter().map(|r| r.text("name").to_string()).collect();
+        seen.close().await;
+        assert_eq!(columns, ["id", "display_name"]);
+    }
+    // Changed by hand as well: the dry run refuses it as the deploy does, and says what it ran beyond the files.
+    p.exec(&format!("alter table users add column hotfix {text}")).await;
+    p.output();
+    assert_eq!(p.dry_run().await, 1);
+    assert_has!(p.output(), r"This database also ran 20261201110000_display_name\.sql, which these files don't have");
+    assert_eq!(p.migrate().await, 1);
+    p.exec("alter table users drop column hotfix").await;
+    p.output();
+    // Rolled forward, with a migration after display_name: it runs.
+    p.file("20261201110000_display_name.sql", "alter table users rename column name to display_name;");
+    p.file("20261201120000_age.sql", &format!("alter table users add column age {text};"));
+    p.lock(&["20261201100000_users.sql", "20261201110000_display_name.sql", "20261201120000_age.sql"]);
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    assert_eq!(p.history().await, ["20261201100000_users.sql", "20261201110000_display_name.sql", "20261201120000_age.sql"]);
+    // Code with a migration of its own in display_name's place: the histories split, and the deploy refuses.
+    std::fs::remove_file(p.dir.join("migrations/20261201110000_display_name.sql")).unwrap();
+    std::fs::remove_file(p.dir.join("migrations/20261201120000_age.sql")).unwrap();
+    p.file("20261201110500_about.sql", &format!("alter table users add column about {text};"));
+    p.lock(&["20261201100000_users.sql", "20261201110500_about.sql"]);
+    p.output();
+    assert_eq!(p.migrate().await, 1);
+    assert_has!(p.output(), r"This database applied 20261201110000_display_name\.sql, which isn't in");
+}
+
+/// A database ahead of its files is held to its fingerprint, which can't say that a replay of its
+/// history makes its schema: a migration that took another branch on the rows it held makes another
+/// on an empty shadow. A build before the deploy holds its shadow to the database, and runs nothing
+/// where the two differ.
+async fn a_build_ahead_of_the_files_holds_its_shadow_to_the_database(mut p: P) {
+    if p.d != Dialect::Postgres {
+        return;
+    }
+    p.linear();
+    p.file("20261201100000_users.sql", "create table users (id int primary key, name text);");
+    p.lock(&["20261201100000_users.sql"]);
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    p.exec("insert into users values (1, 'Ada')").await;
+    p.file("20261201110000_display_name.sql", "do $$ begin if exists (select from users) then alter table users rename column name to display_name; end if; end $$;");
+    p.lock(&["20261201100000_users.sql", "20261201110000_display_name.sql"]);
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    // The code before display_name, as a rollback deploys it.
+    std::fs::remove_file(p.dir.join("migrations/20261201110000_display_name.sql")).unwrap();
+    p.lock(&["20261201100000_users.sql"]);
+    p.output();
+    let ran = p.dir.join("ran.txt");
+    assert_eq!(dry_run_then(&mut p, &format!("touch '{}'", ran.display())).await, 1, "{}", p.peek());
+    assert_has!(p.output(), r"✗ This database's migrations make another schema on a shadow database[\s\S]*display_name[\s\S]*This database also ran 20261201110000_display_name\.sql, which these files don't have");
+    assert!(!ran.exists(), "the command ran on a shadow without the database's schema");
+    // The deploy itself still runs nothing, and says so.
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    assert_has!(p.output(), r"! This database ran a migration these files don't have, so nothing here runs: 20261201110000_display_name\.sql");
+    // Rolled forward past one that fails without the rows the database holds: on a rollback, its
+    // replay fails on the empty shadow, and nothing is built.
+    p.file("20261201110000_display_name.sql", "do $$ begin if exists (select from users) then alter table users rename column name to display_name; end if; end $$;");
+    p.file("20261201120000_needs_rows.sql", "do $$ begin if not exists (select from users) then raise exception 'users is empty'; end if; end $$;");
+    p.lock(&["20261201100000_users.sql", "20261201110000_display_name.sql", "20261201120000_needs_rows.sql"]);
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    std::fs::remove_file(p.dir.join("migrations/20261201120000_needs_rows.sql")).unwrap();
+    p.lock(&["20261201100000_users.sql", "20261201110000_display_name.sql"]);
+    p.output();
+    assert_eq!(dry_run_then(&mut p, &format!("touch '{}'", ran.display())).await, 1, "{}", p.peek());
+    assert_has!(p.output(), r"20261201120000_needs_rows\.sql failed on the shadow database[^\n]*users is empty");
+    assert!(!ran.exists(), "the command ran on a shadow whose replay failed");
 }
 
 async fn applies_pending_migrations_once(mut p: P) {

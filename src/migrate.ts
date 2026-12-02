@@ -14,6 +14,7 @@ import { embedded, files as embeddedFiles } from "./embedded-migrations.ts";
 import { isServerClient, take } from "./migrate-client.ts";
 import { deployModule, runOnHost, type DeployFiles } from "./migrate-host.ts";
 import { sameMigration } from "./migration-text.ts";
+import { warnAhead } from "./migrate-warning.ts";
 
 /** A Durable Object's storage, `ctx.storage`, as far as `migrate` uses it. */
 export type MigrationStorage = {
@@ -48,13 +49,24 @@ const OBJECT: Words = { database: "this Durable Object", any: "an object", sourc
 // In the order they ran, as reylo migrate reads its history (`read_history`).
 const HISTORY_ROWS = `select name, sql from ${HISTORY} order by applied_at is null, applied_at, rowid, case when name = 'init.sql' then '' else name end`;
 
-/** The names of `ran`, the history, once it's held against `list`: each a migration of `list`, with its text, in its order. */
-function heldHistory(ran: unknown[] | undefined, list: readonly Migration[], words: Words): Set<string> {
+/**
+ * The names of `ran`, the history, once it's held against `list`: each a migration of `list`, with
+ * its text, in its order. After all of `list`, it may hold migrations `list` lacks: the database ran
+ * a newer build's, and the code is an older one's, as after a rollback. Nothing is left to run, and
+ * those are named in `ahead`.
+ */
+function heldHistory(ran: unknown[] | undefined, list: readonly Migration[], words: Words, ahead: string[] = []): Set<string> {
   // A client whose statements answer some other way, as D1's `{ results }` or sqlite3's callbacks, runs nothing.
   if (!Array.isArray(ran)) throw new TypeError("reylo: migrate takes a SQLite connection whose prepare(sql).all() gives its rows, as Turso's @tursodatabase/database, better-sqlite3, node:sqlite and bun:sqlite do");
   const listed = new Map(list.map((m) => [m.name, m]));
+  ahead.length = 0;
   (ran as { name: string; sql: string }[]).forEach((row, i) => {
     const m = listed.get(row.name);
+    // Only after at least one of `list`: a history that shares none of them isn't one of these migrations'.
+    if (!m && list.length > 0 && i >= list.length) {
+      ahead.push(row.name);
+      return;
+    }
     if (!m) throw new Error(`reylo: ${words.database} ran the migration ${row.name}, which ${words.source} doesn't have: ${words.restore}`);
     // As the lock compares them: comments, spacing and line endings aside (src/migration-text.ts).
     if (!sameMigration(m.sql, row.sql)) throw new Error(`reylo: the migration ${row.name} isn't the text ${words.database} ran: put the change in a new migration instead of editing one ${words.any} may have run`);
@@ -70,7 +82,9 @@ function heldHistory(ran: unknown[] | undefined, list: readonly Migration[], wor
  */
 function* steps(list: readonly Migration[], words: Words): Generator<Step, string[], unknown[] | undefined> {
   yield { exec: `create table if not exists ${HISTORY} (name text primary key, sql text not null, applied_at text, fingerprint text, catalog text)` };
-  const done = heldHistory(yield { all: HISTORY_ROWS }, list, words);
+  const ahead: string[] = [];
+  const done = heldHistory(yield { all: HISTORY_ROWS }, list, words, ahead);
+  if (ahead.length) warnAhead(words.database, ahead);
   const applied: string[] = [];
   for (const m of list) {
     if (done.has(m.name)) continue;
@@ -114,7 +128,8 @@ function* steps(list: readonly Migration[], words: Words): Generator<Step, strin
  *
  * Before it runs any, it refuses a history the bundle doesn't continue, naming the migration: one
  * the object ran that the bundle lacks, one whose text in the bundle isn't the text it ran, and
- * migrations it ran in another order than the bundle's.
+ * migrations it ran in another order than the bundle's. Migrations it ran after all of the bundle's,
+ * from a newer build, are passed over with a warning, as after a rollback.
  */
 export function runMigrations(storage: MigrationStorage, list: readonly Migration[]): string[] {
   const { sql } = storage;
@@ -169,7 +184,8 @@ const isConnection = (v: unknown): v is MigrationConnection => typeof v === "obj
  *
  * Reylo's bundler plugin puts the locked migrations in the bundle. Before it runs any, it
  * throws, running nothing, where the object ran a migration the bundle lacks, has edited or orders
- * differently.
+ * differently. One that ran migrations after all of the bundle's, as after a rollback, runs nothing
+ * and starts, with a warning.
  */
 export function migrate(storage: MigrationStorage): string[];
 /**
@@ -269,6 +285,7 @@ async function deployOn(client: object): Promise<string[]> {
   }
   const listed = run.result?.migrations ?? [];
   const applied = listed.filter((m) => m.state === "applied").map((m) => m.name);
+  if (run.code === 0 && run.result?.ahead?.length) warnAhead("this database", run.result.ahead);
   if (run.code === 0) return applied;
   // A migration that failed leads, with its error, then what the command printed before it.
   const failed = listed.find((m) => m.state === "failed");

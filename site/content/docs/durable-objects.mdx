@@ -146,7 +146,7 @@ How the migrations reach the object:
 - Reylo's bundler plugin bundles your locked migrations, in the lock's order. A bundle that never calls `migrate` leaves them out.
 - Where `reylo migrate deploy` would refuse your files, `migrate` throws the same refusal and runs nothing. A migration the lock doesn't list yet is one such case.
 - Each object runs the ones it hasn't run when it starts, each in a transaction. It records them in `__reylo_migrations`, so a deploy reaches every object the next time it runs.
-- An object that ran a migration the bundle lacks, or one edited since, throws and runs nothing.
+- An object that ran an edited migration or split from the bundle's history throws and runs nothing. On a rollback, where newer migrations ran after the bundle's, `migrate` warns and runs nothing instead of throwing. Queries on the older code that read what those migrations changed fail when they run.
 
 Durable Objects keep foreign keys enabled during migrations. Migrations from `reylo migrate new` preserve every row by rebuilding referencing tables alongside any rebuilt table. A hand-written table rebuild that drops a referenced table fails and rolls back, or cascades deletes and nulls under `on delete cascade` / `on delete set null`.
 

@@ -257,6 +257,15 @@ $ reylo migrate deploy
 Nothing was changed.
 ```
 
+If the database ran every migration in your files plus newer ones after them, `deploy` warns and runs nothing:
+
+```terminal
+$ reylo migrate deploy
+! This database ran a migration these files don't have, so nothing here runs: 20261201110000_add_bio.sql
+```
+
+A split history or an edited migration is still refused, and `reylo migrate status` still exits 1.
+
 With `--dry-run`, it runs nothing and tries everything on shadow databases instead. Run it in CI:
 
 ```terminal

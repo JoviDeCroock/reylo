@@ -45,8 +45,10 @@ impl Migrator {
     /// names of those it ran, none where it had run them all.
     ///
     /// It refuses, running nothing, where the command would: a migration the lock doesn't list
-    /// (a draft), one edited or deleted since the database ran it, a lock a merge left conflicted, and a
-    /// database whose schema was changed by hand since the last deploy. A migration that fails rolls
+    /// (a draft), one edited since the database ran it or deleted before one the build has, a lock
+    /// a merge left conflicted, and a database whose schema was changed by hand since the last
+    /// deploy. A database that ran migrations after all of the build's, as after a rollback, runs
+    /// nothing, with a warning on stderr. A migration that fails rolls
     /// back with its row, and those before it stay applied ([`Error::applied`]). The error says why,
     /// as the command prints it, and [`problems`](Error::problems) lists each refusal with its fix.
     ///
@@ -64,6 +66,11 @@ impl Migrator {
                 None => "reylo migrate deploy refused:".to_string(),
             };
             return Err(Error::stopped(&lead, &run, applied));
+        }
+        // A database ahead of the build, as after a rollback, as `migrate` in JavaScript warns of it.
+        let ahead: Vec<&str> = run.result.as_ref().and_then(|r| r["ahead"].as_array()).map(|a| a.iter().filter_map(|n| n.as_str()).collect()).unwrap_or_default();
+        if !ahead.is_empty() {
+            eprintln!("reylo: this database ran {} this code doesn't have, so nothing runs: {}", if ahead.len() == 1 { "a migration".to_string() } else { format!("{} migrations", ahead.len()) }, ahead.join(", "));
         }
         Ok(applied)
     }

@@ -48,7 +48,7 @@ export type DeployRun = {
   code: number;
   lines: string[];
   problems: { code: string; title: string; detail?: string[]; notes?: string[]; fixes?: { what: string; commands: string[] }[] }[];
-  result?: { migrations?: { name: string; state: string; error?: string }[] } | null;
+  result?: { migrations?: { name: string; state: string; error?: string }[]; ahead?: string[] } | null;
 };
 
 // WebAssembly's global, which every runtime `migrate` runs on has, typed as far as this uses it: the

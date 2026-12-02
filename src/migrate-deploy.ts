@@ -3,12 +3,13 @@
 // the migrations it ran, and rejects with the deploy's own problems and their fixes.
 import { spawn } from "node:child_process";
 import type { MigrateOptions } from "./build-time.ts";
+import { warnAhead } from "./migrate-warning.ts";
 import { nativeBinary } from "./native.ts";
 
 type Deploy = {
   ok: boolean;
   error?: string;
-  result?: { migrations?: { name: string; state: string; error?: string }[] };
+  result?: { migrations?: { name: string; state: string; error?: string }[]; ahead?: string[] };
   problems?: { title: string; detail?: string[]; sql?: string; notes?: string[]; fixes?: { what: string; commands: string[] }[] }[];
   log?: string[];
 };
@@ -51,5 +52,6 @@ export async function migrate(options: MigrateOptions): Promise<string[]> {
     const lead = failed ? `${failed.name}: ${failed.error ?? "failed"}` : (deploy.error ?? log);
     throw new Error(`reylo migrate deploy failed: ${lead}${failed && log ? `\n${log}` : ""}`);
   }
+  if (deploy.result?.ahead?.length) warnAhead("this database", deploy.result.ahead);
   return (deploy.result?.migrations ?? []).filter((m) => m.state === "applied").map((m) => m.name);
 }

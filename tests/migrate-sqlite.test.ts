@@ -204,6 +204,29 @@ test("migrate(db) refuses, running nothing, a migration edited since the databas
   }
 });
 
+test("migrate(db) after a rollback, on a database that ran a newer build's migrations, warns and runs nothing; one whose history split is refused", async () => {
+  const newer = project(USERS, BIO);
+  const older = project(USERS);
+  const split = project(USERS, AGE);
+  const path = join(newer, "app.db");
+  const db = new DatabaseSync(path);
+  const warn = console.warn;
+  const warned: string[] = [];
+  console.warn = (message: string) => void warned.push(message);
+  try {
+    assert.deepEqual(await inProject(newer, () => migrate(db)), [USERS.name, BIO.name]);
+    assert.deepEqual(await inProject(older, () => migrate(db)), []);
+    assert.deepEqual(warned, [`reylo: this database ran a migration this code doesn't have, so nothing runs: ${BIO.name}`]);
+    assert.deepEqual(await history(db), [USERS.name, BIO.name]);
+    assert.notEqual(status(older, path).code, 0);
+    await assert.rejects(inProject(split, () => migrate(db)), /^Error: reylo migrate deploy refused:/);
+    assert.deepEqual(await history(db), [USERS.name, BIO.name]);
+  } finally {
+    console.warn = warn;
+    db.close();
+  }
+});
+
 test("migrate(db) refuses a connection inside a transaction it opened, running nothing", async () => {
   const root = project(USERS);
   const db = new DatabaseSync(join(root, "app.db"));
