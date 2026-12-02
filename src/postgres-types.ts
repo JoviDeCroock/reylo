@@ -4,6 +4,7 @@
 // `installPostgresTypes`), so that an app none of whose statements holds one bundles none of this.
 import { hstoreText, ParameterError, postgresLiteral, rareDecoder, rowsDecoder, type PostgresTypes } from "./values.ts";
 import { EFFECT_SQL, type AnyClient, type EffectSql, type QueryModule } from "./execute.ts";
+import { postgresRowOrder } from "./decode.ts";
 
 /** The clients whose session writes a `money` in the C locale's form, which `checkMoney` has seen. */
 const moneyLocales = new WeakSet<object>();
@@ -36,4 +37,4 @@ async function checkMoney(c: AnyClient, query: QueryModule<"postgres">, name: st
   throw new ParameterError(`Parameter "${name}" is a Postgres money, which Postgres reads in the session's lc_monetary, and this session writes 1234.50 as ${JSON.stringify(written)}, not the C locale's "$1,234.50", so it could store the parameter as another amount. Set lc_monetary = 'C' on the session, the role or the database, or cast the parameter to numeric in the statement (:${name}::numeric).`);
 }
 
-export const postgresTypes: PostgresTypes = { decoder: rareDecoder, rowsDecoder, literal: postgresLiteral, hstoreText, checkMoney };
+export const postgresTypes: PostgresTypes = { decoder: rareDecoder, rowsDecoder, literal: postgresLiteral, hstoreText, checkMoney, liveRowKinds: postgresRowOrder.liveRowKinds };

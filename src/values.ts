@@ -402,15 +402,27 @@ const GEOMETRIC: ReadonlySet<string> = new Set<Geometric>(["point", "line", "lse
 /** The geometric type a descriptor is, by its whole name: a created type of the same name is named with its schema. */
 const geometric = (t: EngineType): Geometric | undefined => ("label" in t && t.label !== undefined && GEOMETRIC.has(t.label) ? (t.label as Geometric) : undefined);
 
-/** A Postgres row value's kind: `(…)`, each field `[name, kind]`, and an array field's delimiter third where it is not a comma. */
+/**
+ * A Postgres row value's kind: `(…)`, each field `[name, kind]`, and an array field's delimiter third
+ * where it is not a comma, after the type's name, its label, where it has one (`"public.users"`).
+ */
 export const isRowKind = (kind: Kind): boolean => kind.startsWith("(");
-const rowFieldsCache = new Map<Kind, Columns>();
+const rowFieldsCache = new Map<Kind, { label: string | undefined; fields: Columns }>();
+const parsedRow = (kind: Kind) => {
+  let row = rowFieldsCache.get(kind);
+  if (row === undefined) {
+    const entries = JSON.parse(`[${kind.slice(1, -1)}]`) as (string | Columns[number])[];
+    rowFieldsCache.set(kind, (row = typeof entries[0] === "string" ? { label: entries[0], fields: entries.slice(1) as Columns } : { label: undefined, fields: entries as Columns }));
+  }
+  return row;
+};
 /** The fields a row value's kind lists, in order. */
-export function rowFields(kind: Kind): Columns {
-  let fields = rowFieldsCache.get(kind);
-  if (fields === undefined) rowFieldsCache.set(kind, (fields = JSON.parse(`[${kind.slice(1, -1)}]`) as Columns));
-  return fields;
-}
+export const rowFields = (kind: Kind): Columns => parsedRow(kind).fields;
+/** The name of a row value's type, as its kind carries it: `public.users`, or `record` for a row the statement builds. */
+export const rowLabel = (kind: Kind): string | undefined => parsedRow(kind).label;
+/** A row value's kind of `fields`, under `label`. */
+export const rowKind = (label: string | undefined, fields: readonly (readonly [string, Kind, (string | undefined)?])[]): Kind =>
+  `(${[...(label === undefined ? [] : [JSON.stringify(label)]), ...fields.map(([name, kind, delim]) => JSON.stringify(delim === undefined ? [name, kind] : [name, kind, delim]))].join(",")})`;
 
 /** What separates the elements of an array of `element` in Postgres's text: its type's `typdelim`, `;` for a box and `:` for PostGIS's types. */
 export function delimiterOf(element: EngineType): string | undefined {
@@ -497,11 +509,12 @@ export function columnKind(t: EngineType, dialect: Dialect): Kind {
       // its type is.
       const shape = geometric(t);
       if (shape !== undefined) return shape;
-      return `(${t.fields.map((f) => {
+      // Its type's name, by which the run time reads the order of its fields in the live database (src/decode.ts, `liveRowKind`).
+      return rowKind("label" in t ? t.label : undefined, t.fields.map((f) => {
         const kind = columnKind(f.type, dialect);
         const delim = f.type.kind === "array" && kind.endsWith("[]") ? delimiterOf(f.type.element.type) : undefined;
-        return JSON.stringify(delim === undefined ? [f.name, kind] : [f.name, kind, delim]);
-      }).join(",")})`;
+        return [f.name, kind, delim] as const;
+      }));
     }
     case "text":
       return "text";
@@ -1534,6 +1547,8 @@ export type PostgresTypes = {
   readonly hstoreText: (v: object, fail: (message: string) => never) => string;
   /** The check that a session writes a `money` in the C locale's form, before a statement with a `money` parameter, `name`, runs. */
   readonly checkMoney: (c: AnyClient, query: QueryModule<"postgres">, name: string) => Promise<void>;
+  /** Each declared row value's kind with the fields of each named row type it holds in their live order, by one catalog query per client (src/decode.ts, `liveRowKind`); `oids`, the type each one's result gave it, where known. */
+  readonly liveRowKinds: (key: object, kinds: readonly Kind[], load: (sql: string) => Promise<(string | null)[][]>, oids?: readonly (number | undefined)[]) => Promise<Kind[]>;
 };
 
 let installed: PostgresTypes | undefined;

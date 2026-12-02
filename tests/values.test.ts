@@ -88,7 +88,7 @@ test("a geometric type is an object of its fields, declared and decoded alike, a
 test("a Postgres row value is an object of its fields, each decoded and bound as a column of its type is", () => {
   const address = record([field("street", pg("text"), true), field("zip", pg("int4"), true), field("tags", array(pg("text")), true), field("at", pg("timestamptz"), true), field("spot", pg("point"), true), field("boxes", array(pg("box")), true)], "public.address");
   const kind = columnKind(address, "postgres");
-  assert.equal(kind, '(["street","text"],["zip","int"],["tags","text[]"],["at","timestamptz"],["spot","point"],["boxes","box[]",";"])');
+  assert.equal(kind, '("public.address",["street","text"],["zip","int"],["tags","text[]"],["at","timestamptz"],["spot","point"],["boxes","box[]",";"])');
   // record_out's quoting: a field with a comma, a quote, a parenthesis or a space is quoted, a quote inside doubled, an empty field NULL.
   const text = '("1 ""Main"", St",12345,"{a,""b c""}","2026-10-20 01:00:00-07","(1,2)",)';
   assert.deepEqual(parseRow(text, 6), ['1 "Main", St', "12345", '{a,"b c"}', "2026-10-20 01:00:00-07", "(1,2)", null]);

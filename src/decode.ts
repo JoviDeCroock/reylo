@@ -27,7 +27,7 @@
 // those oids are arrays, cached in a WeakMap keyed by the app's object. A row value the module knows
 // the fields of has the kind of its column whatever its oid: `record` is one oid for every shape of
 // row, and a built-in catalog table's row type is below 10000 too.
-import { civilFromDays, coerce, coercePostgres, DecodeError, describe, elementKind, holdsArray, holdsJsonArray, holdsRareKind, instantOfDate, isLevel, isRareKind, isRowKind, ParameterError, postgresInterval, postgresTypesFor, postgresYear, scalarKind, textDecoder, utf8, wholeArrayKind, withFraction, stale, type withinDimensions, type Columns, type Decoder, type JsonElements, type Kind } from "./values.ts";
+import { civilFromDays, coerce, coercePostgres, DecodeError, describe, elementKind, holdsArray, holdsJsonArray, holdsRareKind, instantOfDate, isLevel, isRareKind, isRowKind, ParameterError, rowFields, rowKind, rowLabel, postgresInterval, postgresTypesFor, postgresYear, scalarKind, textDecoder, utf8, wholeArrayKind, withFraction, stale, type withinDimensions, type Columns, type Decoder, type JsonElements, type Kind } from "./values.ts";
 import { bareName, holdsWholeArrays, type EngineType } from "./engine-type.ts";
 import { lastOfEach, namesInResult, rowOf, type RowBuilder } from "./row.ts";
 import { arrayLiteral, asByteaHex, driversOf, EFFECT_SQL, knexDriver, isJsonValue, isTime, jsonElements, takesFloat, jsonText, postgresText, vectorParameter, type AnyClient as Client, type Bound, type EffectSql, type Marks, type QueryModule, type Runtime, type DriverClient } from "./execute.ts";
@@ -204,14 +204,136 @@ async function fieldDecoders(fields: Field[], columns: Columns | undefined, key:
   // any for a query defined by hand with no columns: the catalog says, where `defineQuery` installed it.
   const unmet = created.filter(([f, i]) => !known.has(f.oid) && !declared[i]).map(([f]) => f.oid);
   if (unmet.length) await catalog?.(key, unmet, load);
+  // A declared row value, each named row type it holds in its live order.
+  const kinds = await liveKindsOf(declared.map((c) => c?.[1]), key, load, fields.map((f) => f.oid));
   return fields.map((f, i) => {
     const column = declared[i];
-    if (column && (byModule(column[1]) || (f.oid >= FIRST_USER_OID && !known.has(f.oid)))) return textDecoder(column[1], column[2]);
+    if (column && (byModule(column[1]) || (f.oid >= FIRST_USER_OID && !known.has(f.oid)))) return textDecoder(kinds[i]!, column[2]);
     const b = builtinDecoder(f.oid);
     if (b) return b;
     const k = known.get(f.oid) ?? { kind: "text", delim: "," };
     return textDecoder(k.kind, k.delim);
   });
+}
+
+/**
+ * The fields of each named row type a module reads a row value of, on one client, by the name its
+ * kind carries (`rowLabel`), or as `#<oid>` by the oid a result gave a column: each field's name and
+ * type, in the order the live database gives a value's fields, or null for a type with none. A row
+ * value's text names no field, and the database a query was built against may order a table's
+ * columns, or a type's fields, otherwise.
+ */
+/** A declared row value's kind as `liveRowKind` reads it, on one client, by the module's kind. */
+const liveKinds = new WeakMap<object, Map<Kind, Kind>>();
+const layouts = new WeakMap<object, Map<string, [string, number][] | null>>();
+/** What the catalog said of the types of fields a module doesn't declare, on one client, apart from `learnedOf`, which every query of the client reads. */
+const fieldTypes = new WeakMap<object, object>();
+
+/** The key a row type's layout is kept under: the oid a result gave its column, a type the database created, else the name its kind carries. */
+const layoutKey = (label: string | undefined, oid: number | undefined): string | undefined => (oid !== undefined && oid >= FIRST_USER_OID ? `#${Math.trunc(oid)}` : label);
+
+/** Reads the live layouts of the row types among `keys` (`layoutKey`) the client has not read yet, in one catalog query (`layouts`). */
+async function liveLayouts(key: object, keys: Iterable<string>, load: Load): Promise<Map<string, [string, number][] | null>> {
+  let read = layouts.get(key);
+  if (!read) layouts.set(key, (read = new Map()));
+  const missing = [...new Set(keys)].filter((k) => !read!.has(k));
+  if (missing.length) {
+    // An oid is its type's, or for an array its element's; a domain over a row type has its base
+    // type's fields; a name the database no longer has, none.
+    const types = missing.map((k) => (k.startsWith("#") ? `('${k}', (select case when e.typcategory = 'A' then e.typelem else e.oid end from pg_catalog.pg_type e where e.oid = ${k.slice(1)}))` : `('${k.replace(/'/g, "''")}', pg_catalog.to_regtype('${k.replace(/'/g, "''")}')::oid)`));
+    const rows = await load(`select n.name, a.attname::text, a.atttypid::int8::text
+from (values ${types.join(", ")}) as n(name, oid)
+join pg_catalog.pg_type t on t.oid = n.oid
+join pg_catalog.pg_attribute a on a.attrelid = coalesce(nullif(t.typrelid, 0), (select b.typrelid from pg_catalog.pg_type b where b.oid = t.typbasetype)) and a.attnum > 0 and not a.attisdropped
+order by n.name, a.attnum`);
+    // Each layout whole, published once: another read that overlapped this one may have published it first.
+    const found = new Map<string, [string, number][]>();
+    for (const [k, name, type] of rows) {
+      const fields = found.get(k!) ?? [];
+      fields.push([name!, Number(type)]);
+      found.set(k!, fields);
+    }
+    for (const k of missing) if (!read.has(k)) read.set(k, found.get(k) ?? null);
+  }
+  return read;
+}
+
+/** The names of the row types `kind` holds, at any depth. */
+function labelsOf(kind: Kind, into: Set<string>): Set<string> {
+  const row = kind.replace(/(?:\[\])+$/, "");
+  if (!isRowKind(row)) return into;
+  const label = rowLabel(row);
+  if (label !== undefined) into.add(label);
+  for (const [, inner] of rowFields(row)) labelsOf(inner, into);
+  return into;
+}
+
+/**
+ * A declared row value's kind, or an array of them, with the fields of each named row type it holds
+ * in the order the live type has them, at any depth, a row the statement builds included: each field
+ * keeps the module's kind of its name. A field the live type has and the module doesn't (one a
+ * migration added) is read by its type, as the catalog reads it, and one the module has and the live
+ * type doesn't is left out; neither is matched to another by a guess.
+ */
+async function liveRowKind(kind: Kind, key: object, load: Load, oid?: number): Promise<Kind> {
+  const suffix = /(?:\[\])*$/.exec(kind)![0];
+  const row = kind.slice(0, kind.length - suffix.length);
+  if (!isRowKind(row)) return kind;
+  const label = rowLabel(row);
+  // In the module's order, a name a row the statement builds repeats included (`select 1 as x, 2 as x`).
+  const entries: (readonly [string, Kind, (string | undefined)?])[] = [];
+  for (const [name, inner, delim] of rowFields(row)) entries.push([name, await liveRowKind(inner, key, load), delim]);
+  const at = layoutKey(label, oid);
+  const live = at === undefined ? undefined : (await liveLayouts(key, [at], load)).get(at);
+  if (!live) return rowKind(label, entries) + suffix;
+  // A live row type's fields have one name each.
+  const declared = new Map(entries.map((e) => [e[0], e] as const));
+  const added = live.filter(([name, type]) => !declared.has(name) && !builtin(type)).map(([, type]) => type);
+  let iso = fieldTypes.get(key);
+  if (!iso) fieldTypes.set(key, (iso = {}));
+  if (added.length) await learn(iso, added, load);
+  const types = learnedOf(iso);
+  return rowKind(label, live.map(([name, type]) => {
+    const own = declared.get(name);
+    if (own) return own;
+    const k = builtin(type) ?? types.get(type) ?? { kind: "text", delim: "," };
+    return [name, k.kind, k.kind.endsWith("[]") && k.delim !== "," ? k.delim : undefined] as const;
+  })) + suffix;
+}
+
+/** The live order of declared row values' fields, which `postgresTypes` carries, so that only an app with a statement that reads a row value bundles the catalog's reading. */
+export const postgresRowOrder = {
+  async liveRowKinds(key: object, kinds: readonly Kind[], load: Load, oids: readonly (number | undefined)[] = []): Promise<Kind[]> {
+    const keys = new Set<string>();
+    // Each row's own layout by the oid its result gave it where it can (`layoutKey`), every other by its name.
+    kinds.forEach((kind, i) => {
+      const top = rowLabel(kind.replace(/(?:\[\])+$/, ""));
+      const own = layoutKey(top, oids[i]);
+      for (const label of labelsOf(kind, new Set())) if (label !== top || own === top) keys.add(label);
+      if (own !== undefined) keys.add(own);
+    });
+    if (keys.size) await liveLayouts(key, keys, load);
+    let cache = liveKinds.get(key);
+    if (!cache) liveKinds.set(key, (cache = new Map()));
+    const out: Kind[] = [];
+    for (let i = 0; i < kinds.length; i++) {
+      const id = `${oids[i] ?? ""} ${kinds[i]}`;
+      let k = cache.get(id);
+      if (k === undefined) cache.set(id, (k = keys.size ? await liveRowKind(kinds[i]!, key, load, oids[i]) : kinds[i]!));
+      out.push(k);
+    }
+    return out;
+  },
+};
+
+/** Each declared row value's kind among `kinds` with its fields in the live order (`postgresRowOrder`), and every other kind as it is. */
+async function liveKindsOf(kinds: readonly (Kind | undefined)[], key: object, load: Load, oids: readonly (number | undefined)[] = []): Promise<(Kind | undefined)[]> {
+  const at = kinds.flatMap((k, i) => (k !== undefined && isRowKind(k) ? [i] : []));
+  if (!at.length) return [...kinds];
+  const live = await postgresTypesFor(kinds[at[0]!]!).liveRowKinds(key, at.map((i) => kinds[i]!), load, at.map((i) => oids[i]));
+  const out = [...kinds];
+  at.forEach((i, n) => (out[i] = live[n]));
+  return out;
 }
 
 /**
@@ -361,7 +483,9 @@ async function pgFamily(key: object, run: (types: object) => Promise<PgResult>, 
         })
       : columns && lastOfEach(columns).filter(([, kind]) => byModule(kind));
     if (moduleColumns?.length) {
-      const decoders = moduleColumns.map(([name, kind, delim]) => [name, textDecoder(kind, delim)] as const);
+      // A row value's named row types in their live order (`liveKindsOf`).
+      const kinds = rows.length ? await liveKindsOf(moduleColumns.map(([, kind]) => kind), key, load) : [];
+      const decoders = moduleColumns.map(([name, kind, delim], i) => [name, textDecoder(kinds[i] ?? kind, delim)] as const);
       for (const row of rows) {
         for (const [name, decode] of decoders) {
           const v = row[name];

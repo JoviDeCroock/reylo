@@ -211,10 +211,13 @@ test("postgres: after a migration adds a column under select *, a created type t
 
 test("postgres: a table whose columns are in another order than the build's is read by name, and teaches no other query a kind, on pg, pg-promise, postgres.js and PGlite", { skip: pgLive, timeout: 60_000 }, async () => {
   const kinds = `create type account_type as enum ('user', 'organization')`;
-  const built = `${kinds}; create table accounts (id int primary key, github_id bigint, account_type account_type not null); insert into accounts values (1, 42, 'organization'); create table tagged (id int primary key, tags account_type[]); insert into tagged values (1, '{user}')`;
+  // Row values, whose text names no field: a table's two text columns, a type's fields, and a type a field was added to.
+  const rowsBuilt = `create table people (id int primary key, email text, name text); insert into people values (1, 'ada@example.com', 'Ada'); create type pair as (n bigint, label text); create table boxes (id int primary key, p pair); insert into boxes values (1, row(42, 'x')); create type wide as (a int); create table wides (id int primary key, w wide); insert into wides values (1, row(1))`;
+  const rowsRunning = `create table people (id int primary key, name text, email text); insert into people values (1, 'Ada', 'ada@example.com'); create type pair as (label text, n bigint); create table boxes (id int primary key, p pair); insert into boxes values (1, row('x', 42)); create type wide as (a int, b account_type[]); create table wides (id int primary key, w wide); insert into wides values (1, row(1, '{user}')); create schema other; create table other.people (id int primary key, email text, name text); insert into other.people values (1, 'grace@example.com', 'Grace')`;
+  const built = `${kinds}; create table accounts (id int primary key, github_id bigint, account_type account_type not null); insert into accounts values (1, 42, 'organization'); create table tagged (id int primary key, tags account_type[]); insert into tagged values (1, '{user}'); ${rowsBuilt}`;
   // The same table, its two last columns made in the other order, as a database built otherwise than the migrations can be;
   // and beside a declared enum array, an added column of the same type, which no declaration speaks for.
-  const running = `${kinds}; create table accounts (id int primary key, account_type account_type not null, github_id bigint); insert into accounts values (1, 'organization', 42); create table tagged (id int primary key, tags account_type[], more account_type[]); insert into tagged values (1, '{user}', '{organization}')`;
+  const running = `${kinds}; create table accounts (id int primary key, account_type account_type not null, github_id bigint); insert into accounts values (1, 'organization', 42); create table tagged (id int primary key, tags account_type[], more account_type[]); insert into tagged values (1, '{user}', '{organization}'); ${rowsRunning}`;
   const own = await postgresDatabase("reylo_order_built", built);
   const other = await postgresDatabase("reylo_order_running", running);
   const root = mkdtempSync(join(tmpdir(), "reylo-order-"));
@@ -229,6 +232,13 @@ test("postgres: a table whose columns are in another order than the build's is r
   const star = await build("star", "select * from accounts where id = :id");
   const listed = await build("listed", "select account_type, id from accounts where id = :id");
   const tagged = await build("tagged", "select * from tagged");
+  const person = await build("person", "select p from people p");
+  const everyone = await build("everyone", "select array_agg(p order by p.id) as everyone from people p");
+  const boxes = await build("boxes", "select * from boxes");
+  const box = await build("box", "select b from boxes b");
+  const wides = await build("wides", "select w from wides");
+  const nested = await build("nested", "select s from (select p from people p) s");
+  const repeated = await build("repeated", "select s from (select 1 as x, 2 as x, p from people p) s");
   const pg = driver("pg");
   const postgres = driver("postgres");
   const { PGlite } = driver("@electric-sql/pglite");
@@ -250,7 +260,37 @@ test("postgres: a table whose columns are in another order than the build's is r
       assert.deepEqual(await star.run(db, { id: 1 }), { id: 1, account_type: "organization", github_id: 42n });
       // The declared column by its kind and the added one as its text, on every run: a kind the module declares is never kept by type.
       for (let run = 0; run < 2; run++) assert.deepEqual(await tagged.run(db), [{ id: 1, tags: ["user"], more: "{organization}" }]);
+      // A row value's fields by the live type's order, nested and in arrays, and a type whose fields changed by its type.
+      for (let run = 0; run < 2; run++) {
+        assert.deepEqual(await person.run(db), [{ p: { id: 1, email: "ada@example.com", name: "Ada" } }]);
+        assert.deepEqual(await everyone.run(db), { everyone: [{ id: 1, email: "ada@example.com", name: "Ada" }] });
+        assert.deepEqual(await boxes.run(db), [{ id: 1, p: { n: 42n, label: "x" } }]);
+        assert.deepEqual(await box.run(db), [{ b: { id: 1, p: { n: 42n, label: "x" } } }]);
+        assert.deepEqual(await nested.run(db), [{ s: { p: { id: 1, email: "ada@example.com", name: "Ada" } } }]);
+        // The field a migration added is read by its type, and what the catalog said of it teaches no other query a kind.
+        assert.deepEqual(await wides.run(db), [{ w: { a: 1, b: ["user"] } }]);
+        assert.deepEqual(await tagged.run(db), [{ id: 1, tags: ["user"], more: "{organization}" }]);
+      }
     }
+    // A client whose search_path finds another schema's table of the name, in the built order: read by the type the result names.
+    const elsewhere = new pg.Client({ connectionString: other.url, options: "-c search_path=other,public" });
+    await elsewhere.connect();
+    try {
+      assert.deepEqual(await person.run(elsewhere), [{ p: { id: 1, email: "grace@example.com", name: "Grace" } }]);
+    } finally {
+      await elsewhere.end();
+    }
+    // Two first reads at once on a fresh pool, each publishing a whole layout.
+    const fresh = new pg.Pool({ connectionString: other.url, max: 2 });
+    try {
+      await Promise.all([person.run(fresh), nested.run(fresh)]);
+      assert.deepEqual(await person.run(fresh), [{ p: { id: 1, email: "ada@example.com", name: "Ada" } }]);
+      assert.deepEqual(await nested.run(fresh), [{ s: { p: { id: 1, email: "ada@example.com", name: "Ada" } } }]);
+    } finally {
+      await fresh.end();
+    }
+    // A name a row the statement builds repeats keeps every field in its place.
+    assert.deepEqual(await repeated.run(client), [{ s: { x: 2, p: { id: 1, email: "ada@example.com", name: "Ada" } } }]);
     // A transaction of postgres.js 3, which keeps no options and so no renaming, names its columns all the same.
     assert.deepEqual(await js3.begin((tx: unknown) => star.run(tx, { id: 1 })), { id: 1, account_type: "organization", github_id: 42n });
     assert.deepEqual(await js.begin((tx: unknown) => star.run(tx, { id: 1 })), { id: 1, account_type: "organization", github_id: 42n });
