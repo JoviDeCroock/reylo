@@ -8,6 +8,9 @@ cd "$(dirname "$0")"
 reylo="${REYLO_ENGINE_PATH:-../../target/release/reylo}"
 reylo="$(cd "$(dirname "$reylo")" && pwd)/$(basename "$reylo")"
 case "$DATABASE_URL" in *.dsql.*.on.aws*) ;; *) echo "DATABASE_URL names no Aurora DSQL endpoint" >&2; exit 2 ;; esac
+# The development commands it checks (migrate dev, db push) refuse to run where CI is set, and the
+# cluster is a throwaway one, so CI is unset for the whole run.
+unset CI
 here="$PWD"
 work=""
 kept=""
