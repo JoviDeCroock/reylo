@@ -886,6 +886,13 @@ It's the same deploy the command line runs, built to WebAssembly for Node, Bun a
 
 Reylo's Vite, Rollup, Rolldown and esbuild plugins bundle your migrations when you pass a connection to `migrate`. Next.js's `withReylo` does too, along with `rule()` from `reylo/webpack` on webpack and Rspack. Calling `migrate()` or `migrate({ url })` always reads `reylo/` or [`dir`](/docs/configuration#dir) at run time. So do unbundled setups and configs that keep `reylo` external: ship that directory and start from the project root. This applies to Postgres, MySQL and SQLite alike.
 
+Calling `migrate()` or `migrate({ url })` runs the `reylo` CLI, so keep `reylo` and its `@reylosql/engine-<platform>` package installed beside your bundle. Set `REYLO_CONFIG` or `REYLO_ENGINE_PATH` to locate the project file or `reylo` executable elsewhere:
+
+```sh
+REYLO_CONFIG=/srv/app/.reylo.yaml       # the project file; dir is relative to it
+REYLO_ENGINE_PATH=/opt/reylo/bin/reylo  # the reylo executable, instead of the platform package
+```
+
 <Rust>
 In Rust, `.run()` returns the same names, or an error with the deploy's problems. Its `.applied()` lists the migrations that ran before one failed. The macro compiles your migrations into the crate, so the app runs the migrations it was built with. To check the database without changing it, call `.status()`:
 
