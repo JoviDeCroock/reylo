@@ -430,6 +430,33 @@ pub fn takes_null(column: &Named) -> bool {
     matches!(plain(column).name.as_str(), "Nullable" | "Variant" | "Dynamic")
 }
 
+/// `t` with NULL among its values: `Nullable(t)`, inside a `LowCardinality` where `t` is one.
+/// `None` where `t` holds NULL already, or where no `Nullable` may hold it: an array, a map, a
+/// tuple and the geometric types that are sugar for them, a variant, a JSON value, an aggregate's
+/// state.
+pub fn or_null(t: &Named) -> Option<Named> {
+    if takes_null(t) {
+        return None;
+    }
+    let wrap = |name: &str, inner: Named| Named { name: name.into(), args: vec![Arg::Type(inner)] };
+    match (t.name.as_str(), t.args.as_slice()) {
+        ("LowCardinality", [Arg::Type(inner)]) => Some(wrap("LowCardinality", or_null(inner)?)),
+        ("Array" | "Map" | "Tuple" | "Nested" | "Point" | "Ring" | "LineString" | "MultiLineString" | "Polygon" | "MultiPolygon" | "Geometry" | "Variant" | "Dynamic" | "JSON" | "Object" | "AggregateFunction" | "SimpleAggregateFunction" | "LowCardinality" | "Nullable", _) => None,
+        _ => Some(wrap("Nullable", t.clone())),
+    }
+}
+
+/// `t` without the `Nullable` it is, inside a `LowCardinality` or not: the type a column typed `t`
+/// comes back as where what the type check read as NULL is a value ([`or_null`]). `None` where `t`
+/// is no `Nullable`.
+pub fn without_null(t: &Named) -> Option<Named> {
+    match (t.name.as_str(), t.args.as_slice()) {
+        ("Nullable", [Arg::Type(inner)]) => Some(inner.clone()),
+        ("LowCardinality", [Arg::Type(inner)]) => Some(Named { name: "LowCardinality".into(), args: vec![Arg::Type(without_null(inner)?)] }),
+        _ => None,
+    }
+}
+
 /// The type of `t`'s values that are no NULL, where it has NULL.
 pub fn never_null(t: &Named) -> Option<Named> {
     let t = plain(t);
@@ -948,5 +975,15 @@ mod tests {
         assert!(parse("Decimal(9, 2)").unwrap().is_number());
         assert!(!parse("String").unwrap().is_number());
         assert!(!parse("Array(UInt8)").unwrap().is_number());
+    }
+
+    #[test]
+    fn a_type_takes_null_inside_a_nullable_where_one_may_hold_it() {
+        let or = |t: &str| or_null(&parse(t).unwrap()).map(|t| t.to_string());
+        let without = |t: &str| without_null(&parse(t).unwrap()).map(|t| t.to_string());
+        assert_eq!(or("String").as_deref(), Some("Nullable(String)"));
+        assert_eq!(or("LowCardinality(String)").as_deref(), Some("LowCardinality(Nullable(String))"));
+        assert_eq!((or("Nullable(UInt8)"), or("Array(UInt8)"), or("Tuple(UInt8)"), or("Point"), or("Map(String, UInt8)"), or("Dynamic")), (None, None, None, None, None, None));
+        assert_eq!((without("Nullable(String)").as_deref(), without("LowCardinality(Nullable(String))").as_deref(), without("String")), (Some("String"), Some("LowCardinality(String)"), None));
     }
 }

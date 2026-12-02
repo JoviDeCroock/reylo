@@ -16,3 +16,7 @@ create table ut_log (id int8, v text);
 insert into ut values (1, 'a');
 create rule ru as on update to ut do instead insert into ut_log select new.id, new.v from generate_series(1, 3) returning ut_log.*;
 create table plain (id int8 primary key, v text);
+-- A key beside a NOT NULL column: a run that gives `v` a value in place of its NULL keeps `id`'s,
+-- which a seeded row may already hold, and is refused on the key, past the NOT NULL a write tests
+-- first.
+create table pair (id int8 primary key, v text not null);

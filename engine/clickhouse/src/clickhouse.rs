@@ -856,6 +856,25 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     } else {
         (Cardinality::Many, Some("ClickHouse enforces no unique key, so only a LIMIT of 1 or an aggregate with no GROUP BY bounds a result"))
     };
+    // A scalar subquery the server ran as it described the statement and folded in as a constant
+    // gives what it computes the type of the answer it found: `String` where it found a row, and
+    // `Nullable(String)` where it found none ([`crate::tree::folded`]). Such a column is typed as
+    // a subquery that finds no row types it, and marked, so the run time takes it back without the
+    // `Nullable` too ([`types::without_null`]).
+    let mut columns = columns;
+    if let Some(folded) = crate::tree::folded(&lines).filter(|folded| folded.len() == columns.len()) {
+        for (column, _) in columns.iter_mut().zip(folded).filter(|(_, folded)| *folded) {
+            let Some(described) = column.described.as_deref().and_then(types::parse) else { continue };
+            match types::or_null(&described) {
+                Some(ty) => match types::slot(&ty) {
+                    Ok(slot) => *column = Column { described: Some(ty.to_string()), folded: true, ..Column::new(column.name.clone(), slot.ty, slot.nullable) },
+                    Err(_) => continue,
+                },
+                None if types::without_null(&described).is_some() => column.folded = true,
+                None => {}
+            }
+        }
+    }
     typed.columns = columns;
     typed.cardinality = cardinality;
     typed.cardinality_reason = reason.map(String::from);

@@ -190,12 +190,17 @@ pub struct Column {
     /// a type the analysis read. The format's field leaves it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub described: Option<String>,
+    /// Whether `described` is a `Nullable` the server gave a scalar subquery's answer it found no row
+    /// for, which a result where the subquery finds one carries without the `Nullable`: the run time
+    /// takes that type too, and only for such a column.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub folded: bool,
 }
 
 impl Column {
     /// A column of `ty`, with nothing else known of it.
     pub fn new(name: impl Into<String>, ty: Type, nullable: bool) -> Column {
-        Column { name: name.into(), ty, nullable, comment: None, delimiter: None, described: None }
+        Column { name: name.into(), ty, nullable, comment: None, delimiter: None, described: None, folded: false }
     }
 
     /// The column as the format writes it: a field of the result's record.

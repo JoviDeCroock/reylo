@@ -108,10 +108,14 @@ fn first_word(sql: &str) -> String {
 
 /// A case's two databases, made anew: the one its `setup.sql` seeds, then the one that holds its
 /// tables and no row. Their names, and a client of each.
+/// The two databases a case runs in: the one `setup.sql` fills, and the one it leaves empty.
+fn databases(case: &Path) -> [String; 2] {
+    let db = crate::case_database(case);
+    [db.clone(), format!("{db}_empty")]
+}
+
 fn build(case: &Path, server: &Server) -> Result<([String; 2], Vec<Http>), String> {
-    let name: String = case.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let db = format!("reylo_oracle_{}", name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect::<String>());
-    let empty = format!("{db}_empty");
+    let [db, empty] = databases(case);
     let setup = fs::read_to_string(case.join("setup.sql")).map_err(|e| e.to_string())?;
     let mut states = Vec::new();
     for (database, seeded) in [(&db, true), (&empty, false)] {
@@ -175,6 +179,48 @@ pub fn run(case: &Path, server: &mut Server, keep: bool, timeout_ms: u64, given:
     }
     let unchecked = crate::seeded(case, lines.len(), report)?;
     Ok((lines, unchecked))
+}
+
+/// A generated case: as [`run`], but a statement the database refuses, or the engine cannot
+/// analyze, is set aside rather than failing the case ([`crate::generate::Checked`]).
+pub(crate) fn generated(case: &Path, server: &mut Server, statements: &[(String, String)], timeout_ms: u64) -> Result<crate::generate::Checked, String> {
+    // A setup the server refused leaves its databases, which no later case's names reuse.
+    let (databases, states) = match build(case, server) {
+        Ok(built) => built,
+        Err(e) => {
+            for database in databases(case) {
+                let _ = exec(&server.admin, &format!("DROP DATABASE IF EXISTS {database}"));
+            }
+            return Err(e);
+        }
+    };
+    let mut checked = crate::generate::Checked::default();
+    for (file, sql) in statements {
+        let analysis = answers::analyze(&states[0], sql, &mut AnswerCache::default()).map_err(|e| e.to_string()).and_then(|a| serde_json::to_value(&a).map_err(|e| e.to_string()));
+        checked.add(file, sql, analysis);
+    }
+    let report = check(&states, &checked.analyzed, &HashMap::new(), timeout_ms);
+    checked.absorb(report);
+    for database in &databases {
+        let _ = exec(&server.admin, &format!("DROP DATABASE IF EXISTS {database}"));
+    }
+    Ok(checked)
+}
+
+/// The first row of each query on the case's seeded database, each value as its JSON text: what a
+/// generated statement read where it failed.
+pub(crate) fn first_rows(case: &Path, server: &mut Server, queries: &[String]) -> Result<Vec<Result<Option<Vec<String>>, String>>, String> {
+    let (databases, states) = build(case, server)?;
+    let out = queries.iter().map(|q| ask(&states[0], q, &[]).map(|(_, rows)| rows.first().map(|row| row.iter().map(|v| v.to_string()).collect()))).collect();
+    for database in &databases {
+        let _ = exec(&server.admin, &format!("DROP DATABASE IF EXISTS {database}"));
+    }
+    Ok(out)
+}
+
+/// Each row of a query on the server, each value as its JSON text: the NULL sweep's catalog.
+pub(crate) fn rows(server: &Server, sql: &str) -> Result<Vec<Vec<String>>, String> {
+    ask(&server.admin, sql, &[]).map(|(_, rows)| rows.into_iter().map(|row| row.into_iter().map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string())).collect()).collect())
 }
 
 /// The name the server gives an error at the end of its message, `(UNKNOWN_IDENTIFIER)`, and
@@ -512,6 +558,7 @@ fn check(states: &[Http], analyzed: &[(String, String, Value)], reads: &HashMap<
                     }
                 };
                 tally.ran += 1;
+                tally.ran_empty += usize::from(state == 1);
                 if writes {
                     // A statement typed as returning nothing returns no column and no row.
                     if !returned.is_empty() || !rows.is_empty() {
@@ -537,8 +584,11 @@ fn check(states: &[Http], analyzed: &[(String, String, Value)], reads: &HashMap<
                     if column["name"].as_str() != Some(name.as_str()) && analysis["value"].as_bool() != Some(true) {
                         problems.push(format!("{file}: column {name} is typed as {} (with {})", column["name"], shown()));
                     }
+                    // A column computed from a scalar subquery comes back without the `Nullable`
+                    // where the subquery finds a row, and the analysis marks it so.
+                    let loose = (column["folded"].as_bool() == Some(true)).then(|| types::parse(described).and_then(|d| types::without_null(&d)).map(|d| d.to_string())).flatten();
                     match &came {
-                        Some(came) if came.to_string() == described => {}
+                        Some(came) if came.to_string() == described || loose.as_deref() == Some(came.to_string().as_str()) => {}
                         _ => problems.push(format!("{file}: column {name} came back as a {ty}, typed {described} (with {})", shown())),
                     }
                     named.push(came);

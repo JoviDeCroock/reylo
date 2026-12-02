@@ -252,6 +252,25 @@ export function canonical(name: string): string {
   return parsed === undefined ? name.trim() : typeName(parsed);
 }
 
+/**
+ * Whether a result's column that came back as `came` is one the type check read as `described`:
+ * the same type, or, where the column is `folded`, the same without the `Nullable` it read, inside
+ * a `LowCardinality` or not, since a scalar subquery's answer gave it the `Nullable` and the
+ * subquery may find a row (engine/clickhouse/src/tree.rs, `folded`).
+ */
+export function sameColumnType(described: string, came: string, folded = false): boolean {
+  const read = parseType(described);
+  const without = (t: Named): Named | undefined => {
+    const inner = t.args.length === 1 && "type" in t.args[0]! ? t.args[0].type : undefined;
+    if (inner === undefined) return undefined;
+    if (t.name === "Nullable") return inner;
+    const bare = t.name === "LowCardinality" ? without(inner) : undefined;
+    return bare === undefined ? undefined : { name: "LowCardinality", args: [{ type: bare }] };
+  };
+  const loose = read === undefined || !folded ? undefined : without(read);
+  return canonical(described) === canonical(came) || (loose !== undefined && typeName(loose) === canonical(came));
+}
+
 /** What the geometric types are sugar for, each by its name. */
 const GEOMETRY: Readonly<Record<string, string>> = {
   Point: "Tuple(Float64, Float64)",

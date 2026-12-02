@@ -186,7 +186,7 @@ ClickHouse doesn't make a value `NULL` the way other databases do, and Reylo rea
 
 - **A `LEFT JOIN`'s missing row** holds each column's default value, `0` or `''`, not `NULL`. With the setting `join_use_nulls`, its columns are `Nullable` instead. An array or a map can't be, and stays empty.
 - **An aggregate over no rows**, such as `max(total)`, returns the type's default value. Its `-OrNull` form, `maxOrNull(total)`, returns `NULL`.
-- **A scalar subquery** is `Nullable`, since it can return no row.
+- **A scalar subquery or anything computed from it** is typed nullable, even when ClickHouse describes it as non-nullable.
 
 How a left join's missing row comes back:
 

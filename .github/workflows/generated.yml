@@ -1,0 +1,111 @@
+# .github/workflows/generated.yml
+
+name: generated
+
+# The soundness oracle on statements nobody wrote (oracle/src/generate/): each night a new seed draws
+# small schemas and statements over them on every dialect, runs each through the oracle's checks and
+# shrinks each failure to a case, and the NULL sweep calls every built-in function and operator with
+# each argument NULL or one of a few values. Never on a pull request: what a run draws changes with
+# its seed, so a failure is a finding to fix, not a verdict on the change in front of it. Each
+# failure's line names its seed and case, and a dispatch with that seed draws the run again.
+on:
+  schedule:
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: The seed to draw from, which a failure's line names; the run's own id where empty
+        required: false
+      minutes:
+        description: How long each dialect draws cases
+        required: false
+        default: "60"
+
+permissions:
+  contents: read
+
+jobs:
+  generated:
+    if: ${{ !github.event.repository.private }}
+    name: ${{ matrix.run }}
+    runs-on: ubuntu-24.04
+    # An hour of drawing, the build before it, and the shrinking of the last case's failures after.
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [generate-postgres, generate-mysql, generate-sqlite, generate-libsql, generate-clickhouse, sweep-postgres, sweep-mysql, sweep-sqlite, sweep-libsql, sweep-clickhouse]
+    services:
+      postgres:
+        # No container for a run of another database.
+        image: ${{ endsWith(matrix.run, '-postgres') && 'postgres:18' || '' }}
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          # As the oracle's cluster is made, so that no case turns on the runner's collation.
+          POSTGRES_INITDB_ARGS: -E UTF8 --locale=C
+        ports:
+          - 25432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 60
+      mysql:
+        image: ${{ endsWith(matrix.run, '-mysql') && 'mysql:8.4' || '' }}
+        env:
+          MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
+        ports:
+          - 23306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 --silent"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 60
+      clickhouse:
+        image: ${{ endsWith(matrix.run, '-clickhouse') && 'clickhouse/clickhouse-server:26.8' || '' }}
+        env:
+          CLICKHOUSE_PASSWORD: reylo
+        ports:
+          - 28123:8123
+        options: >-
+          --health-cmd "clickhouse-client --password reylo --query 'SELECT 1'"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 60
+          --ulimit nofile=262144:262144
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: sccache
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: engine/build.sh --prepare
+      # Optimized: a run checks as many statements as it has minutes for, and an unoptimized
+      # oracle spends most of them on its own work.
+      - run: cargo build -q --release -p reylo-oracle
+      - name: Draw, check and shrink
+        env:
+          RUN: ${{ matrix.run }}
+          SEED: ${{ inputs.seed || github.run_id }}
+          MINUTES: ${{ inputs.minutes || '60' }}
+        run: |
+          mode=${RUN%%-*}
+          dialect=${RUN#*-}
+          servers=(--url postgres://postgres@localhost:25432/postgres --mysql-url mysql://root@127.0.0.1:23306 --clickhouse-url http://default:reylo@127.0.0.1:28123)
+          if [ "$mode" = generate ]; then
+            target/release/reylo-oracle --generate "$dialect" "${servers[@]}" --seed "$SEED" --cases 100000 --minutes "$MINUTES" --out "$RUNNER_TEMP/generated"
+          else
+            target/release/reylo-oracle --sweep "$dialect" "${servers[@]}" --seed "$SEED" --minutes "$MINUTES" --out "$RUNNER_TEMP/generated"
+          fi
+      # Each failure shrunk to a case in oracle/cases/'s layout, to copy into the fix's pull request.
+      # A job the timeout stopped keeps what it found too.
+      - if: ${{ !success() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.run }}
+          path: ${{ runner.temp }}/generated
+          if-no-files-found: ignore

@@ -4352,7 +4352,7 @@ fn test_nulls_with(node: &Node) -> Vec<Strict> {
 /// The columns an expression answers NULL for: the column itself, and through a built-in strict
 /// operator ([`POSTGRES_STRICT_OPERATORS`]), a strict function ([`POSTGRES_STRICT`]) or a cast to
 /// a built-in type, every column an operand answers NULL for.
-fn nulls_with(node: &Node) -> Vec<Strict> {
+pub(crate) fn nulls_with(node: &Node) -> Vec<Strict> {
     match node.node.as_ref() {
         Some(NodeEnum::ColumnRef(c)) => {
             let fields: Option<Vec<String>> = c.fields.iter().map(|f| match f.node.as_ref() {

@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url";
 import { Session } from "../src/analyze.ts";
 import { sqlModule } from "../src/loader.ts";
 import { clickhouseErrors, defineQuery } from "../src/index.ts";
-import { canonical, parseType, typeName } from "../src/clickhouse-types.ts";
+import { canonical, parseType, sameColumnType, typeName } from "../src/clickhouse-types.ts";
 import { internals } from "../src/decode-clickhouse.ts";
 import { CLICKHOUSE, DRIVERS, INDEX, MODULE, ROOT, clickhouseDatabase, clickhouseLive, declarations, driver, handWritten, transform } from "./helpers.ts";
 
@@ -203,6 +203,9 @@ test("a ClickHouse type's name reads into its parts and writes back on one line"
   assert.notEqual(canonical("Tuple(a.2 UInt8)"), canonical("Tuple(`a.1` UInt8)"));
   assert.equal(parseType("Array(String"), undefined);
   assert.equal(parseType("UInt64 extra"), undefined);
+  // A column a scalar subquery's answer made nullable may come back without the Nullable; any other comes back as the type check read it.
+  assert.ok(sameColumnType("Nullable(String)", "String", true) && sameColumnType("LowCardinality(Nullable(String))", "LowCardinality(String)", true) && sameColumnType("Decimal(18,4)", "Decimal(18, 4)"));
+  assert.ok(!sameColumnType("Nullable(String)", "String") && !sameColumnType("String", "Nullable(String)", true) && !sameColumnType("Nullable(String)", "LowCardinality(String)", true) && !sameColumnType("Array(Nullable(String))", "Array(String)", true));
 });
 
 test("ClickHouse: every type comes back as its one representation, on the Node client and the web client", { skip: clickhouseLive, timeout: 120_000 }, async () => {
@@ -502,6 +505,23 @@ test("ClickHouse: a result whose types are not the ones the type check read is r
     // A column whose type changed after the build is refused the same way.
     await db.client.command({ query: "ALTER TABLE orders MODIFY COLUMN total Decimal(18, 4)" });
     await assert.rejects(joined.run(db.client, {}), /returned the column "total" as Decimal\(18, 4\) where the type check read Decimal\(18, 2\)/);
+  } finally {
+    await db.drop();
+  }
+});
+
+test("ClickHouse: a column a scalar subquery gives is typed nullable, and comes back with or without the Nullable", { skip: clickhouseLive, timeout: 120_000 }, async () => {
+  const db = await clickhouseDatabase("reylo_clickhouse_scalar", SCHEMA);
+  try {
+    const root = project(db.url);
+    // The server runs the subquery as it describes the statement, and types its answer String over a row and Nullable(String) over none.
+    const sql = "SELECT (SELECT name FROM users ORDER BY id LIMIT 1) AS first, (SELECT max(id) FROM orders) + 1 AS next";
+    const out = await declarations(root, { "first.sql": sql });
+    assert.equal(types(out["first.sql"]!).row, "{ first: string | null; next: bigint | null }");
+    const first = await built(root, "first", sql);
+    assert.deepEqual(await first.run(db.client, {}), [{ first: "ada", next: 11n }]);
+    await db.client.command({ query: "TRUNCATE TABLE users" });
+    assert.deepEqual(await first.run(db.client, {}), [{ first: null, next: 11n }]);
   } finally {
     await db.drop();
   }

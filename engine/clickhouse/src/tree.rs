@@ -521,6 +521,42 @@ impl<'a> Tree<'a> {
         }
     }
 
+    /// Whether what the lines from `from` to `to` compute holds a scalar subquery the server ran
+    /// and folded in as a constant, a `QUERY` under a constant's `EXPRESSION`, or reads a column
+    /// of a subquery whose values do.
+    fn folds(&self, from: usize, to: usize, seen: &mut HashSet<(usize, usize)>) -> bool {
+        (from..to).filter(|&i| !self.names[i]).any(|i| match self.kind(i) {
+            "CONSTANT" => matches!(self.kind(self.unfolded(i)), "QUERY" | "UNION"),
+            "COLUMN" => {
+                let Some((name, ty, source)) = column(self.nodes[i].1) else { return false };
+                let Some(&at) = self.ids.get(source) else { return false };
+                if !matches!(self.kind(at), "QUERY" | "UNION") {
+                    return false;
+                }
+                let columns = self.columns(at).unwrap_or_default();
+                // The column by its name and its type, or by its name where a union's type is another.
+                let own = format!("{name} {ty}");
+                let mut places: Vec<usize> = (0..columns.len()).filter(|&c| columns[c] == own).collect();
+                if places.is_empty() {
+                    places = (0..columns.len()).filter(|&c| columns[c].strip_prefix(name).is_some_and(|rest| rest.starts_with(' '))).collect();
+                }
+                places.into_iter().any(|c| self.folded(at, c, seen))
+            }
+            _ => false,
+        })
+    }
+
+    /// Whether the column numbered `c` of the query at `i` computes from a scalar subquery the
+    /// server folded in ([`Tree::folds`]): in a set operation, the column of any of its queries.
+    fn folded(&self, i: usize, c: usize, seen: &mut HashSet<(usize, usize)>) -> bool {
+        match self.kind(i) {
+            "QUERY" if !seen.insert((i, c)) => false,
+            "QUERY" => self.listed(i, "PROJECTION").and_then(|items| items.get(c).copied()).is_some_and(|item| self.folds(item, self.end(item), seen)),
+            "UNION" => self.listed(i, "QUERIES").is_some_and(|queries| queries.into_iter().any(|query| self.folded(query, c, seen))),
+            _ => false,
+        }
+    }
+
     /// What the column numbered `c` of the query at `i` depends on, added to `flow`: in a set
     /// operation, the column of each of its queries.
     fn produced(&self, i: usize, c: usize, seen: &mut HashSet<(usize, usize)>, flow: &mut Flow) {
@@ -611,6 +647,17 @@ pub fn choices(lines: &[&str]) -> Vec<Option<Vec<Pick>>> {
         tree.picks(item, &mut picks).map(|_| picks)
     };
     tree.listed(0, "PROJECTION").unwrap_or_default().into_iter().map(chosen).collect()
+}
+
+/// Which of a SELECT's columns compute from a scalar subquery the server ran as it built the
+/// tree and folded in as a constant, or read a column of a subquery that does: such a column has
+/// the type of the answer the subquery found, a `Nullable` one where it found no row, so it is
+/// typed by the rows the table held when it was described. `None` where the lines are no query's
+/// tree.
+pub fn folded(lines: &[&str]) -> Option<Vec<bool>> {
+    let tree = Tree::read(lines, &[])?;
+    let count = tree.columns(0)?.len();
+    Some((0..count).map(|c| tree.folded(0, c, &mut HashSet::new())).collect())
 }
 
 /// Which of a SELECT's columns are each a conversion to a type the statement names, a `CAST` at
@@ -1089,6 +1136,23 @@ mod tests {
         let union = format!("UNION id: 0, union_mode: UNION_ALL\n  QUERIES\n    LIST id: 1, nodes: 2\n      QUERY id: 2\n        PROJECTION COLUMNS\n          v UInt8\n        PROJECTION\n          LIST id: 3, nodes: 1\n            FUNCTION id: 4, function_name: CAST, function_type: ordinary, result_type: UInt8\n{0}\n      QUERY id: 5\n        PROJECTION COLUMNS\n          v UInt8\n        PROJECTION\n          LIST id: 6, nodes: 1\n            FUNCTION id: 7, function_name: plus, function_type: ordinary, result_type: UInt8\n{0}", cast(14));
         assert_eq!(read(&union), Some(vec![false]));
         assert_eq!(read(&union.replace("function_name: plus", "function_name: _CAST")), Some(vec![true]));
+        assert_eq!(read("Expression"), None);
+    }
+
+    #[test]
+    fn a_column_is_folded_where_it_computes_from_a_scalar_subquery_the_server_ran() {
+        let read = |tree: &str| folded(&tree.lines().collect::<Vec<_>>());
+        // The subquery's answer is a constant over its QUERY, where a parameter's stand-in is a constant over a function.
+        let (_, scalar, ..) = FLOWS.iter().find(|(name, ..)| *name == "a scalar subquery that holds one").unwrap();
+        assert_eq!(read(scalar), Some(vec![false, true]));
+        let (_, starred, ..) = FLOWS[0];
+        assert_eq!(read(starred), Some(vec![false, false]));
+        // A column read from a subquery that computes from one, and a set operation's where one of its queries does.
+        let answer = |depth: usize| format!("{0}CONSTANT id: 40, constant_value: NULL, constant_value_type: Nullable(UInt64)\n{0}  EXPRESSION\n{0}    QUERY id: 41, is_subquery: 1\n{0}      PROJECTION COLUMNS\n{0}        x UInt64\n{0}      PROJECTION\n{0}        LIST id: 42, nodes: 1\n{0}          COLUMN id: 43, column_name: x, result_type: UInt64, source_id: 44\n{0}      JOIN TREE\n{0}        TABLE id: 44, table_name: app.t", " ".repeat(depth));
+        let through = format!("QUERY id: 0\n  PROJECTION COLUMNS\n    v Nullable(UInt64)\n  PROJECTION\n    LIST id: 1, nodes: 1\n      COLUMN id: 2, column_name: v, result_type: Nullable(UInt64), source_id: 3\n  JOIN TREE\n    QUERY id: 3, is_subquery: 1\n      PROJECTION COLUMNS\n        v Nullable(UInt64)\n      PROJECTION\n        LIST id: 4, nodes: 1\n{}", answer(10));
+        assert_eq!(read(&through), Some(vec![true]));
+        let union = format!("UNION id: 0, union_mode: UNION_ALL\n  QUERIES\n    LIST id: 1, nodes: 2\n      QUERY id: 2\n        PROJECTION COLUMNS\n          v UInt64\n        PROJECTION\n          LIST id: 3, nodes: 1\n            CONSTANT id: 4, constant_value: UInt64_1, constant_value_type: UInt64\n      QUERY id: 5\n        PROJECTION COLUMNS\n          v Nullable(UInt64)\n        PROJECTION\n          LIST id: 6, nodes: 1\n{}", answer(12));
+        assert_eq!(read(&union), Some(vec![true]));
         assert_eq!(read("Expression"), None);
     }
 

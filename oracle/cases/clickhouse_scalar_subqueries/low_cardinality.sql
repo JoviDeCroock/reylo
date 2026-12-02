@@ -1,0 +1,1 @@
+SELECT (SELECT tag FROM named ORDER BY id LIMIT 1) AS t

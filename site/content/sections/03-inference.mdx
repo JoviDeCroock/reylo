@@ -248,7 +248,15 @@ Postgres types a parameter from its context. A bare `select :x` is a `string`, a
 </Dialect>
 <Dialect value="MySQL">
 
-MySQL types every parameter. One with no context, such as a bare `select :x`, is a `string`.
+A bare `select :x` is a `string`. Beside a bare `NULL`, like `greatest(null, :x)` or `coalesce(:x, null, 1)`, MySQL types `:x` as a binary string. So the same query returns bytes on one driver and text on another.
+
+Reylo reports an error there, even with `allow_untyped_params: true`. Write MySQL's own `cast()` instead of `:x::text`, which compiles to a bare placeholder:
+
+```sql
+select greatest(null, cast(:x as char))
+```
+
+Use `cast(:x as binary)` or `:x::binary` when the parameter should be bytes.
 
 </Dialect>
 <Dialect value="SQLite">

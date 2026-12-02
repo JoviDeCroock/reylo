@@ -156,7 +156,17 @@ macro_rules! refuses_null_query { ($enforced:literal) => { concat!(
         JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) a.atttypid AND t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" \
       WHERE c.oid OPERATOR(pg_catalog.=) ANY (SELECT r.oid FROM rels r) \
       UNION SELECT d.attrelid, d.attnum, t.oid FROM domains d JOIN pg_catalog.pg_type b ON b.oid OPERATOR(pg_catalog.=) d.oid \
-        JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) b.typbasetype AND t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\") \
+        JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) b.typbasetype AND t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\"), \
+    tree(root, rel) AS (SELECT r.oid, r.oid FROM rels r UNION SELECT t.root, i.inhrelid FROM tree t JOIN pg_catalog.pg_inherits i ON i.inhparent OPERATOR(pg_catalog.=) t.rel), \
+    generated(root, expressions) AS MATERIALIZED (SELECT r.oid, ARRAY(SELECT DISTINCT pg_catalog.pg_get_expr(e.adbin, e.adrelid, true) FROM tree t \
+        JOIN pg_catalog.pg_class f ON f.oid OPERATOR(pg_catalog.=) t.rel AND f.relkind OPERATOR(pg_catalog.<>) ALL ('{f,p}'::pg_catalog.\"char\"[]) \
+        JOIN pg_catalog.pg_attribute d ON d.attrelid OPERATOR(pg_catalog.=) t.rel AND d.attnum OPERATOR(pg_catalog.>) 0 AND NOT d.attisdropped \
+          AND d.attgenerated OPERATOR(pg_catalog.<>) ''::pg_catalog.\"char\" \
+        JOIN pg_catalog.pg_attrdef e ON e.adrelid OPERATOR(pg_catalog.=) d.attrelid AND e.adnum OPERATOR(pg_catalog.=) d.attnum \
+        WHERE t.root OPERATOR(pg_catalog.=) r.oid AND (d.attnotnull OR EXISTS (WITH RECURSIVE types(oid) AS (SELECT d.atttypid \
+          UNION SELECT b.typbasetype FROM types y JOIN pg_catalog.pg_type b ON b.oid OPERATOR(pg_catalog.=) y.oid AND b.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\") \
+          SELECT 1 FROM types y JOIN pg_catalog.pg_type o ON o.oid OPERATOR(pg_catalog.=) y.oid WHERE o.typnotnull))) \
+      FROM (SELECT DISTINCT r.oid FROM rels r) r) \
     SELECT r.name, a.attnum::pg_catalog.int4, a.attname::pg_catalog.text, \
       a.attnotnull OR c.relkind OPERATOR(pg_catalog.=) ANY ('{v,m}'::pg_catalog.\"char\"[]) OR EXISTS (SELECT 1 FROM domains d JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) d.oid \
         WHERE d.attrelid OPERATOR(pg_catalog.=) a.attrelid AND d.attnum OPERATOR(pg_catalog.=) a.attnum AND t.typnotnull), \
@@ -168,7 +178,10 @@ macro_rules! refuses_null_query { ($enforced:literal) => { concat!(
       ARRAY(SELECT pg_catalog.pg_get_expr(k.conbin, '0'::pg_catalog.oid, true) FROM domains d \
         JOIN pg_catalog.pg_constraint k ON k.contypid OPERATOR(pg_catalog.=) d.oid AND k.contype OPERATOR(pg_catalog.=) 'c'::pg_catalog.\"char\" \
         WHERE d.attrelid OPERATOR(pg_catalog.=) a.attrelid AND d.attnum OPERATOR(pg_catalog.=) a.attnum), \
-      c.relkind OPERATOR(pg_catalog.=) ANY ('{v,m}'::pg_catalog.\"char\"[]) \
+      c.relkind OPERATOR(pg_catalog.=) ANY ('{v,m}'::pg_catalog.\"char\"[]), \
+      CASE WHEN NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute m WHERE m.attrelid OPERATOR(pg_catalog.=) c.oid AND m.attnum OPERATOR(pg_catalog.>) 0 \
+          AND m.attnum OPERATOR(pg_catalog.<) a.attnum AND NOT m.attisdropped) \
+        THEN (SELECT g.expressions FROM generated g WHERE g.root OPERATOR(pg_catalog.=) c.oid) END \
     FROM rels r JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) r.oid \
       JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) c.oid AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped"
 ) } }
@@ -176,9 +189,17 @@ macro_rules! refuses_null_query { ($enforced:literal) => { concat!(
 /// ([`Engine::nullable_params`]): `(relation, attnum, column, whether its NOT NULL or a domain of
 /// its type's declared NOT NULL refuses it, or the relation is a view, whose columns say nothing
 /// of what the table or the rule or trigger behind it takes, the enforced CHECKs of the table that
-/// read the column, the CHECKs of every domain of its type, and whether the relation is a view)`,
-/// each CHECK as the server prints it. A CHECK refuses null where it tests the column `IS NOT NULL`
-/// among its conjuncts ([`refuses_null`]); a NOT VALID one still checks every row written. A
+/// read the column, the CHECKs of every domain of its type, whether the relation is a view, and the
+/// expressions of the NOT NULL generated columns of every relation a write to it may put a row in,
+/// on the relation's first column's row alone)`, each CHECK and expression as the server prints it.
+/// A CHECK refuses null where it tests the column `IS NOT NULL` among its conjuncts
+/// ([`refuses_null`]); a NOT VALID one still checks every row written. A NOT NULL generated column
+/// refuses null in the columns its expression is NULL for wherever they are ([`refused_by_generated`]),
+/// read from every relation a write to the relation may put a row in: the relation and each of its
+/// partitions and children, as each one computes its columns, since a partition may compute one by
+/// another expression than its parent's (`x + 1` under a parent's `coalesce(x, 0)`) and a child may
+/// add a generated column of its own, but neither a partitioned table, which holds no row, nor a
+/// foreign table, which enforces no NOT NULL. A
 /// foreign table's CHECKs check nothing, and are left out, and so is a CHECK `NOT ENFORCED`, which
 /// `conenforced` says (PostgreSQL 18; before it every CHECK is enforced, and the column does not
 /// exist, so [`REFUSES_NULL_QUERY_BEFORE_18`] reads none). `$1` is `text[]` of relation names as the
@@ -1125,7 +1146,7 @@ impl<'a> Engine<'a> {
             };
             let comment = comments.columns.get(position).cloned().flatten();
             let delimiter = registry.delimiter(col.type_oid);
-            columns.push(Column { name: col.name.clone(), ty, nullable, comment, delimiter, described: None });
+            columns.push(Column { name: col.name.clone(), ty, nullable, comment, delimiter, described: None, folded: false });
         }
         let params = lexed
             .params
@@ -1493,12 +1514,16 @@ impl<'a> Engine<'a> {
         // server's version, which `trust` holds.
         let refusing = trust.as_ref().and_then(|trust| by_relation(self.host, refusals_query(trust), &written));
         let prefetched = self.prefetch(relations);
-        let (refusing, (), _) = (refusing?, prefetched?, trust?);
+        let (refusing, (), trust) = (refusing?, prefetched?, trust?);
         // Per relation, by attribute: whether the column refuses null.
         let mut refuses: HashMap<(String, i32), bool> = HashMap::new();
         // A view's column may refuse null, by its table or a rule or trigger behind it, but need
         // not: a parameter cast to `nullable(…)` is the caller's word that it may be null there.
         let mut views: HashSet<String> = HashSet::new();
+        // Per relation, each column's attribute by name, and the expressions of the NOT NULL
+        // generated columns of the relation and of each partition and child of it.
+        let mut attnums: HashMap<(String, String), i32> = HashMap::new();
+        let mut generated: HashMap<String, HashSet<String>> = HashMap::new();
         for row in refusing.unwrap_or_default() {
             let (Some(relation), Some(attnum), Some(column), Some(not_null)) = (row.first().and_then(as_str), row.get(1).and_then(as_u32), row.get(2).and_then(as_str), row.get(3).and_then(as_bool)) else { continue };
             if row.get(6).and_then(as_bool) == Some(true) {
@@ -1507,6 +1532,15 @@ impl<'a> Engine<'a> {
             let checked = row.get(4).and_then(as_strings).unwrap_or_default().iter().any(|check| refuses_null(check, column));
             let domain = row.get(5).and_then(as_strings).unwrap_or_default().iter().any(|check| refuses_null(check, "value"));
             refuses.insert((relation.to_string(), attnum as i32), not_null || checked || domain);
+            attnums.insert((relation.to_string(), column.to_string()), attnum as i32);
+            generated.entry(relation.to_string()).or_default().extend(row.get(7).and_then(as_strings).unwrap_or_default().iter().map(|e| e.to_string()));
+        }
+        for (relation, expressions) in &generated {
+            for column in refused_by_generated(expressions, &trust) {
+                if let Some(&attnum) = attnums.get(&(relation.clone(), column)) {
+                    refuses.insert((relation.clone(), attnum), true);
+                }
+            }
         }
         let columns = self.columns_by_name.borrow();
         // The column `column` of `relation` names, and whether it refuses null; a column the
@@ -3656,6 +3690,30 @@ fn refuses_null(text: &str, column: &str) -> bool {
         }
     }
     target.val.as_deref().is_some_and(|v| conjunct(v, column))
+}
+
+/// The columns NOT NULL generated columns refuse null in, of their expressions: those an
+/// expression is NULL for wherever they are NULL ([`infer::nulls_with`]). A column it reads
+/// otherwise, as through `coalesce`, may be NULL, and so may one whose claim rests on a call a
+/// user's operator or function may stand in for ([`Trust::call_checked`]). No generated column
+/// reads another, which the server refuses, so none is followed through one.
+fn refused_by_generated(expressions: &HashSet<String>, trust: &Trust) -> HashSet<String> {
+    use syntax::postgres::protobuf::node::Node as N;
+    let strict = |expression: &str| -> Vec<String> {
+        let Ok(parsed) = crate::stack::parse(&format!("SELECT {expression}")) else { return Vec::new() };
+        let Some(N::SelectStmt(select)) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|s| s.node.as_ref()) else { return Vec::new() };
+        let Some(N::ResTarget(target)) = select.target_list.first().and_then(|t| t.node.as_ref()) else { return Vec::new() };
+        let Some(value) = target.val.as_deref() else { return Vec::new() };
+        infer::nulls_with(value)
+            .into_iter()
+            .filter(|s| !s.calls.iter().any(|c| trust.call_checked(c)) && !(trust.null_equals && s.calls.iter().any(infer::StrictCall::null_equality)))
+            .filter_map(|s| match s.column.as_slice() {
+                [column] => Some(column.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    expressions.iter().flat_map(|expression| strict(expression)).collect()
 }
 
 /// Whether a CHECK on array column `column` (`VALUE` in a domain's) keeps every element non-null:

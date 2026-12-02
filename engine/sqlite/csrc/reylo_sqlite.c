@@ -774,14 +774,80 @@ static int refusesNull(Expr *p, Table *pTab, int iCol){
   if( x->op==TK_ID ) return sqlite3StrICmp(x->u.zToken, pTab->aCol[iCol].zCnName)==0;
   return 0;
 }
-static int checkedNotNull(Table *pTab, int iCol){
+/* The marks generatedRefusals keeps per column: a write of NULL to it fails a NOT NULL generated
+** column (REFUSED), and it is a generated column whose expression has been read (READ). */
+#define GEN_REFUSED 1
+#define GEN_READ 2
+
+/* Marks each column expression p is NULL wherever it is: the column itself, or one an operator
+** SQLite answers NULL for when an operand is NULL (arithmetic, a comparison, a concatenation, a
+** sign, a NOT, a cast) has among its operands. A function counts for nothing: SQLite keeps no
+** record of which ones answer NULL for NULL. A generated column marked for the first time goes on
+** aStack, so that its own expression is read in turn. */
+static void strictInputs(Expr *p, Table *pTab, u8 *aMark, int *aStack, int *pnStack){
+  int i;
+  if( p==0 ) return;
+  switch( p->op ){
+    case TK_COLUMN: i = p->iColumn; break;
+    case TK_ID: i = sqlite3ColumnIndex(pTab, p->u.zToken); break;
+    case TK_SPAN: case TK_COLLATE: case TK_UPLUS: case TK_UMINUS: case TK_BITNOT: case TK_NOT: case TK_CAST:
+      strictInputs(p->pLeft, pTab, aMark, aStack, pnStack);
+      return;
+    case TK_PLUS: case TK_MINUS: case TK_STAR: case TK_SLASH: case TK_REM: case TK_CONCAT:
+    case TK_BITAND: case TK_BITOR: case TK_LSHIFT: case TK_RSHIFT:
+    case TK_LT: case TK_LE: case TK_GT: case TK_GE: case TK_EQ: case TK_NE:
+      strictInputs(p->pLeft, pTab, aMark, aStack, pnStack);
+      strictInputs(p->pRight, pTab, aMark, aStack, pnStack);
+      return;
+    default: return;
+  }
+  if( i<0 || i>=pTab->nCol ) return;
+  aMark[i] |= GEN_REFUSED;
+  if( (pTab->aCol[i].colFlags & COLFLAG_GENERATED)!=0 && (aMark[i] & GEN_READ)==0 ){
+    aMark[i] |= GEN_READ;
+    aStack[(*pnStack)++] = i;
+  }
+}
+
+/* Per column of pTab, whether a write of NULL to it fails a NOT NULL generated column: one is NULL
+** wherever it is, directly or through the generated columns it reads in turn. Read once per table,
+** from each NOT NULL generated column, each generated column's expression at most once, so the
+** time is linear in the table's expressions however wide or deep its chains. The caller frees
+** the marks; 0 where the table has no generated column, or no memory, which marks nothing. */
+static u8 *generatedRefusals(Table *pTab){
+  u8 *aMark;
+  int *aStack;
+  int g, nStack = 0;
+  if( IsVirtual(pTab) || (pTab->tabFlags & TF_HasGenerated)==0 ) return 0;
+  aMark = sqlite3_malloc64(pTab->nCol);
+  aStack = sqlite3_malloc64(sizeof(int)*(sqlite3_uint64)pTab->nCol);
+  if( aMark==0 || aStack==0 ){ sqlite3_free(aMark); sqlite3_free(aStack); return 0; }
+  memset(aMark, 0, pTab->nCol);
+  for(g=0; g<pTab->nCol; g++){
+    Column *pGen = &pTab->aCol[g];
+    if( (pGen->colFlags & COLFLAG_GENERATED)==0 || pGen->notNull==0 ) continue;
+    aMark[g] |= GEN_READ;
+    aStack[nStack++] = g;
+  }
+  while( nStack>0 ){
+    g = aStack[--nStack];
+    strictInputs(sqlite3ColumnExpr(pTab, &pTab->aCol[g]), pTab, aMark, aStack, &nStack);
+  }
+  sqlite3_free(aStack);
+  return aMark;
+}
+
+/* Whether a write of NULL to column iCol fails a constraint other than its own NOT NULL: a CHECK
+** that tests it IS NOT NULL, or a NOT NULL generated column that is NULL wherever it is, which
+** aRefused, the table's generatedRefusals, marks. */
+static int checkedNotNull(Table *pTab, int iCol, const u8 *aRefused){
 #ifndef SQLITE_OMIT_CHECK
   int k;
   for(k=0; pTab->pCheck && k<pTab->pCheck->nExpr; k++){
     if( refusesNull(pTab->pCheck->a[k].pExpr, pTab, iCol) ) return 1;
   }
 #endif
-  return 0;
+  return aRefused!=0 && (aRefused[iCol] & GEN_REFUSED)!=0;
 }
 
 /* Whether the table declares a constraint ON CONFLICT IGNORE (a NOT NULL, a UNIQUE or the PRIMARY
@@ -831,6 +897,7 @@ static void tables(sqlite3_str *s){
   for(t=0; t<gnTables; t++){
     Table *pTab = gTables[t];
     Index *pIdx;
+    u8 *aRefused;
     key(s, pTab->zName); sqlite3_str_appendchar(s, 1, '{');
     kv_bool(s, "strict", (pTab->tabFlags & TF_Strict)!=0);
     kv_bool(s, "withoutRowid", (pTab->tabFlags & TF_WithoutRowid)!=0);
@@ -841,6 +908,7 @@ static void tables(sqlite3_str *s){
     /* An INSERT into an AUTOINCREMENT table counts its keys in sqlite_sequence. */
     kv_bool(s, "autoincrement", (pTab->tabFlags & TF_Autoincrement)!=0);
     key(s, "columns"); sqlite3_str_appendchar(s, 1, '[');
+    aRefused = generatedRefusals(pTab);
     for(i=0; i<pTab->nCol; i++){
       Column *pCol = &pTab->aCol[i];
       sqlite3_str_appendchar(s, 1, '{');
@@ -848,13 +916,14 @@ static void tables(sqlite3_str *s){
       kv_str(s, "declared", sqlite3ColumnType(pCol, ""));
       kv_str(s, "affinity", affName(pCol->affinity));
       kv_bool(s, "notNull", pCol->notNull!=0 && !IsVirtual(pTab));
-      kv_bool(s, "checkedNotNull", checkedNotNull(pTab, i));
+      kv_bool(s, "checkedNotNull", checkedNotNull(pTab, i, aRefused));
       /* A generated column keeps its expression where a default would be (iDflt), and is written
       ** by no INSERT. */
       kv_bool(s, "generated", (pCol->colFlags & COLFLAG_GENERATED)!=0);
       kv_bool(s, "hasDefault", hasDefault(pTab, pCol));
       closeObj(s); sqlite3_str_appendchar(s, 1, ',');
     }
+    sqlite3_free(aRefused);
     closeArr(s); sqlite3_str_appendchar(s, 1, ',');
     /* A unique key: every unique, non-partial index over plain columns, the INTEGER PRIMARY KEY, and the rowid itself. */
     key(s, "uniqueKeys"); sqlite3_str_appendchar(s, 1, '[');

@@ -307,7 +307,8 @@ jobs:
     if: ${{ !github.event.repository.private && needs.scope.outputs.engine == 'true' }}
     name: Build and test the engine
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # Its tests take 28 to 40 minutes where a change reaches every crate, half again as long on a slow runner.
+    timeout-minutes: 60
     # The migrations' tests (engine/migrate/tests) build schemas on these and skip each database whose URL is
     # unset, and the Rust demos read pgvector's vectors from the Postgres; their Turso scenarios start a libSQL server each, the sqld that REYLO_TEST_SQLD names.
     # The editor server's ClickHouse test (engine/cli/tests/lsp.rs) runs on the ClickHouse, and is skipped without one.

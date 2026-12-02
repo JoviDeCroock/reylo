@@ -1120,7 +1120,7 @@ function slonikRows(rows: Record<string, unknown>[], fields: { name: string; dat
   const changed = retypedColumns(fields.map((f) => ({ name: f.name, oid: f.dataTypeId })), columns);
   markRetyped(rows, changed);
   if (!rows.length) return rows;
-  const work: readonly (readonly [string, Kind, string?])[] =
+  const work: Columns =
     columns ??
     fields.map((f) => {
       const b = builtin(f.dataTypeId);

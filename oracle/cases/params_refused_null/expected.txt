@@ -1,4 +1,6 @@
 coalesced.sql: at_most_one (nickname: text(¬NUL)?, email: text(¬NUL)?, id: int4) -> { nickname: text(¬NUL)?, email: text(¬NUL)? }
+generated_insert.sql: none (id: int4, a: int4, b: int4, c: int4?, s: text(¬NUL), l: text(¬NUL)?) -> {  }
+generated_update.sql: none (b: int4, c: int4?, s: text(¬NUL), id: int4) -> {  }
 insert_select.sql: one (id: int4, email: public.required_email(¬NUL), nickname: text(¬NUL), note: text(¬NUL)?, tag: public.present_text(¬NUL)) -> { id: int4 }
 insert_values.sql: one (id: int4, email: public.required_email(¬NUL), nickname: text(¬NUL), tag: public.present_text(¬NUL)) -> { id: int4 }
 row_value.sql: at_most_one (email: public.required_email(¬NUL), nickname: text(¬NUL), id: int4) -> { id: int4 }

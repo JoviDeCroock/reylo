@@ -16,3 +16,8 @@ insert into accounts values (1, 'ada@example.com', 'ada', null, 'x');
 -- the NULL through `nullable_view`.
 create table nullable_base (id int primary key, n int);
 create view nullable_view as select * from nullable_base;
+-- A NOT NULL generated column refuses NULL in what it computes, so a column its expression is NULL
+-- for wherever that column is NULL refuses it too: `nu` through `g`'s `nu + 1`, `ns` through `j`'s
+-- `upper`. `h` reads `nv` through `coalesce`, which a NULL passes, so `nv` may be NULL, and `l`
+-- reads `nl` through `||`, which is no strict operator for every type, so `nl` is typed nullable.
+create table measures (id int primary key, nn int not null, nu int, g int generated always as (nu + 1) stored not null, nv int, h int generated always as (coalesce(nv, 0)) stored not null, ns text, j text generated always as (upper(ns)) stored not null, nl text, l text generated always as ('x' || nl) stored);

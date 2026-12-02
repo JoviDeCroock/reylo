@@ -33,7 +33,7 @@
 // the server would change and say nothing: a decimal's digits, a float past a `Float32`, a date
 // that is none of the calendar's, a string that is no text.
 import { DecodeError, describe, ParameterError, type Columns, type Kind } from "./values.ts";
-import { canonical, decimalOf, integerOf, parseType, plain, typeName, type Named } from "./clickhouse-types.ts";
+import { decimalOf, integerOf, parseType, plain, sameColumnType, typeName, type Named } from "./clickhouse-types.ts";
 import { rowOf } from "./row.ts";
 import { readClickhouseError } from "./query-error.ts";
 import type { AnyClient as Client, Bound, Marks, QueryModule, Runtime } from "./execute.ts";
@@ -471,11 +471,11 @@ function rowsOf(bytes: Uint8Array, query: QueryModule<"clickhouse">): unknown[] 
   const columns: Columns | undefined = query.columns;
   if (columns !== undefined) {
     if (columns.length !== width) throw changed(query, `${width} column${width === 1 ? "" : "s"} where the type check read ${columns.length}`);
-    columns.forEach(([name, , described], i) => {
+    columns.forEach(([name, , described, folded], i) => {
       // The one column of a statement that returns a value has no name the value goes by, and
       // ClickHouse's name for an expression holds each constant in it, a parameter's value too.
       if (name !== names[i] && !query.value) throw changed(query, `the column "${names[i]}" where the type check read "${name}"`);
-      if (described !== undefined && canonical(described) !== canonical(types[i]!)) throw changed(query, `the column "${name}" as ${types[i]} where the type check read ${described}`);
+      if (described !== undefined && !sameColumnType(described, types[i]!, folded === true)) throw changed(query, `the column "${name}" as ${types[i]} where the type check read ${described}`);
     });
   }
   const reads = parsed.map((type, i) => readerOf(type, names[i]!));
