@@ -1,0 +1,33 @@
+{
+  "about": "SQLite migrations that may turn foreign keys on before a statement that changes something (on), and ones that can't (off): any foreign_keys assignment but a plain off, 0, no or false, as itself or main.foreign_keys, quoted or not, explained or not, followed by a statement other than a pragma or a select. Turso's engine takes the pragma inside a migration's transaction, where a drop or a delete after it would cascade, so a deploy on it refuses one; turning them on after the last change, as SQLite's own recipe for a table's rebuild ends, is run as written. engine/migrate/src/sql.rs (turns_foreign_keys_on) is held to it.",
+  "on": [
+    "pragma foreign_keys = on;\ndrop table users;",
+    "PRAGMA \"foreign_keys\" = ON;\ndrop table users;",
+    "pragma main.foreign_keys = 2;\ndrop table users;",
+    "pragma foreign_keys = 01;\ndrop table users;",
+    "pragma foreign_keys = 0x1;\ndrop table users;",
+    "pragma foreign_keys = 1.0;\ndrop table users;",
+    "pragma foreign_keys('yes');\ndrop table users;",
+    "pragma foreign_keys = full;\ndrop table users;",
+    "create table a (b); pragma [Foreign_Keys] = true;\ndrop table users;",
+    "explain pragma foreign_keys = on;\ndrop table users;",
+    "EXPLAIN QUERY PLAN PRAGMA foreign_keys = 1;\ndrop table users;",
+    "explain query plan format = json pragma foreign_keys = on;\ndrop table users;",
+    "pragma foreign_keys = on;\ndelete from users where id = 1;",
+    "explain format = json pragma foreign_keys = on;\ndrop table users;"
+  ],
+  "off": [
+    "pragma foreign_keys = off;",
+    "pragma foreign_keys = 0;",
+    "PRAGMA foreign_keys = 'No';",
+    "pragma foreign_keys;",
+    "pragma foreign_key_check;",
+    "-- pragma foreign_keys = on\ncreate table a (b);",
+    "select 'pragma foreign_keys = on';",
+    "create table pragma (foreign_keys integer);",
+    "create table t (pragma text, foreign_keys int, yes int);",
+    "pragma foreign_keys = off;\ncreate table users_new (id integer primary key);\ninsert into users_new select id from users;\ndrop table users;\nalter table users_new rename to users;\npragma foreign_keys = on;",
+    "drop table users;\npragma foreign_keys = on;\npragma foreign_key_check;",
+    "pragma foreign_keys = on;\nselect 1;"
+  ]
+}

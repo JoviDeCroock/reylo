@@ -156,6 +156,11 @@ pub trait Session: Send {
     fn turso(&self) -> Option<(std::path::PathBuf, Vec<String>)> {
         None
     }
+    /// Whether the database runs on Turso's own engine: the command line's host of it, or an app's
+    /// own connection through its `@tursodatabase/database`.
+    fn is_turso(&self) -> bool {
+        self.turso().is_some()
+    }
 }
 
 /// How a script failed: waiting for a lock past its limit, having changed nothing; otherwise, with
@@ -396,7 +401,9 @@ fn mysql_create_refused(code: u16, message: &str) -> Option<bool> {
 
 #[cfg(feature = "cli")]
 pub(crate) fn sqlite_error(e: rusqlite::Error) -> Error {
-    Error::new(e.to_string())
+    // Busy, as a host's driver names it too, which a run waits on as on a lock.
+    let busy = matches!(&e, rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::DatabaseBusy);
+    Error { message: e.to_string(), code: busy.then(|| "SQLITE_BUSY".into()), fields: None }
 }
 
 /// The statements of a SQLite script, each ended where SQLite's own reading ends it: at the first `;`
@@ -626,12 +633,21 @@ impl Db {
         }
     }
 
+    /// Whether the database runs on Turso's own engine, which takes `pragma foreign_keys` inside a
+    /// transaction and counts broken keys only from their declarations.
+    pub fn is_turso(&self) -> bool {
+        match self {
+            Db::Host(session) => session.is_turso(),
+            #[cfg(feature = "cli")]
+            _ => false,
+        }
+    }
+
     /// The rows that break a foreign key, as `pragma foreign_key_check` counts them: on Turso's engine,
     /// whose pragma answers with no rows before 0.9, counted from each key's declaration.
     pub async fn broken_keys(&mut self) -> Result<usize, Error> {
-        #[cfg(feature = "cli")]
-        if self.turso().is_some() {
-            return crate::turso::broken_keys(self).await;
+        if self.is_turso() {
+            return crate::keys::broken_keys(self).await;
         }
         Ok(self.rows("pragma foreign_key_check").await?.len())
     }

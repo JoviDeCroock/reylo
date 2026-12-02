@@ -86,70 +86,6 @@ fn method_index(s: &Statement) -> Option<String> {
     t.get(using + 2).is_some_and(|x| x.text == "(").then(|| method.text.trim_matches(['"', '`', '[', ']', '\'']).to_ascii_lowercase())
 }
 
-/// A name as SQLite writes it quoted.
-fn quoted(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
-}
-
-/// The rows of every table that break one of its foreign keys, as `pragma foreign_key_check`
-/// counts them, read from each key's declaration: a row whose key columns are all set and that no
-/// parent row matches, compared as a key compares, by the parent column's affinity and collation.
-/// As Turso's engine does, it fails on a key whose parent columns aren't the parent's primary key or
-/// a unique index on them, in their order, or whose parent is a view. Turso's engine answers the
-/// pragma with no rows before 0.9, so a file on it is held this way; `migrate(db)` holds an app's connection the same
-/// way (`brokenKeys` in src/migrate.ts).
-pub async fn broken_keys(db: &mut crate::db::Db) -> Result<usize, Error> {
-    // The same columns in the same order: Turso's engine refuses a key whose columns are the parent
-    // key's in another order, which SQLite takes.
-    let same = |a: &[String], b: &[String]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.eq_ignore_ascii_case(y));
-    let mut broken = 0;
-    for table in db.rows("select name from sqlite_schema where type = 'table' and name not like 'sqlite!_%' escape '!'").await? {
-        let name = table.text("name").to_string();
-        let mut keys: std::collections::BTreeMap<i64, Vec<(i64, String, String, Option<String>)>> = Default::default();
-        for c in db.rows(&format!("pragma foreign_key_list({})", quoted(&name))).await? {
-            let number = |k: &str| c.get(k).and_then(|v| v.parse::<i64>().ok()).unwrap_or_default();
-            keys.entry(number("id")).or_default().push((number("seq"), c.text("table").to_string(), c.text("from").to_string(), c.get("to").filter(|t| !t.is_empty()).map(String::from)));
-        }
-        for key in keys.values_mut() {
-            key.sort_by_key(|k| k.0);
-            let parent = key[0].1.clone();
-            let mismatch = || Error::new(format!("foreign key mismatch - {} referencing {}", quoted(&name), quoted(&parent)));
-            let set = key.iter().map(|k| format!("c.{} is not null", quoted(&k.2))).collect::<Vec<_>>().join(" and ");
-            let kind = db.rows(&format!("select type from sqlite_schema where type in ('table', 'view') and name = {} collate nocase", crate::db::literal(&parent))).await?;
-            let mut unmatched = String::new();
-            match kind.first().map(|r| r.text("type").to_string()).as_deref() {
-                Some("view") => return Err(mismatch()),
-                // A parent table that doesn't exist matches no row.
-                None => {}
-                Some(_) => {
-                    let mut pk: Vec<(i64, String)> = db.rows(&format!("pragma table_info({})", quoted(&parent))).await?.iter().filter_map(|c| c.get("pk").and_then(|p| p.parse::<i64>().ok()).filter(|p| *p > 0).map(|p| (p, c.text("name").to_string()))).collect();
-                    pk.sort();
-                    let primary: Vec<String> = pk.into_iter().map(|(_, n)| n).collect();
-                    // A key that names no columns takes the parent's primary key.
-                    let to: Vec<String> = if key.iter().all(|k| k.3.is_some()) { key.iter().map(|k| k.3.clone().unwrap_or_default()).collect() } else { primary.clone() };
-                    let mut unique = same(&to, &primary);
-                    if !unique {
-                        for index in db.rows(&format!("pragma index_list({})", quoted(&parent))).await? {
-                            if index.text("unique") == "1" && index.text("partial") != "1" {
-                                let columns: Vec<String> = db.rows(&format!("pragma index_info({})", quoted(index.text("name")))).await?.iter().map(|c| c.text("name").to_string()).collect();
-                                unique |= same(&to, &columns);
-                            }
-                        }
-                    }
-                    if !unique || to.len() != key.len() {
-                        return Err(mismatch());
-                    }
-                    // `+` takes the child's affinity off its value, so the parent column's affinity and collation decide the match.
-                    let on = key.iter().zip(&to).map(|(k, t)| format!("p.{} = +c.{}", quoted(t), quoted(&k.2))).collect::<Vec<_>>().join(" and ");
-                    unmatched = format!(" and not exists (select 1 from {} as p where {on})", quoted(&parent));
-                }
-            }
-            let count = db.rows(&format!("select count(*) as n from {} as c where {set}{unmatched}", quoted(&name))).await?;
-            broken += count.first().and_then(|r| r.text("n").parse::<usize>().ok()).unwrap_or_default();
-        }
-    }
-    Ok(broken)
-}
 
 /// The script the JavaScript runtime runs: it opens the file through the project's own
 /// `@tursodatabase/database`, says it is ready (or why it can't be), and answers each request, a
@@ -221,6 +157,9 @@ const SCRIPT: &str = r#"
         if (s.safeIntegers) s.safeIntegers(true);
         const columns = s.columns().map((c) => c.name);
         const rows = (await s.raw(true).all()).map((row) => row.map(text));
+        // Closed once read: a statement left open that read a pragma's table function inside a
+        // transaction can lose the transaction's writes at its commit (seen on the compat Database).
+        await s.close?.();
         send({ id: r.id, columns, rows });
       }
     } catch (e) {
@@ -458,7 +397,7 @@ mod tests {
             conn.execute_batch(&format!("pragma foreign_keys = off; {schema}")).unwrap();
             let expected = conn.prepare("pragma foreign_key_check").unwrap().query_map([], |_| Ok(())).unwrap().count();
             let mut db = crate::db::Db::Sqlite(conn);
-            assert_eq!(broken_keys(&mut db).await.unwrap(), expected, "{schema}");
+            assert_eq!(crate::keys::broken_keys(&mut db).await.unwrap(), expected, "{schema}");
         }
         // A key SQLite can't hold fails its check, and this one.
         for schema in [
@@ -472,14 +411,14 @@ mod tests {
             let refused = conn.prepare("pragma foreign_key_check").and_then(|mut s| s.query([]).and_then(|mut r| r.next().map(|_| ())));
             assert!(refused.is_err_and(|e| e.to_string().contains("foreign key mismatch")), "{schema}");
             let mut db = crate::db::Db::Sqlite(conn);
-            assert!(broken_keys(&mut db).await.unwrap_err().message.starts_with("foreign key mismatch - \"c\" referencing "), "{schema}");
+            assert!(crate::keys::broken_keys(&mut db).await.unwrap_err().message.starts_with("foreign key mismatch - \"c\" referencing "), "{schema}");
         }
         // Turso's engine, unlike SQLite, refuses a key whose columns are the parent key's in another order.
         for schema in ["create table p (a int, b int, primary key (a, b)); create table c (x int, y int, foreign key (x, y) references p (b, a));", "create table p (a int, b int, unique (b, a)); create table c (x int, y int, foreign key (x, y) references p (a, b));"] {
             let conn = rusqlite::Connection::open_in_memory().unwrap();
             conn.execute_batch(schema).unwrap();
             let mut db = crate::db::Db::Sqlite(conn);
-            assert!(broken_keys(&mut db).await.is_err(), "{schema}");
+            assert!(crate::keys::broken_keys(&mut db).await.is_err(), "{schema}");
         }
     }
 

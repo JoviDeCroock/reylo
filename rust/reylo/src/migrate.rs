@@ -195,13 +195,18 @@ fn text(sql: &str) -> &str {
     sql
 }
 
-/// The server's code for `e`: a SQLSTATE, or MySQL's error number, which sqlx's `code` gives the
-/// SQLSTATE of instead, `HY000` for most.
+/// The server's code for `e`: a SQLSTATE, MySQL's error number, which sqlx's `code` gives the
+/// SQLSTATE of instead, `HY000` for most, or SQLite's code, `SQLITE_BUSY` for busy.
 fn code_of(e: &sqlx::Error) -> Option<String> {
     let sqlx::Error::Database(d) = e else { return None };
     #[cfg(feature = "mysql")]
     if let Some(mysql) = d.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>() {
         return Some(mysql.number().to_string());
+    }
+    // SQLite's busy, its primary code 5 under any extended one, which the run waits on as on a lock.
+    #[cfg(feature = "sqlite")]
+    if d.try_downcast_ref::<sqlx::sqlite::SqliteError>().is_some() {
+        return d.code().map(|c| if c.parse::<i32>().is_ok_and(|n| n & 0xff == 5) { "SQLITE_BUSY".into() } else { c.into_owned() });
     }
     d.code().map(|c| c.into_owned())
 }

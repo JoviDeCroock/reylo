@@ -6,7 +6,7 @@
 //!
 //! The calls, every text UTF-8 JSON in the module's memory, written where `reylo_alloc` gave room:
 //! - `reylo_start(ptr, len) -> handle`: a run, of `{ "command": "deploy" | "status" | "release", "dialect":
-//!   "postgres" | "mysql" | "sqlite", "url", "files": [[name, text]], "lock", "schema", "oldLock" }`,
+//!   "postgres" | "mysql" | "sqlite", "turso" (a SQLite connection on Turso's own engine), "url", "files": [[name, text]], "lock", "schema", "oldLock" }`,
 //!   `oldLock` true where the lock's name before 0.8.0 is beside the files, and `exclude` the project
 //!   file's `migrate.exclude`. `release` takes no files:
 //!   it puts back a session a run that stopped partway left, out of any transaction, without its lock.
@@ -102,6 +102,8 @@ impl Future for Ask {
 /// The host's connection, as the migrations' code runs statements on it.
 struct Hosted {
     dialect: Dialect,
+    /// Whether the host's SQLite connection runs Turso's own engine, as the host found.
+    turso: bool,
     exchange: Rc<RefCell<Exchange>>,
 }
 
@@ -148,6 +150,9 @@ impl Session for Hosted {
         let ask = self.ask(json!({ "op": "sleep", "ms": ms }));
         Box::pin(OneThread(async move { ask.await.map(drop) }))
     }
+    fn is_turso(&self) -> bool {
+        self.turso
+    }
 }
 
 /// A run in progress, or its outcome once it has one.
@@ -176,7 +181,7 @@ enum Command {
 }
 
 /// The run's options and files, read from the host's request.
-fn options(request: &Value) -> Result<(Options, Dialect, Command), String> {
+fn options(request: &Value) -> Result<(Options, Dialect, Command, bool), String> {
     let dialect = match request["dialect"].as_str() {
         Some("postgres") => Dialect::Postgres,
         Some("mysql") => Dialect::Mysql,
@@ -209,13 +214,13 @@ fn options(request: &Value) -> Result<(Options, Dialect, Command), String> {
         exclude,
         embedded: Some(Arc::new(Embedded { files, lock: text("lock"), schema: text("schema"), old_lock: request["oldLock"].as_bool().unwrap_or(false) })),
     };
-    Ok((options, dialect, command))
+    Ok((options, dialect, command, dialect == Dialect::Sqlite && request["turso"].as_bool().unwrap_or(false)))
 }
 
 fn start(request: &str) -> Run {
     let exchange = Rc::new(RefCell::new(Exchange::default()));
     let parsed = serde_json::from_str::<Value>(request).map_err(|e| e.to_string()).and_then(|r| options(&r));
-    let (options, dialect, command) = match parsed {
+    let (options, dialect, command, turso) = match parsed {
         Ok(p) => p,
         Err(e) => return Run { future: None, exchange, outcome: Some(json!({ "error": e }).to_string()), given: String::new() },
     };
@@ -224,7 +229,7 @@ fn start(request: &str) -> Run {
     if let Some(refusal) = reylo_migrate::db::transaction_pooler(&options.url, "") {
         return Run { future: None, exchange, outcome: Some(json!({ "error": refusal }).to_string()), given: String::new() };
     }
-    let session = Hosted { dialect, exchange: exchange.clone() };
+    let session = Hosted { dialect, turso, exchange: exchange.clone() };
     let future = async move {
         let mut db = Db::Host(Box::new(session));
         // A transaction the app has open would be ended by the run's own, its work with it: refused

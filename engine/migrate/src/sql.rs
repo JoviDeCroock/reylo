@@ -508,6 +508,56 @@ pub fn builds_index_alone(sql: &str, dialect: Dialect) -> bool {
     dialect == Dialect::Postgres && matches!(split_statements(sql, dialect).as_slice(), [one] if PG_BUILDS_INDEX.is_match(&head(one, 6)))
 }
 
+/// Each `pragma foreign_keys` assignment of a SQLite migration, by its statement's index, and whether
+/// it may turn them on: any value but a plain off, `0`, `off`, `no` or `false`, quoted or not, its
+/// name quoted or not, as itself or `main.foreign_keys`, explained or not. The engines read more
+/// spellings as on than any list keeps up with (`2`, `0x1`, `1.0`, `full`), so every other value
+/// counts.
+fn foreign_keys_assignments(statements: &[Statement]) -> Vec<(usize, bool)> {
+    let bare = |t: &Token| t.text.trim_matches(['"', '`', '[', ']', '\'']).to_ascii_uppercase();
+    statements
+        .iter()
+        .enumerate()
+        .filter_map(|(k, s)| {
+            let t: Vec<&Token> = s.tokens.iter().filter(|t| t.kind != TokenKind::Symbol).collect();
+            let word = |k: usize, w: &str| t.get(k).is_some_and(|x| x.upper() == w);
+            // The command, past an `explain`, `explain query plan` or Turso's `… format = text|json`.
+            let mut i = 0;
+            if word(i, "EXPLAIN") {
+                i += 1;
+            }
+            if i == 1 && word(1, "QUERY") && word(2, "PLAN") {
+                i = 3;
+            }
+            if word(i, "FORMAT") {
+                i += 2;
+            }
+            if !word(i, "PRAGMA") {
+                return None;
+            }
+            let at = [i + 1, i + 2].into_iter().find(|&j| t.get(j).is_some_and(|x| bare(x) == "FOREIGN_KEYS"))?;
+            let value = t.get(at + 1).map(|x| bare(x))?;
+            Some((k, !["0", "OFF", "NO", "FALSE"].contains(&value.as_str())))
+        })
+        .collect()
+}
+
+/// Whether a SQLite migration may turn foreign keys on before a statement that changes something.
+/// Turso's engine takes the pragma inside a transaction, where SQLite ignores it, so there a rebuilt
+/// table's drop, or a row's delete, after it would cascade to the rows that reference it. Turning
+/// them on after the last change, as SQLite's own recipe for a table's rebuild ends, changes nothing.
+pub fn turns_foreign_keys_on(sql: &str) -> bool {
+    let statements = split_statements(sql, Dialect::Sqlite);
+    let changes = |s: &Statement| s.tokens.first().is_some_and(|t| !matches!(t.upper().as_str(), "PRAGMA" | "SELECT" | "EXPLAIN" | "VALUES"));
+    foreign_keys_assignments(&statements).into_iter().any(|(k, on)| on && statements[k + 1..].iter().any(changes))
+}
+
+/// Whether a SQLite migration sets `pragma foreign_keys` itself, to anything.
+pub fn assigns_foreign_keys(sql: &str) -> bool {
+    !foreign_keys_assignments(&split_statements(sql, Dialect::Sqlite)).is_empty()
+}
+
+
 /// Why `sql` cannot run as one atomic migration on the dialect, or None when it can. A file runs in
 /// one transaction with its history row; so a statement that cannot run in a transaction must be
 /// its file's only statement, the file must not manage the transaction itself, and on MySQL, where

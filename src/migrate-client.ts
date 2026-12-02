@@ -1,4 +1,4 @@
-// The app's own Postgres and MySQL clients as the connection `migrate(client)` runs its deploy on
+// The app's own Postgres, MySQL and SQLite clients as the connection `migrate(client)` runs its deploy on
 // (src/migrate-host.ts): one session of theirs for the whole run, every value read as text, as Rust's
 // `reylo::migrate!()` reads them through sqlx (rust/reylo/src/migrate.rs). A pooled session the run
 // changed is closed rather than handed back, as there: a migration's `SET` would outlive the run.
@@ -90,8 +90,125 @@ function once<T>(make: () => Promise<T>): { get(): Promise<T>; made(): Promise<T
   return { get: () => (made ??= make()), made: () => made };
 }
 
+/**
+ * An app's own SQLite connection: `exec(sql)` runs one or more statements, and `prepare(sql)` gives a
+ * statement whose `all` and `run` take its values, answering at once (better-sqlite3, `node:sqlite`,
+ * `bun:sqlite`, the compat Database of Turso's `@tursodatabase/database`) or through promises (its
+ * Database).
+ */
+export const isSqliteConnection = (c: unknown): c is Any => has(c, "exec", "prepare");
+
+/** A real as Rust writes an `f64`, as the command line reads SQLite's: every digit, never an exponent. */
+export function rustFloat(n: number): string {
+  if (Number.isNaN(n)) return "NaN";
+  if (!Number.isFinite(n)) return n > 0 ? "inf" : "-inf";
+  if (Object.is(n, -0)) return "-0";
+  const s = String(n);
+  const e = s.indexOf("e");
+  if (e < 0) return s;
+  const sign = s.startsWith("-") ? "-" : "";
+  const [whole, fraction = ""] = s.slice(sign.length, e).split(".");
+  const digits = whole! + fraction;
+  // Where the point falls in `digits`, counted from its start.
+  const point = whole!.length + Number(s.slice(e + 1));
+  if (point <= 0) return `${sign}0.${"0".repeat(-point)}${digits}`;
+  if (point >= digits.length) return `${sign}${digits}${"0".repeat(point - digits.length)}`;
+  return `${sign}${digits.slice(0, point)}.${digits.slice(point)}`;
+}
+
+/** A SQLite value as text, as the command line reads one: an integer exactly, a real as Rust writes it, a blob's bytes as UTF-8. */
+const sqliteText = (v: unknown): string | null => (typeof v === "number" ? rustFloat(v) : text(v));
+
+/** A SQLite driver's failure, with `SQLITE_BUSY` where another connection holds the database, which the deploy waits on as on a lock. */
+function sqliteFailure(e: unknown): HostFailure {
+  const err = e as Record<string, unknown> & { message?: string };
+  const message = String(err.message ?? e);
+  // Busy is SQLite's primary code 5, under any extended one (SQLITE_BUSY_SNAPSHOT); Turso's engine says so in its message alone.
+  const primary = (n: unknown) => typeof n === "number" && (n & 0xff) === 5;
+  const busy = String(err.code).startsWith("SQLITE_BUSY") || primary(err.errcode) || primary(err.errno) || /database is locked|database is busy/i.test(message);
+  return new HostFailure(message, busy ? "SQLITE_BUSY" : undefined);
+}
+
+/** The rows of one SQLite statement, each value as text, read as arrays so that no two columns of one name merge. */
+async function sqliteRows(db: Any, sql: string, params: readonly string[] = []): Promise<RowSet> {
+  const statement: Any = await db.prepare(sql);
+  try {
+    return await readRows(statement, params);
+  } finally {
+    // Closed once read: on the compat Database of Turso's engine, a statement left open that read a
+    // pragma's table function (`pragma_table_info`) inside a transaction loses the transaction's
+    // writes at its commit.
+    await Promise.resolve()
+      .then(() => (statement.close ?? statement.finalize)?.call(statement))
+      .catch(() => {});
+  }
+}
+
+async function readRows(statement: Any, params: readonly string[]): Promise<RowSet> {
+  // A statement that returns no rows is run: better-sqlite3 and Turso's engine refuse to read one.
+  if (statement.reader === false) {
+    await statement.run(...params);
+    return { columns: [], values: [] };
+  }
+  // Integers past 2^53 exactly.
+  if (typeof statement.safeIntegers === "function") statement.safeIntegers(true);
+  else if (typeof statement.setReadBigInts === "function") statement.setReadBigInts(true);
+  let columns: string[];
+  let rows: unknown[][];
+  if (Array.isArray(statement.columnNames)) {
+    // bun:sqlite, whose `values` gives arrays, and null for a statement that returns no rows.
+    rows = ((await statement.values(...params)) ?? []) as unknown[][];
+    columns = statement.columnNames;
+  } else if (typeof statement.raw === "function") {
+    statement.raw(true);
+    rows = (await statement.all(...params)) as unknown[][];
+    columns = ((await statement.columns()) as { name: string }[]).map((c) => c.name);
+  } else if (typeof statement.setReturnArrays === "function") {
+    statement.setReturnArrays(true);
+    rows = (await statement.all(...params)) as unknown[][];
+    columns = ((await statement.columns()) as { name: string }[]).map((c) => c.name);
+  } else {
+    const objects = (await statement.all(...params)) as Record<string, unknown>[];
+    columns = objects[0] ? Object.keys(objects[0]) : [];
+    rows = objects.map((o) => columns.map((c) => o[c]));
+  }
+  return { columns, values: rows.map((row) => row.map(sqliteText)) };
+}
+
+/** The app's own SQLite connection as the deploy's, which the run leaves as it found it: the deploy sets its foreign keys back as they were. */
+async function sqliteTaken(db: Any): Promise<Taken> {
+  // A transaction the app has open would be ended by the run's own, its work with it.
+  if (db.inTransaction === true || db.isTransaction === true) throw new Error("reylo: the connection is inside a transaction it opened, which the deploy would end: run the migrations outside it, before the transaction begins");
+  // Turso's engine, which has a function SQLite lacks; any other failure is no answer, and fails the run.
+  const turso = await sqliteRows(db, "select turso_version()").then(
+    () => true,
+    (e: unknown) => {
+      if (/no such function/i.test(String((e as Error)?.message))) return false;
+      throw e;
+    },
+  );
+  // The app's own setting, which the deploy sets back as it ends; a run that stopped partway is set back here.
+  const keys = (await sqliteRows(db, "pragma foreign_keys").catch((e: unknown) => Promise.reject(sqliteFailure(e)))).values[0]?.[0];
+  // The file it opened, where the driver says, for messages.
+  const file = typeof db.name === "string" ? db.name : typeof db.filename === "string" ? db.filename : typeof db.location === "function" ? db.location() : undefined;
+  return {
+    connection: {
+      dialect: "sqlite",
+      url: `sqlite:${file ?? ""}`,
+      turso,
+      rows: async (sql) => [await sqliteRows(db, sql).catch((e: unknown) => Promise.reject(sqliteFailure(e)))],
+      exec: async (sql) => void (await Promise.resolve().then(() => db.exec(sql)).catch((e: unknown) => Promise.reject(sqliteFailure(e)))),
+      execWith: async (sql, params) => void (await sqliteRows(db, sql, params).catch((e: unknown) => Promise.reject(sqliteFailure(e)))),
+    },
+    done: async () => {
+      if (keys === "0" || keys === "1") await Promise.resolve().then(() => db.exec(`pragma foreign_keys = ${keys === "1" ? "on" : "off"}`)).catch(() => {});
+    },
+  };
+}
+
 /** The session `migrate(client)` runs on, from the app's client; undefined where it isn't one. */
 export async function take(c: unknown): Promise<Taken | undefined> {
+  if (isSqliteConnection(c)) return sqliteTaken(c);
   if (isPgPool(c) || isPgClient(c)) {
     const pooled = isPgPool(c);
     // A pooled client the pool has lent emits a lost connection as an error, which with no listener

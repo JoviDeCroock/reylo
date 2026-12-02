@@ -1,20 +1,19 @@
 // `migrate` from reylo's root: `reylo migrate deploy`, with three hosts. On a server, `await migrate()`
 // runs the binary's deploy, as the command line does (src/migrate-deploy.ts, through the build-time
-// half). Where the app holds the only connection to its database, the deploy's last step runs here,
-// on that connection: on a Cloudflare Durable Object, whose SQLite database nothing outside the
-// object can reach, `migrate(ctx.storage)`; on an app's own SQLite connection, as Turso's engine
-// (`@tursodatabase/database`) holds its file, `migrate(db)`. Both run each migration the database
-// hasn't run yet, in the order the deploy runs them, recorded in the history table `reylo migrate`
-// keeps on SQLite (`history_ddl` in engine/migrate/src/commands.rs), so that both read the same rows.
-// Before running any, they hold the history against the migrations as a deploy does with no shadow
-// database, and refuse a history the migrations don't continue. One series of steps, `steps`, says
-// what runs; the Durable Object drives it synchronously, inside `transactionSync`, and a connection
-// drives it through its own `begin` and `commit`, awaiting each answer.
+// half). On the app's own client, `migrate(client)` on Postgres and MySQL and `migrate(db)` on
+// SQLite, it runs the same deploy, the command's Rust built to WebAssembly, on that connection
+// (src/migrate-host.ts). On a Cloudflare Durable Object, whose SQLite database nothing outside the
+// object can reach and whose storage runs synchronously, `migrate(ctx.storage)` runs the deploy's
+// last step here: each migration the object hasn't run yet, in the order the deploy runs them,
+// recorded in the history table `reylo migrate` keeps on SQLite (`history_ddl` in
+// engine/migrate/src/commands.rs), so that both read the same rows. Before running any, it holds the
+// history against the migrations as a deploy does with no shadow database, and refuses a history the
+// migrations don't continue, inside `transactionSync`.
 import { buildTime, type MigrateOptions } from "./build-time.ts";
 import { embedded, files as embeddedFiles } from "./embedded-migrations.ts";
 import { isServerClient, take } from "./migrate-client.ts";
 import { deployModule, runOnHost, type DeployFiles } from "./migrate-host.ts";
-import { sameMigration, transactionControl, turnsForeignKeysOn } from "./migration-text.ts";
+import { sameMigration } from "./migration-text.ts";
 
 /** A Durable Object's storage, `ctx.storage`, as far as `migrate` uses it. */
 export type MigrationStorage = {
@@ -45,7 +44,6 @@ type Step = { exec: string } | { all: string; values?: unknown[] } | { run: stri
 type Words = { database: string; any: string; source: string; sourceOrder: string; restore: string };
 
 const OBJECT: Words = { database: "this Durable Object", any: "an object", source: "this build", sourceOrder: "this build's order", restore: "deploy a build whose migrations include it" };
-const CONNECTION: Words = { database: "this database", any: "a database", source: "the project", sourceOrder: "the lock's order", restore: "put it back in the project's migrations" };
 
 // In the order they ran, as reylo migrate reads its history (`read_history`).
 const HISTORY_ROWS = `select name, sql from ${HISTORY} order by applied_at is null, applied_at, rowid, case when name = 'init.sql' then '' else name end`;
@@ -69,15 +67,10 @@ function heldHistory(ran: unknown[] | undefined, list: readonly Migration[], wor
  * The steps of a deploy's last step on SQLite: the history table made, the history held against
  * `list`, then each migration the database hasn't run, in its own transaction with its row in the
  * history table. Each step's answer comes back as the value of its `yield`: a query's rows.
- * `refuse` says why a pending migration can't run here, and is asked of each before any runs.
  */
-function* steps(list: readonly Migration[], words: Words, refuse: (m: Migration) => string | undefined = () => undefined): Generator<Step, string[], unknown[] | undefined> {
+function* steps(list: readonly Migration[], words: Words): Generator<Step, string[], unknown[] | undefined> {
   yield { exec: `create table if not exists ${HISTORY} (name text primary key, sql text not null, applied_at text, fingerprint text, catalog text)` };
   const done = heldHistory(yield { all: HISTORY_ROWS }, list, words);
-  for (const m of list) {
-    const why = done.has(m.name) ? undefined : refuse(m);
-    if (why) throw new Error(`reylo: the migration ${m.name} ${why}`);
-  }
   const applied: string[] = [];
   for (const m of list) {
     if (done.has(m.name)) continue;
@@ -165,147 +158,9 @@ export function runMigrations(storage: MigrationStorage, list: readonly Migratio
 }
 
 /** A name as SQLite quotes it. */
-const quoted = (name: string) => `"${name.replace(/"/g, '""')}"`;
-
-/**
- * The rows of every table that break one of its foreign keys, as `pragma foreign_key_check` counts
- * them, read from each key's declaration: a row whose key columns are all set and that no parent
- * row matches. As Turso's engine does, it fails on a key whose parent columns aren't the parent's
- * primary key or a unique index on them, in their order, or whose parent is a view. Turso's engine answers that
- * pragma with no rows before 0.9, so it is held this way.
- */
-export async function brokenKeys(rows: (sql: string, values?: unknown[]) => Promise<unknown[]>): Promise<number> {
-  let broken = 0;
-  // The same columns in the same order: Turso's engine refuses a key whose columns are the parent
-  // key's in another order, which SQLite takes.
-  const same = (a: string[], b: string[]) => a.length === b.length && a.every((c, i) => c.toLowerCase() === b[i]!.toLowerCase());
-  const tables = (await rows("select name from sqlite_schema where type = 'table' and name not like 'sqlite!_%' escape '!'")) as { name: string }[];
-  for (const { name } of tables) {
-    // The pragmas' statement forms: Turso's table-valued ones fail on a name holding a `"`.
-    const columns = (await rows(`pragma foreign_key_list(${quoted(name)})`)) as { id: number; seq: number; table: string; from: string; to: string | null }[];
-    const keys = new Map<number, typeof columns>();
-    for (const c of [...columns].sort((a, b) => a.id - b.id || a.seq - b.seq)) keys.set(c.id, [...(keys.get(c.id) ?? []), c]);
-    for (const key of keys.values()) {
-      const parent = key[0]!.table;
-      const set = key.map((k) => `c.${quoted(k.from)} is not null`).join(" and ");
-      const mismatch = new Error(`foreign key mismatch - ${quoted(name)} referencing ${quoted(parent)}`);
-      const [kind] = (await rows("select type from sqlite_schema where type in ('table', 'view') and name = ? collate nocase", [parent])) as { type: string }[];
-      if (kind?.type === "view") throw mismatch;
-      let unmatched = "";
-      // A parent table that doesn't exist matches no row; a key that names no columns takes the parent's primary key.
-      if (kind) {
-        const primary = ((await rows(`pragma table_info(${quoted(parent)})`)) as { name: string; pk: number }[]).filter((c) => c.pk > 0).sort((a, b) => a.pk - b.pk).map((c) => c.name);
-        const to = key.every((k) => k.to) ? key.map((k) => k.to!) : primary;
-        let unique = same(to, primary);
-        for (const index of unique ? [] : ((await rows(`pragma index_list(${quoted(parent)})`)) as { name: string; unique: number; partial: number }[])) {
-          if (index.unique && !index.partial && same(to, ((await rows(`pragma index_info(${quoted(index.name)})`)) as { name: string }[]).map((c) => c.name))) unique = true;
-        }
-        if (!unique || to.length !== key.length) throw mismatch;
-        // `+` takes the child's affinity off its value, so the parent column's affinity and collation decide the match, as a key compares.
-        unmatched = ` and not exists (select 1 from ${quoted(parent)} as p where ${key.map((k, i) => `p.${quoted(to[i]!)} = +c.${quoted(k.from)}`).join(" and ")})`;
-      }
-      const [count] = (await rows(`select count(*) as n from ${quoted(name)} as c where ${set}${unmatched}`)) as { n: number | bigint }[];
-      broken += Number(count?.n ?? 0);
-    }
-  }
-  return broken;
-}
-
-/**
- * Runs `list` on an app's own SQLite connection, as `runMigrations` does on a Durable Object, each
- * migration between its own `begin` and `commit`. As reylo migrate runs one on SQLite (`run_once` in
- * engine/migrate/src/commands.rs), foreign keys are off while it runs, so that a rebuilt table's
- * drop cascades to no row of the tables that reference it, and the check before the commit holds
- * every key instead. After each migration, they are as the app had them, whatever the migration set.
- */
-export async function runMigrationsOn(db: MigrationConnection, list: readonly Migration[]): Promise<string[]> {
-  const statement = async (sql: string) => (await db.prepare(sql)) as { all(...values: unknown[]): unknown; run(...values: unknown[]): unknown };
-  const rows = async (sql: string, values: unknown[] = []) => (await (await statement(sql)).all(...values)) as unknown[];
-  // Turso's engine, which has a function SQLite lacks; any other failure is no answer, and fails the run.
-  const turso = await rows("select turso_version()").then(
-    () => true,
-    (e: unknown) => {
-      if (/no such function/i.test(String((e as Error)?.message))) return false;
-      throw e;
-    },
-  );
-  const run = steps(list, CONNECTION, (m) => {
-    // As a deploy refuses a migration that can't run atomically (`atomicity_problem` in
-    // engine/migrate/src/sql.rs): one with its own commit would leave what ran before it in place,
-    // with no row to say so, and every start would run that part again. Unlike a deploy, init.sql
-    // runs in a transaction here too, so it's held to the same.
-    const control = transactionControl(m.sql);
-    if (control) return `can't run atomically: it has its own ${control}, and Reylo runs each migration in a transaction of its own, so take it out`;
-    // SQLite takes the pragma only outside a transaction, but Turso's engine takes it inside, where a
-    // rebuilt table's drop would then cascade to the rows that reference it.
-    if (turso && turnsForeignKeysOn(m.sql)) return "sets foreign_keys to something other than off, which Turso's engine takes inside the migration's transaction, so dropping a table others reference could cascade to their rows: take it out, since Reylo sets them back as the app had them after each migration";
-    return undefined;
-  });
-  let open = false;
-  // The app's own setting, read before each migration, and set back after it.
-  let keys: boolean | undefined;
-  const restore = async () => {
-    const was = keys;
-    keys = undefined;
-    if (was !== undefined) await db.exec(`pragma foreign_keys = ${was ? "on" : "off"}`);
-  };
-  let next = run.next();
-  try {
-    while (!next.done) {
-      const step = next.value;
-      let answer: unknown[] | undefined;
-      try {
-        if (step === "begin") {
-          // Outside a transaction, where SQLite takes the pragma.
-          const [row] = (await rows("pragma foreign_keys")) as Record<string, unknown>[];
-          keys = Number(row?.foreign_keys) === 1;
-          if (keys) await db.exec("pragma foreign_keys = off");
-          await db.exec("begin immediate");
-          open = true;
-        } else if (step === "commit") {
-          await db.exec("commit");
-          open = false;
-        } else if (step === "keys") {
-          // On Turso's engine, a migration that turned foreign keys on in a way the preflight didn't
-          // read has its cascades undone by the rollback this refusal leads to.
-          if (turso && Number(((await rows("pragma foreign_keys")) as Record<string, unknown>[])[0]?.foreign_keys) === 1) throw new Error("it turned foreign keys on, which Turso's engine takes inside the migration's transaction, so dropping a table others reference would cascade to their rows: take it out, since Reylo sets them back as the app had them after each migration");
-          answer = [turso ? await brokenKeys(rows) : (await rows("pragma foreign_key_check")).length];
-        }
-        else if ("exec" in step) await db.exec(step.exec);
-        else if ("all" in step) answer = await rows(step.all, step.values);
-        else await (await statement(step.run)).run(...step.values);
-      } catch (e) {
-        next = run.throw(e);
-        continue;
-      }
-      // Outside the step, since the migration and its row are in place by now.
-      if (step === "commit") await restore();
-      next = run.next(answer);
-    }
-  } catch (e) {
-    // A commit that failed, as on a deferred foreign key, leaves its transaction open: it rolls back
-    // here. A rollback that fails had none to roll back, as after an error SQLite rolled back itself.
-    if (open) await Promise.resolve().then(() => db.exec("rollback")).catch(() => {});
-    await restore();
-    throw e;
-  }
-  return next.value;
-}
-
 const isStorage = (v: unknown): v is MigrationStorage => typeof v === "object" && v !== null && typeof (v as MigrationStorage).transactionSync === "function" && typeof (v as MigrationStorage).sql?.exec === "function";
 
 const isConnection = (v: unknown): v is MigrationConnection => typeof v === "object" && v !== null && typeof (v as MigrationConnection).exec === "function" && typeof (v as MigrationConnection).prepare === "function";
-
-/** The project's migrations in the order a deploy runs them: those Reylo's bundler plugin put in the bundle, else those in the project's directory. */
-async function projectMigrations(): Promise<readonly Migration[]> {
-  if (embedded !== undefined) {
-    if ("error" in embedded) throw new Error(`reylo: ${embedded.error}`);
-    return embedded as readonly Migration[];
-  }
-  const { list, error } = await buildTime().migrations();
-  if (error !== undefined) throw new Error(`reylo: ${error}`);
-  return list ?? [];
-}
 
 /**
  * Runs the project's migrations on a SQLite-backed Durable Object's storage, `ctx.storage`: each the
@@ -318,14 +173,21 @@ async function projectMigrations(): Promise<readonly Migration[]> {
  */
 export function migrate(storage: MigrationStorage): string[];
 /**
- * Runs the project's migrations on the app's own connection to a SQLite database, such as the
- * Database of Turso's `@tursodatabase/database`: each it hasn't run yet, in the order
- * `reylo migrate deploy` runs them, each in a transaction with its row in `__reylo_migrations`.
- * Resolves to the names it ran. Call it as the app starts, before it serves requests.
+ * Runs the project's migrations on the app's own connection to a SQLite database: the Database of
+ * Turso's `@tursodatabase/database` or its compat Database, better-sqlite3, `node:sqlite` or
+ * `bun:sqlite`. It runs `reylo migrate deploy` itself, as `migrate(client)` does, on that connection:
+ * each locked migration the database hasn't run, in the lock's order, each in a transaction with its
+ * row in `__reylo_migrations`. Resolves to the names it ran. Call it as the app starts, before it
+ * serves requests.
+ *
+ * Each migration takes the database's write lock as it begins, so starts of the app on one file at
+ * once run each migration once. It rejects, running nothing, where the command would: a migration the
+ * lock doesn't list, one edited since the database ran it, a database changed by hand since the last
+ * deploy, and on Turso's engine a migration that turns foreign keys on. The connection's foreign keys
+ * are as the app had them once it ends.
  *
  * The migrations are those in the bundle, where Reylo's bundler plugin built it, else the
- * project's locked migrations. Before it runs any, it rejects, running nothing, where the database
- * ran a migration the project lacks, has edited or orders differently.
+ * project's, from the working directory.
  */
 export function migrate(db: MigrationConnection): Promise<string[]>;
 /**
@@ -359,8 +221,7 @@ export function migrate(arg?: MigrationStorage | MigrationConnection | ServerCli
     return runMigrations(arg, embedded as readonly Migration[]);
   }
   // A promise that rejects, never a throw, where the build-time half can't be loaded.
-  if (isConnection(arg)) return Promise.resolve().then(projectMigrations).then((list) => runMigrationsOn(arg, list));
-  if (isServerClient(arg)) return Promise.resolve().then(() => deployOnClient(arg));
+  if (isConnection(arg) || isServerClient(arg)) return Promise.resolve().then(() => deployOnClient(arg));
   // Anything else but options, as a client with no exec or prepare, would deploy to the project's database instead.
   if (arg !== undefined && (typeof arg !== "object" || arg === null || Object.keys(arg).some((key) => key !== "url"))) return Promise.reject(new TypeError("reylo: migrate takes a Durable Object's ctx.storage, an app's own SQLite connection with exec(sql) and prepare(sql), as Turso's @tursodatabase/database gives, a Postgres or MySQL client (pg, postgres.js, mysql2), or { url }"));
   return Promise.resolve(arg ?? {}).then((options) => buildTime().migrate(options));

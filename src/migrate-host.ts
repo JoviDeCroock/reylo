@@ -1,4 +1,4 @@
-// `migrate(client)` on Postgres and MySQL (src/migrate.ts): Reylo Migrate's own deploy, the Rust of
+// `migrate(client)` on Postgres and MySQL, and `migrate(db)` on SQLite (src/migrate.ts): Reylo Migrate's own deploy, the Rust of
 // engine/migrate built to WebAssembly (engine/migrate-wasm), run on one connection of the app's own
 // client, so that a server migrates as it starts with no native binary in its install. The module
 // waits on nothing itself: each time a run stops, it asks for the rows of a statement, a statement
@@ -12,14 +12,16 @@ export type RowSet = { columns: string[]; values: (string | null)[][] };
 
 /** A connection a deploy runs on: one session for the whole run, since the run's lock is the session's. */
 export interface HostConnection {
-  readonly dialect: "postgres" | "mysql";
+  readonly dialect: "postgres" | "mysql" | "sqlite";
   /** The database's URL as a message shows it, with no password, and as the pooler check reads it. */
   readonly url: string;
+  /** On SQLite, whether the connection runs Turso's own engine, which takes `pragma foreign_keys` inside a transaction and answers `pragma foreign_key_check` with no rows before 0.9. */
+  readonly turso?: boolean;
   /** The result sets of the statements in `sql`, every value as text. */
   rows(sql: string): Promise<RowSet[]>;
   /** Runs `sql`: one statement, or on Postgres several. */
   exec(sql: string): Promise<void>;
-  /** Runs one statement with text parameters, `$1` on Postgres and `?` on MySQL. */
+  /** Runs one statement with text parameters, `$1` on Postgres and `?` on MySQL and SQLite. */
   execWith(sql: string, params: readonly string[]): Promise<void>;
 }
 
@@ -168,7 +170,7 @@ export async function runOnHost(connection: HostConnection, files: DeployFiles, 
       throw new Error(`reylo: the deploy stopped${message ? `: ${message}` : ""}`);
     }
   };
-  const handle = call(() => x.reylo_start(...put(JSON.stringify({ command, dialect: connection.dialect, url: connection.url, ...files }))));
+  const handle = call(() => x.reylo_start(...put(JSON.stringify({ command, dialect: connection.dialect, url: connection.url, turso: connection.turso === true, ...files }))));
   try {
     while (call(() => x.reylo_poll(handle)) === 0) {
       const request = JSON.parse(read(call(() => x.reylo_request(handle)))) as { op: string; sql: string; params: string[]; ms: number };

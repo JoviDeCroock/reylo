@@ -1,6 +1,5 @@
 //! The corpus of SQLite migrations `tests/atomicity.json`, each with the first statement that controls
-//! the transaction, held to `atomicity_problem`; the run time's reader, `transactionControl` in
-//! src/migration-text.ts, is held to the same file.
+//! the transaction, held to `atomicity_problem`.
 
 use reylo_migrate::{sql::atomicity_problem, Dialect};
 

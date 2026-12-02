@@ -846,7 +846,7 @@ const db = await connect("app.db");
 await migrate(db);
 ```
 
-On Postgres and MySQL it's the same deploy the command line runs, built to WebAssembly, and it runs on Node, Bun and Deno. A run holds a session, so connect directly, never through a transaction pooler. Neon's `-pooler` hosts and Supabase's port 6543 are refused.
+It's the same deploy the command line runs, built to WebAssembly for Node, Bun and Deno. On Postgres and MySQL a run holds a session, so connect directly, never through a transaction pooler. On Postgres, Neon's `-pooler` hosts and Supabase's port 6543 are refused.
 
 Reylo's Vite, Rollup, Rolldown and esbuild plugins bundle your migrations when you pass a connection to `migrate`. Next.js's `withReylo` does too, along with `rule()` from `reylo/webpack` on webpack and Rspack. Calling `migrate()` or `migrate({ url })` always reads `reylo/` or [`dir`](/docs/configuration#dir) at run time. So do unbundled setups and configs that keep `reylo` external: ship that directory and start from the project root. This applies to Postgres, MySQL and SQLite alike.
 

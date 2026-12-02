@@ -264,7 +264,7 @@ const db = await connect("app.db");
 const ran = await migrate(db);
 ```
 
-Each locked migration the database hasn't run runs in a transaction with its row in `__reylo_migrations`. It rejects, running nothing, on a draft or on an edit to a migration the database ran.
+It runs the command line's deploy, applying each pending migration with its `__reylo_migrations` row in a transaction. It runs nothing and rejects drafts, edited migrations or a database changed by hand since the last deploy. On Turso's engine it also rejects any migration that turns foreign keys on. Turso applies that pragma inside the transaction, where dropping a referenced table can cascade to other rows.
 
 Reylo types the SQL of Turso's own engine too, with `@tursodatabase/database` in your `package.json`. Index a table with `using fts`, and search it with `fts_match`:
 
