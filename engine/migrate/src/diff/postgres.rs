@@ -620,7 +620,7 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
 
     // Relations: tables, partitioned tables, views, materialized views, foreign tables, composite types.
     let mut relations: BTreeMap<u32, (String, String)> = BTreeMap::new();
-    let table_am = crate::catalog::table_access_method(db).await;
+    let table_am = crate::catalog::table_access_method(db.is_dsql());
     let rels = db
         .rows(&format!(
             "select c.oid, c.reltype, format('%I.%I', n.nspname, c.relname) as name, c.relkind as kind, c.relpersistence as persistence,
@@ -690,7 +690,7 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
     // child's inherited checks), by name and definition: a table that joins or leaves another keeps
     // those the server carries across (`constraints_carried`).
     let mut constraint_lines: BTreeMap<u32, Vec<String>> = BTreeMap::new();
-    let constraint_def = crate::catalog::constraint_def(db).await;
+    let constraint_def = crate::catalog::constraint_def(db.is_dsql());
     for r in db
         .rows(&format!(
             "select co.conrelid as reloid, format('%I', co.conname) as name, {constraint_def} as def,
@@ -787,7 +787,7 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
 
     // Columns, by relation.
     let mut columns: BTreeMap<u32, Vec<Row>> = BTreeMap::new();
-    let compressed = crate::catalog::compressed(db).await;
+    let compressed = crate::catalog::compressed(db.is_dsql());
     for r in db
         .rows(&format!(
             "select a.attrelid as rel, a.attnum as num, format('%I', a.attname) as name, format_type(a.atttypid, a.atttypmod) as type, a.attnotnull as notnull,
@@ -1346,7 +1346,7 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
         grants(&mut s, r.text("acl"), r.text("name"), &column, "sequence");
     }
 
-    let index_def = crate::catalog::index_def(db).await;
+    let index_def = crate::catalog::index_def(db.is_dsql());
     let indexes = db
         .rows(&format!(
             "select i.indexrelid as oid, i.indrelid as rel, format('%I.%I', n.nspname, c.relname) as name, {index_def} as def,
@@ -1923,7 +1923,7 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
         });
     }
 
-    let user_casts = crate::catalog::user_cast(db, "c").await;
+    let user_casts = crate::catalog::user_cast(db.is_dsql(), "c");
     for r in db
         .rows(&format!(
             "select c.oid, c.castsource, format_type(c.castsource, null) as src, format_type(c.casttarget, null) as tgt, case when c.castfunc <> 0 then format('%s', c.castfunc::regprocedure) end as func,

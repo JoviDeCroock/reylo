@@ -529,9 +529,10 @@ fn pg_row(row: &tokio_postgres::SimpleQueryRow) -> Row {
 
 /// The rows of each of `sqls` over Postgres's simple protocol, in their order, every one sent before
 /// the first answer is read: they wait on the network once, where one at a time they would wait once
-/// each. The server still runs them one after another, each as its own statement.
+/// each. The server still runs them one after another, each as its own statement, so each answers
+/// alone, a failure included.
 #[cfg(feature = "cli")]
-async fn pg_rows_each(client: &tokio_postgres::Client, sqls: &[String]) -> Result<Vec<Vec<Row>>, Error> {
+async fn pg_rows_each(client: &tokio_postgres::Client, sqls: &[String]) -> Result<Vec<Result<Vec<Row>, Error>>, Error> {
     use futures_util::StreamExt;
     let mut sent = Vec::with_capacity(sqls.len());
     for sql in sqls {
@@ -540,15 +541,81 @@ async fn pg_rows_each(client: &tokio_postgres::Client, sqls: &[String]) -> Resul
     let mut out = Vec::with_capacity(sent.len());
     for answer in sent {
         let mut answer = std::pin::pin!(answer);
-        let mut rows = Vec::new();
+        let mut rows = Ok(Vec::new());
         while let Some(message) = answer.next().await {
-            if let tokio_postgres::SimpleQueryMessage::Row(row) = message.map_err(pg_error)? {
-                rows.push(pg_row(&row));
+            match (message, &mut rows) {
+                (Ok(tokio_postgres::SimpleQueryMessage::Row(row)), Ok(rows)) => rows.push(pg_row(&row)),
+                (Err(e), Ok(_)) => rows = Err(pg_error(e)),
+                _ => {}
             }
         }
         out.push(rows);
     }
     Ok(out)
+}
+
+/// How many of `sqls`, from the first, go in one MySQL query: as many as its text holds within
+/// `budget` bytes, each on lines of its own, and at least one.
+#[cfg(feature = "cli")]
+pub(crate) fn together(sqls: &[String], budget: usize) -> usize {
+    let mut length = 0;
+    let n = sqls.iter().take_while(|sql| {
+        length += sql.len() + 3;
+        length <= budget
+    });
+    n.count().max(1)
+}
+
+/// The rows of each of `sqls` on MySQL, in their order, as few queries of them as hold within
+/// `budget` bytes each, which a server that takes no larger packet closes the connection on: they
+/// wait on the network once each, where one at a time they would wait once per statement. The
+/// server stops at a statement that fails, whose error is its own, and the rest go again together
+/// after it. A first statement that fails may be the server refusing statements together (a
+/// proxy's), so the rest go one by one.
+#[cfg(feature = "cli")]
+async fn mysql_rows_each(conn: &mut mysql_async::Conn, sqls: &[String], budget: usize) -> Result<Vec<Result<Vec<Row>, Error>>, Error> {
+    use mysql_async::prelude::Queryable;
+    let mut out: Vec<Result<Vec<Row>, Error>> = Vec::with_capacity(sqls.len());
+    let mut allowed = true;
+    while out.len() < sqls.len() {
+        let rest = &sqls[out.len()..];
+        let rest = &rest[..together(rest, budget)];
+        if !allowed || rest.len() == 1 {
+            out.push(conn.query::<mysql_async::Row, _>(rest[0].as_str()).await.map(|rows| rows.iter().map(mysql_row).collect()).map_err(mysql_error));
+            continue;
+        }
+        let start = out.len();
+        // Each on lines of its own, so that a comment closing one ends before the separator.
+        let failed = match conn.query_iter(rest.join("\n;\n")).await {
+            Err(e) => Some(mysql_error(e)),
+            Ok(mut answers) => {
+                let mut failed = None;
+                for _ in rest {
+                    match answers.collect::<mysql_async::Row>().await {
+                        Ok(rows) => out.push(Ok(rows.iter().map(mysql_row).collect())),
+                        Err(e) => {
+                            failed = Some(mysql_error(e));
+                            break;
+                        }
+                    }
+                }
+                failed
+            }
+        };
+        match failed {
+            Some(_) if out.len() == start => allowed = false,
+            Some(e) => out.push(Err(e)),
+            None => {}
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(feature = "cli")]
+fn mysql_row(row: &mysql_async::Row) -> Row {
+    let columns = row.columns_ref().iter().map(|c| c.name_str().into_owned()).collect();
+    let values = (0..row.len()).map(|i| row.as_ref(i).and_then(mysql_text)).collect();
+    Row { columns, values }
 }
 
 /// A connection to the Postgres database a URL names, as the engine opens one (its TLS, timeout and
@@ -706,14 +773,7 @@ impl Db {
             #[cfg(feature = "cli")]
             Db::Mysql(conn) => {
                 let rows: Vec<mysql_async::Row> = conn.query(sql).await.map_err(mysql_error)?;
-                Ok(rows
-                    .into_iter()
-                    .map(|row| {
-                        let columns = row.columns_ref().iter().map(|c| c.name_str().into_owned()).collect();
-                        let values = (0..row.len()).map(|i| row.as_ref(i).and_then(mysql_text)).collect();
-                        Row { columns, values }
-                    })
-                    .collect())
+                Ok(rows.iter().map(mysql_row).collect())
             }
             #[cfg(feature = "cli")]
             Db::Sqlite(conn) => {
@@ -738,17 +798,25 @@ impl Db {
         }
     }
 
-    /// The rows of each of `sqls`, in their order, as [`Db::rows`] reads them. On Postgres they are
-    /// sent at once and wait on the network once: a read of the catalog is dozens of statements, and
-    /// a server across the internet answers each a round trip later.
-    pub async fn rows_each(&mut self, sqls: &[String]) -> Result<Vec<Vec<Row>>, Error> {
-        #[cfg(feature = "cli")]
-        if let Db::Postgres(client, _) = self {
-            return pg_rows_each(client, sqls).await;
+    /// The rows of each of `sqls`, in their order, each as [`Db::rows`] would read it alone, a
+    /// failure included. On Postgres and MySQL they are sent at once and wait on the network once: a
+    /// read of the catalog is dozens of statements, and a server across the internet answers each a
+    /// round trip later. On MySQL they go as one query of as many as hold within `budget` bytes, the
+    /// server's largest packet. The `Err` is a connection lost before they were sent.
+    pub async fn rows_each(&mut self, sqls: &[String], budget: usize) -> Result<Vec<Result<Vec<Row>, Error>>, Error> {
+        // A host's session, the one there is without the command line's clients, reads one at a time.
+        #[cfg(not(feature = "cli"))]
+        let _ = budget;
+        match self {
+            #[cfg(feature = "cli")]
+            Db::Postgres(client, _) => return pg_rows_each(client, sqls).await,
+            #[cfg(feature = "cli")]
+            Db::Mysql(conn) => return mysql_rows_each(conn, sqls, budget).await,
+            _ => {}
         }
         let mut out = Vec::with_capacity(sqls.len());
         for sql in sqls {
-            out.push(self.rows(sql).await?);
+            out.push(self.rows(sql).await);
         }
         Ok(out)
     }
