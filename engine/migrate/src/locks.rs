@@ -2102,7 +2102,7 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
     // after counts.
     let (opens, closes) = crate::diff::postgres::SEQUENCE_READ;
     let lines: Vec<&str> = m.sql.lines().collect();
-    let reads: Vec<(usize, &str)> = lines.iter().enumerate().filter(|(_, l)| l.contains("set_config('reylo.sequence_goal', goal::text")).filter_map(|(k, l)| l.strip_prefix(opens).and_then(|rest| rest.split_once(closes)).map(|(s, _)| (k, s))).collect();
+    let reads: Vec<(usize, &str)> = lines.iter().enumerate().filter(|(_, l)| l.contains("set_config('reylo.sequence_goal', goal::text")).filter_map(|(k, l)| l.strip_prefix(opens).and_then(|rest| rest.split_once(closes)).map(|(s, _)| (k, s))).filter(|(_, s)| crate::held::one_expression(s)).collect();
     // Each column the sequence gives values to: its table, the table's oid and name, its number and
     // name, and the indexes that serve it.
     type Fed = Vec<(String, String, String, String, String, Vec<String>)>;

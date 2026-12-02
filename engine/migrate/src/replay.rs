@@ -67,6 +67,8 @@ struct Lane {
 
 pub(crate) struct Shadows<'s> {
     pub(crate) server: &'s mut Server,
+    /// The target's URL.
+    url: String,
     cache: Option<Cache>,
     lanes: Vec<Lane>,
 }
@@ -76,7 +78,7 @@ impl<'s> Shadows<'s> {
     /// step the run may replay.
     pub(crate) async fn new(server: &'s mut Server, url: &str, root: &Path, cache: &Path, texts: &[&str]) -> Shadows<'s> {
         let cache = Cache::open(server, url, root, cache, texts).await;
-        Shadows { server, cache, lanes: vec![] }
+        Shadows { server, url: url.to_string(), cache, lanes: vec![] }
     }
 
     pub(crate) fn lane(&mut self) -> usize {
@@ -195,6 +197,7 @@ impl<'s> Shadows<'s> {
             if k > 0 && d == Dialect::Sqlite && !self.lanes[l].steps[k - 1].schema {
                 shadow.db.exec("pragma foreign_keys = on").await?;
             }
+            crate::past::made(&shadow.name, self.server, &self.url);
             let lane = &mut self.lanes[l];
             lane.shadow = Some(shadow);
             lane.at = k;
@@ -210,7 +213,16 @@ impl<'s> Shadows<'s> {
             let pg_cron = self.before(l, &step.sql).await?;
             let lane = &mut self.lanes[l];
             let db = &mut lane.shadow.as_mut().expect("a shadow").db;
-            let result = if step.schema { db.script(&step.sql).await } else { run(db, &Migration { name: step.label.clone(), time: String::new(), path: PathBuf::new(), sql: step.sql.clone() }).await };
+            // What runs is read as the grammar reads it, or not run.
+            let checked = match crate::held::written(&step.sql, d) {
+                Ok(()) => crate::held::readable(db).await,
+                Err(e) => Err(e),
+            };
+            let result = match checked {
+                Err(e) => Err(e),
+                Ok(()) if step.schema => db.script(&step.sql).await,
+                Ok(()) => run(db, &Migration { name: step.label.clone(), time: String::new(), path: PathBuf::new(), sql: step.sql.clone() }).await,
+            };
             count(|s| s.replayed += 1);
             lane.at = i + 1;
             let result = self.after(l, pg_cron, result).await?;
@@ -266,7 +278,15 @@ impl<'s> Shadows<'s> {
     /// Runs the migration `m` on lane `l`'s database, for a command that writes to it.
     pub(crate) async fn run(&mut self, l: usize, m: &Migration) -> Result<(), Error> {
         let pg_cron = self.before(l, &m.sql).await?;
-        let result = run(self.db(l), m).await;
+        let d = self.server.dialect();
+        let db = self.db(l);
+        let result = match crate::held::written(&m.sql, d) {
+            Ok(()) => match crate::held::readable(db).await {
+                Ok(()) => run(db, m).await,
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        };
         self.after(l, pg_cron, result).await?
     }
 

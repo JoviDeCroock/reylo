@@ -726,10 +726,10 @@ impl Db {
         let mut locked = false;
         for statement in crate::sql::split_statements(sql, Dialect::Mysql) {
             let restore = if crate::sql::alters_table(&statement) { self.make_strict().await? } else { None };
-            let ran = self.exec(&statement.text).await;
+            let ran = self.exec_each(&statement.text).await;
             // The session's own mode is set back whether the change ran or failed.
             let back = match restore {
-                Some(mode) => self.exec(&set_sql_mode(&mode)).await,
+                Some(mode) => self.restore_mode(&mode).await,
                 None => Ok(()),
             };
             if let Err(e) = ran.and(back) {
@@ -739,6 +739,24 @@ impl Db {
             locked = (locked || crate::sql::locks_tables(&statement)) && !crate::sql::unlocks_tables(&statement);
         }
         Ok(())
+    }
+
+    /// Runs a text of a MySQL script, whole, or where it is the project's and this is a shadow, one
+    /// statement at a time as the server reads it ([`crate::held`]).
+    async fn exec_each(&mut self, text: &str) -> Result<(), Error> {
+        #[cfg(feature = "cli")]
+        {
+            let mut text = text;
+            while !text.is_empty() {
+                let (one, rest) = crate::held::next(self, text).await?;
+                self.exec(one).await?;
+                crate::held::sent(self, one).await?;
+                text = rest;
+            }
+            Ok(())
+        }
+        #[cfg(not(feature = "cli"))]
+        self.exec(text).await
     }
 
     /// Releases the tables a MySQL script locked (`lock tables`) and failed before it unlocked them,
@@ -756,6 +774,13 @@ impl Db {
         let Some(changed) = table_change_mode(&mode) else { return Ok(None) };
         self.exec(&set_sql_mode(&changed)).await?;
         Ok(Some(mode))
+    }
+
+    /// Sets a MySQL session back to the mode [`Db::make_strict`] gave.
+    async fn restore_mode(&mut self, mode: &str) -> Result<(), Error> {
+        #[cfg(feature = "cli")]
+        crate::held::changed(self);
+        self.exec(&set_sql_mode(mode)).await
     }
 
     /// Runs a script as [`Db::script`] does, and gives what each statement that returns rows returned,
@@ -879,14 +904,32 @@ impl Db {
                         },
                         false => None,
                     };
-                    let Db::Mysql(conn) = &mut *self else { unreachable!("a MySQL session") };
-                    let ran = conn.query_drop(&statement.text).await;
+                    let (mut ran, mut refused, mut text) = (Ok(()), None, statement.text.as_str());
+                    while !text.is_empty() && ran.is_ok() && refused.is_none() {
+                        match crate::held::next(self, text).await {
+                            Ok((one, rest)) => {
+                                let Db::Mysql(conn) = &mut *self else { unreachable!("a MySQL session") };
+                                ran = conn.query_drop(one).await;
+                                if ran.is_ok() {
+                                    if let Err(e) = crate::held::sent(self, one).await {
+                                        refused = Some(e);
+                                    }
+                                }
+                                text = rest;
+                            }
+                            Err(e) => refused = Some(e),
+                        }
+                    }
                     // The session's own mode is set back whether the change ran or failed; failing to
                     // after it ran leaves the change in place.
                     let back = match restore {
-                        Some(mode) => self.exec(&set_sql_mode(&mode)).await,
+                        Some(mode) => self.restore_mode(&mode).await,
                         None => Ok(()),
                     };
+                    if let Some(e) = refused {
+                        self.unlock(locked).await;
+                        return Err(Ran::Failed(e));
+                    }
                     if let Err(e) = ran {
                         self.unlock(locked).await;
                         return Err(failed(mysql_error(e), Dialect::Mysql));
