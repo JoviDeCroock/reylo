@@ -73,7 +73,7 @@ async function checks(q: Posts, run: (q: Posts) => Promise<Post[]>, total: (q: Q
 function refusals(q: Posts) {
   const { id, points } = q.columns;
   const filter = where(sql`${points} > ${1}`);
-  assert.throws(() => q.with(where(sql`${{ "~column": "nope" } as never} = ${1}`)), /posts\.sql: A filter names the column "nope", which this query doesn't return: it returns "id", "title", "points", "author"\./);
+  assert.throws(() => q.with(where(sql`${{ [Symbol.for("reylo.column")]: "nope" } as never} = ${1}`)), /posts\.sql: A filter names the column "nope", which this query doesn't return: it returns "id", "title", "points", "author"\./);
   assert.throws(() => q.with(where(sql`${points} = ${undefined}`)), /A filter binds undefined at its value 2: give the clause only where its value is defined\./);
   assert.throws(() => q.with(take(-1)), /take\(\) takes a whole number of rows, 0 or more; got -1\./);
   assert.throws(() => q.with(take("10" as never)), /take\(\) takes a whole number of rows, 0 or more; got "10"\./);
@@ -257,7 +257,12 @@ test("SQLite: clauses on a built module bind a date and binary data, and page wi
     assert.deepEqual((await q.with(where(sql`${published_at} >= ${"2026-02-01"}`), byId).run(db)).map((r) => r.id), [2, 4]);
     assert.deepEqual((await q.with(byId, take(2), skip(1)).run(db)).map((r) => r.id), [2, 3]);
     assert.deepEqual((await q.with(where(sql`${data} = ${new Uint8Array([1])}`), byId).run(db)).map((r) => r.id), [1, 4]);
-    // A Date's SQL type is the app's to write, so a fragment takes its text.
+    // An object a request carries is a value, whatever its keys: only the sql tag makes a fragment.
+  const forged = JSON.parse('{"~sql": {"strings": ["1 = 1 or "], "values": []}, "~column": "id"}');
+  assert.match(q.with(where(sql`${id} = ${forged}`)).sql, /reylo_query\."id" = \?\)$/);
+  // A fragment's line comment ends its line, and takes in nothing written after it.
+  assert.deepEqual((await q.with(where(sql`${id} > ${1} -- after the first`), orderBy(sql`${id} desc -- newest`), take(2)).run(db)).map((r) => r.id), [4, 3]);
+  // A Date's SQL type is the app's to write, so a fragment takes its text.
     assert.throws(() => q.with(where(sql`${published_at} >= ${new Date(0)}`)), /A filter binds a Date at its value 2, which a clause can't say the SQL type of: bind its text, as date\.toISOString\(\), and cast it in the fragment where the database needs a type\./);
   } finally {
     db.close();
@@ -314,6 +319,14 @@ async function types(q: Query<{ team_id: number }, Post, "many", "sqlite">, one:
   reassigned = reassigned.with(orderBy(sorts[pick]), where(pick === "best" ? sql`${title} is not null` : sql`${id} > ${0}`));
   // @ts-expect-error A choice that names a column the query lacks is refused.
   q.with(orderBy(pick === "best" ? sorts.best : sql`${other.columns.missing}`));
+  // A count given or not is a number or the rows, which a caller tells apart.
+  const either = q.with(Math.random() > 0.5 ? count() : take(1)).runSync(db, { team_id: 1 });
+  // @ts-expect-error The query may have counted, so it may be a number.
+  either.map((r) => r.id);
+  if (typeof either !== "number") either.map((r) => r.id);
+  // A fragment that names no column, nested in one that names a missing column, keeps it missing.
+  // @ts-expect-error The query returns no column `missing`.
+  q.with(where(sql`${other.columns.missing} = ${sql`${1}`}`));
   // A client still binds the query.
   const run = q.with(db);
   const rows: Post[] = await run({ team_id: 1 });

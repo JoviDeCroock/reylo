@@ -19,7 +19,7 @@ import { sqlite, sqliteDrivers } from "./decode-sqlite.ts";
 import { clickhouse } from "./decode-clickhouse.ts";
 import { listening, type QueryTrace } from "./trace.ts";
 import { buildTime, type AnalyzeInput, type StatementDescriptor } from "./build-time.ts";
-import { columnsOf, isClause, type Clause, type Column } from "./clauses.ts";
+import { CLAUSE, columnsOf, isClause, type Clause, type Column } from "./clauses.ts";
 
 export { count, orderBy, skip, sql, take, where } from "./clauses.ts";
 export type { Clause, Column, Fragment } from "./clauses.ts";
@@ -161,10 +161,13 @@ export interface Query<Params, Row, C extends Cardinality, D extends Dialect, E 
    *
    * @preview A new release may change it.
    */
-  with<const Cs extends readonly [Clause<Row, "rows" | "count">, ...Clause<Row, "rows" | "count">[]]>(...clauses: C extends "many" ? Cs : never): Cs extends readonly [...unknown[], Clause<never, "count">] ? Query<Params, number, "one", D, E> : this;
+  with<const Cs extends readonly [Clause<Row, "rows" | "count">, ...Clause<Row, "rows" | "count">[]]>(...clauses: C extends "many" ? Cs : never): Cs extends readonly [...unknown[], infer Last] ? Counted<Last, Query<Params, number, "one", D, E>, this> : this;
   /** The statement bound to a client, such as a transaction: `const get = q.with(tx); await get({ id: 1 })`. */
   with(client: ClientFor<D>): (...params: ParamsArg<Params>) => Promise<Materialize<Row, C>>;
 }
+
+/** What a query with clauses returns, by its last clause: one number after a count, each where it may be either. */
+type Counted<Last, Count, Rows> = Last extends Clause<never, "count"> ? Count : Rows;
 
 /** A query's columns, by name, for the `sql` tag. */
 export type QueryColumns<Row> = Row extends object ? { readonly [K in keyof Row & string]: Column<K, Row[K]> } : {};
@@ -401,7 +404,7 @@ function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: 
     }) as Query<Params, Row, C, D>["trySync"],
     // A clause is a query with it; any other argument is a client to run on. The clauses assemble the
     // query themselves (src/clauses.ts), so a query holds nothing of them.
-    with: ((first: unknown, ...rest: Clause[]) => (isClause(first) ? queryOf(first["~clause"].assemble(module, [first, ...rest]), readOnly) : (params?: Params) => run(first as ClientFor<D>, params ?? ({} as Params)))) as Query<Params, Row, C, D>["with"],
+    with: ((first: unknown, ...rest: Clause[]) => (isClause(first) ? queryOf(first[CLAUSE].assemble(module, [first, ...rest]), readOnly) : (params?: Params) => run(first as ClientFor<D>, params ?? ({} as Params)))) as unknown as Query<Params, Row, C, D>["with"],
     get columns() {
       return (columns ??= columnsOf(module) as QueryColumns<Row>);
     },

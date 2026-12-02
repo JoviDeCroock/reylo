@@ -13,16 +13,26 @@ import { ParameterError, type Kind } from "./values.ts";
 import { allValueChecks } from "./value-checks.ts";
 import type { EngineType } from "./engine-type.ts";
 
+// What marks a column, a fragment and a clause: registered symbols, which no JSON a request carries
+// can hold, so a value the app binds is never read as SQL, and a query another copy of reylo built
+// takes them too.
+/** The key of a column's name. */
+export const COLUMN: unique symbol = Symbol.for("reylo.column");
+/** The key of a fragment's text and values. */
+export const FRAGMENT: unique symbol = Symbol.for("reylo.fragment");
+/** The key of a clause's body. */
+export const CLAUSE: unique symbol = Symbol.for("reylo.clause");
+
 /** A column of a query's rows, from its `.columns`, which `sql` writes as the column's name. */
 export interface Column<K extends string = string, V = unknown> {
-  readonly "~column": K;
+  readonly [COLUMN]: K;
   /** The column's type, for the type check alone. */
   readonly "~value"?: V;
 }
 
 /** A fragment of SQL from the `sql` tag: its text, and between each piece a column, a value it binds, or another fragment. */
 export interface Fragment<Need = unknown> {
-  readonly "~sql": { readonly strings: readonly string[]; readonly values: readonly unknown[] };
+  readonly [FRAGMENT]: { readonly strings: readonly string[]; readonly values: readonly unknown[] };
   /** The columns the fragment names, for the type check alone: a query whose rows lack one takes no clause of it. */
   readonly "~need"?: (row: Need) => void;
 }
@@ -42,7 +52,7 @@ export type Assemble = <D extends Dialect>(module: QueryModule<D>, clauses: read
  * returns one number.
  */
 export interface Clause<Need = unknown, Out extends "rows" | "count" = "rows"> {
-  readonly "~clause": ClauseBody;
+  readonly [CLAUSE]: ClauseBody;
   readonly "~need"?: (row: Need) => void;
   readonly "~out"?: Out;
 }
@@ -50,10 +60,13 @@ export interface Clause<Need = unknown, Out extends "rows" | "count" = "rows"> {
 type Intersection<U> = (U extends unknown ? (u: U) => void : never) extends (i: infer I) => void ? I : never;
 
 /** The columns a fragment names, or each of a union of fragments, any of which a clause may be given. */
-type FragmentNeed<F> = Intersection<F extends Fragment<infer N> ? N : never>;
+type FragmentNeed<F> = Intersection<F extends Fragment<infer N> ? Named<N> : never>;
+
+// A fragment that names no column needs nothing, which a union would take for everything.
+type Named<N> = unknown extends N ? never : N;
 
 /** The columns a fragment's values name: each column's `{ name: type }`, and a nested fragment's own. */
-type NeedOf<V> = Intersection<V extends Column<infer K, infer T> ? { [k in K]: T } : V extends Fragment<infer N> ? N : never>;
+type NeedOf<V> = Intersection<V extends Column<infer K, infer T> ? { [k in K]: T } : V extends Fragment<infer N> ? Named<N> : never>;
 
 /**
  * A fragment of the app's own SQL: `sql\`${columns.title} ilike ${pattern}\``. A column from a
@@ -63,7 +76,7 @@ type NeedOf<V> = Intersection<V extends Column<infer K, infer T> ? { [k in K]: T
  * @preview A new release may change it.
  */
 export function sql<const Vs extends readonly unknown[]>(strings: TemplateStringsArray, ...values: Vs): Fragment<NeedOf<Vs[number]>> {
-  return { "~sql": { strings: [...strings], values } };
+  return { [FRAGMENT]: { strings: [...strings], values } };
 }
 
 /**
@@ -73,7 +86,7 @@ export function sql<const Vs extends readonly unknown[]>(strings: TemplateString
  * @preview A new release may change it.
  */
 export function where<F extends Fragment<any>>(fragment: F): Clause<FragmentNeed<F>> {
-  return { "~clause": { stage: "where", fragment: fragment as Fragment, assemble } };
+  return { [CLAUSE]: { stage: "where", fragment: fragment as Fragment, assemble } };
 }
 
 /**
@@ -83,7 +96,7 @@ export function where<F extends Fragment<any>>(fragment: F): Clause<FragmentNeed
  * @preview A new release may change it.
  */
 export function orderBy<F extends Fragment<any>>(fragment: F): Clause<FragmentNeed<F>> {
-  return { "~clause": { stage: "order", fragment: fragment as Fragment, assemble } };
+  return { [CLAUSE]: { stage: "order", fragment: fragment as Fragment, assemble } };
 }
 
 /**
@@ -92,7 +105,7 @@ export function orderBy<F extends Fragment<any>>(fragment: F): Clause<FragmentNe
  * @preview A new release may change it.
  */
 export function take(n: number): Clause {
-  return { "~clause": { stage: "limit", n, assemble } };
+  return { [CLAUSE]: { stage: "limit", n, assemble } };
 }
 
 /**
@@ -101,7 +114,7 @@ export function take(n: number): Clause {
  * @preview A new release may change it.
  */
 export function skip(n: number): Clause {
-  return { "~clause": { stage: "offset", n, assemble } };
+  return { [CLAUSE]: { stage: "offset", n, assemble } };
 }
 
 /**
@@ -110,19 +123,19 @@ export function skip(n: number): Clause {
  * @preview A new release may change it.
  */
 export function count(): Clause<unknown, "count"> {
-  return { "~clause": { stage: "count", assemble } };
+  return { [CLAUSE]: { stage: "count", assemble } };
 }
 
 /** Whether a value is a clause: what `.with` tells a clause from a client by. */
-export const isClause = (v: unknown): v is Clause => v !== null && typeof v === "object" && "~clause" in v;
+export const isClause = (v: unknown): v is Clause => v !== null && typeof v === "object" && CLAUSE in v;
 
-const isColumn = (v: unknown): v is Column => v !== null && typeof v === "object" && "~column" in v;
-const isFragment = (v: unknown): v is Fragment => v !== null && typeof v === "object" && "~sql" in v;
+const isColumn = (v: unknown): v is Column => v !== null && typeof v === "object" && COLUMN in v;
+const isFragment = (v: unknown): v is Fragment => v !== null && typeof v === "object" && FRAGMENT in v;
 
 /** A query's `.columns`: each column of its rows, by name, for the `sql` tag. */
 export function columnsOf(module: QueryModule): Record<string, Column> {
   const columns: Record<string, Column> = Object.create(null);
-  for (const [name] of module.columns ?? []) columns[name] = { "~column": name };
+  for (const [name] of module.columns ?? []) columns[name] = { [COLUMN]: name };
   return Object.freeze(columns);
 }
 
@@ -176,7 +189,7 @@ function assemble<D extends Dialect>(module: QueryModule<D>, given: readonly Cla
   let last: Stage = "where";
   const once = new Set<Stage>();
   for (const c of clauses) {
-    const stage = c["~clause"].stage;
+    const stage = c[CLAUSE].stage;
     if (RANK[stage] < RANK[last]) reject(`${NAME[stage]} can't come after ${NAME[last]}: a query filters and sorts its rows, then pages them, then counts them, so give it before.`);
     if (stage !== "where" && stage !== "order") {
       if (once.has(stage)) reject(`A query takes one ${NAME[stage]}.`);
@@ -220,12 +233,12 @@ function assemble<D extends Dialect>(module: QueryModule<D>, given: readonly Cla
   // A fragment's SQL: its text as written, a column as its name, a nested fragment as its own SQL,
   // and any other value bound. A value left undefined is the app's to leave out with its clause.
   const write = (fragment: Fragment, stage: string): string => {
-    const { strings, values } = fragment["~sql"];
+    const { strings, values } = fragment[FRAGMENT];
     let out = strings[0] ?? "";
     values.forEach((v, i) => {
       if (isColumn(v)) {
-        if (!names.has(v["~column"])) reject(`A ${stage} names the column "${v["~column"]}", which this query doesn't return: it returns ${[...names].map((n) => `"${n}"`).join(", ")}.`);
-        out += `reylo_query.${quote(v["~column"])}`;
+        if (!names.has(v[COLUMN])) reject(`A ${stage} names the column "${v[COLUMN]}", which this query doesn't return: it returns ${[...names].map((n) => `"${n}"`).join(", ")}.`);
+        out += `reylo_query.${quote(v[COLUMN])}`;
       } else if (isFragment(v)) out += write(v, stage);
       else if (v === undefined) reject(`A ${stage} binds undefined at its value ${i + 1}: give the clause only where its value is defined.`);
       // A fragment's value has no SQL type of its own, and each driver writes a Date as one of its
@@ -236,10 +249,16 @@ function assemble<D extends Dialect>(module: QueryModule<D>, given: readonly Cla
     });
     return out;
   };
-  const filters = clauses.filter((c) => c["~clause"].stage === "where").map((c) => `(${write(c["~clause"].fragment!, "filter")})`);
+  // A fragment that may end in a line comment ends its line, so the comment takes in none of the
+  // SQL written after it.
+  const own = (fragment: Fragment, stage: string) => {
+    const text = write(fragment, stage);
+    return /--|#/.test(text) ? `${text}\n` : text;
+  };
+  const filters = clauses.filter((c) => c[CLAUSE].stage === "where").map((c) => `(${own(c[CLAUSE].fragment!, "filter")})`);
   if (filters.length) text += ` where ${filters.join(" and ")}`;
   // A sort leaves the count of the rows as it is, so a count takes none.
-  const sorts = clauses.filter((c) => !counting && c["~clause"].stage === "order").map((c) => write(c["~clause"].fragment!, "sort"));
+  const sorts = clauses.filter((c) => !counting && c[CLAUSE].stage === "order").map((c) => own(c[CLAUSE].fragment!, "sort"));
   if (sorts.length) text += ` order by ${sorts.join(", ")}`;
   const rows = (n: number | undefined, what: string): number => {
     if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 0) reject(`${what} takes a whole number of rows, 0 or more; got ${typeof n === "string" ? JSON.stringify(n) : String(n)}.`);
@@ -247,11 +266,11 @@ function assemble<D extends Dialect>(module: QueryModule<D>, given: readonly Cla
   };
   // The page is bound, as a statement's own `limit :n` is, so that every page is one statement,
   // which a driver prepares once.
-  const limit = clauses.find((c) => c["~clause"].stage === "limit");
-  const offset = clauses.find((c) => c["~clause"].stage === "offset");
-  if (limit) text += ` limit ${bind(rows(limit["~clause"].n, "take()"), "int", "take")}`;
+  const limit = clauses.find((c) => c[CLAUSE].stage === "limit");
+  const offset = clauses.find((c) => c[CLAUSE].stage === "offset");
+  if (limit) text += ` limit ${bind(rows(limit[CLAUSE].n, "take()"), "int", "take")}`;
   else if (offset && dialect !== "postgres") text += dialect === "mysql" ? " limit 18446744073709551615" : " limit -1";
-  if (offset) text += ` offset ${bind(rows(offset["~clause"].n, "skip()"), "int", "skip")}`;
+  if (offset) text += ` offset ${bind(rows(offset[CLAUSE].n, "skip()"), "int", "skip")}`;
   // Each stand-in as the dialect's placeholder, its mark at its place in the text, which a driver
   // that takes the statement in pieces or writes values into it reads.
   const head = opening.length + inner.length;
