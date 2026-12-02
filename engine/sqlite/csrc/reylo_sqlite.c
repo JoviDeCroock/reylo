@@ -784,6 +784,12 @@ static int refusesNull(Expr *p, Table *pTab, int iCol){
 ** sign, a NOT, a cast) has among its operands. A function counts for nothing: SQLite keeps no
 ** record of which ones answer NULL for NULL. A generated column marked for the first time goes on
 ** aStack, so that its own expression is read in turn. */
+/* Whether p is a NULL as written, cast or not. */
+static int isNullLiteral(Expr *p){
+  while( p && (p->op==TK_CAST || p->op==TK_COLLATE || p->op==TK_SPAN || p->op==TK_UPLUS) ) p = p->pLeft;
+  return p!=0 && p->op==TK_NULL;
+}
+
 static void strictInputs(Expr *p, Table *pTab, u8 *aMark, int *aStack, int *pnStack){
   int i;
   if( p==0 ) return;
@@ -799,6 +805,47 @@ static void strictInputs(Expr *p, Table *pTab, u8 *aMark, int *aStack, int *pnSt
       strictInputs(p->pLeft, pTab, aMark, aStack, pnStack);
       strictInputs(p->pRight, pTab, aMark, aStack, pnStack);
       return;
+    case TK_CASE: {
+      /* A CASE is NULL wherever a column is where each result it can give is, a NULL or NULL
+      ** wherever that column is, a CASE with no ELSE giving NULL where no WHEN holds: whichever
+      ** WHEN holds, it is NULL. The list holds each WHEN and its result in turn, then the ELSE. */
+      ExprList *pList = p->x.pList;
+      u8 *aAll, *aOne;
+      int *aSkip;
+      int j, nSkip, any = 0;
+      if( pList==0 || pTab->nCol<=0 ) return;
+      aAll = sqlite3_malloc64(pTab->nCol);
+      aOne = sqlite3_malloc64(pTab->nCol);
+      aSkip = sqlite3_malloc64(sizeof(int)*(sqlite3_uint64)pTab->nCol);
+      if( aAll && aOne && aSkip ){
+        for(j=0; j<pList->nExpr; j++){
+          Expr *pResult = pList->a[j].pExpr;
+          if( (j&1)==0 && j+1<pList->nExpr ) continue;
+          if( pResult==0 || isNullLiteral(pResult) ) continue;
+          memset(aOne, 0, pTab->nCol);
+          nSkip = 0;
+          strictInputs(pResult, pTab, aOne, aSkip, &nSkip);
+          if( !any ){
+            memcpy(aAll, aOne, pTab->nCol);
+            any = 1;
+          }else{
+            for(i=0; i<pTab->nCol; i++) aAll[i] &= aOne[i];
+          }
+        }
+        for(i=0; any && i<pTab->nCol; i++){
+          if( (aAll[i] & GEN_REFUSED)==0 ) continue;
+          aMark[i] |= GEN_REFUSED;
+          if( (pTab->aCol[i].colFlags & COLFLAG_GENERATED)!=0 && (aMark[i] & GEN_READ)==0 ){
+            aMark[i] |= GEN_READ;
+            aStack[(*pnStack)++] = i;
+          }
+        }
+      }
+      sqlite3_free(aAll);
+      sqlite3_free(aOne);
+      sqlite3_free(aSkip);
+      return;
+    }
     default: return;
   }
   if( i<0 || i>=pTab->nCol ) return;

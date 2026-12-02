@@ -187,7 +187,13 @@ pub(crate) async fn generated(case: &Path, server: &mut Server, statements: &[(S
         let mut conn = session(&server.opts, Some(&db), None).await?;
         let mut checked = crate::generate::Checked::default();
         for (file, sql) in statements {
-            checked.add(file, sql, analyze(&mut conn, sql).await);
+            match analyze(&mut conn, sql).await {
+                Err(e) => match refused_when_run(&mut conn, sql, &e).await {
+                    Some(why) => checked.refused.push((file.clone(), why)),
+                    None => checked.add(file, sql, Err(e)),
+                },
+                analysis => checked.add(file, sql, analysis),
+            }
         }
         if let Err(e) = same_under_other_settings(server, &db, None, &name, &checked.analyzed, &Map::new()).await {
             checked.problems.push(e);
@@ -205,6 +211,21 @@ pub(crate) async fn generated(case: &Path, server: &mut Server, statements: &[(S
     .await;
     let _ = server.admin.query_drop(format!("DROP DATABASE IF EXISTS `{db}`")).await;
     outcome
+}
+
+/// The server's error where running a statement fails as the engine's analysis of it did: a probe
+/// the engine prepared hit what the statement's own run hits (`EXTRACTVALUE` and `UPDATEXML` take
+/// an XPath that is no constant at prepare, and refuse it when they run), so the statement is the
+/// database's refusal rather than the engine's failure. Run once, in a transaction rolled back;
+/// a statement with placeholders runs as text the server refuses with an error of its own.
+async fn refused_when_run(conn: &mut Conn, sql: &str, engine_error: &str) -> Option<String> {
+    conn.query_drop("START TRANSACTION").await.ok()?;
+    let run = conn.query_drop(sql).await;
+    let _ = conn.query_drop("ROLLBACK").await;
+    match run {
+        Err(mysql_async::Error::Server(e)) if !e.message.is_empty() && engine_error.contains(&e.message) => Some(format!("{} ({})", e.message, e.code)),
+        _ => None,
+    }
 }
 
 /// The first row of each query on a database built by the case's `setup.sql` alone, each value

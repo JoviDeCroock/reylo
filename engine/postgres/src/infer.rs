@@ -4380,7 +4380,8 @@ fn test_nulls_with(node: &Node) -> Vec<Strict> {
 
 /// The columns an expression answers NULL for: the column itself, and through a built-in strict
 /// operator ([`POSTGRES_STRICT_OPERATORS`]), a strict function ([`POSTGRES_STRICT`]) or a cast to
-/// a built-in type, every column an operand answers NULL for.
+/// a built-in type, every column an operand answers NULL for, and through a CASE, every column
+/// each of its results answers NULL for.
 pub(crate) fn nulls_with(node: &Node) -> Vec<Strict> {
     match node.node.as_ref() {
         Some(NodeEnum::ColumnRef(c)) => {
@@ -4399,6 +4400,26 @@ pub(crate) fn nulls_with(node: &Node) -> Vec<Strict> {
         Some(NodeEnum::FuncCall(f)) if f.over.is_none() && f.agg_filter.is_none() && !f.agg_star && !f.agg_distinct && !f.func_variadic && f.agg_order.is_empty() => {
             let Some(name) = builtin_name(&f.funcname).filter(|n| POSTGRES_STRICT.contains(&n.as_str())) else { return Vec::new() };
             f.args.iter().flat_map(nulls_with).map(|s| s.calling(Kind::Function, &name, f.args.clone())).collect()
+        }
+        // A CASE is NULL for a column where each result it can give is, a NULL or NULL for that
+        // column, a CASE with no ELSE giving NULL where no WHEN holds: whichever WHEN holds, it
+        // is NULL. Its claim rests on the calls of every result's.
+        Some(NodeEnum::CaseExpr(c)) => {
+            let mut results: Vec<&Node> = Vec::new();
+            for when in &c.args {
+                match when.node.as_ref() {
+                    Some(NodeEnum::CaseWhen(w)) if w.result.is_some() => results.extend(w.result.as_deref()),
+                    _ => return Vec::new(),
+                }
+            }
+            results.extend(c.defresult.as_deref());
+            let each: Vec<Vec<Strict>> = results.into_iter().filter(|r| !is_null_literal(r)).map(nulls_with).collect();
+            let Some((first, rest)) = each.split_first() else { return Vec::new() };
+            first
+                .iter()
+                .filter(|s| rest.iter().all(|r| r.iter().any(|t| t.column == s.column)))
+                .map(|s| Strict { column: s.column.clone(), calls: s.calls.iter().chain(rest.iter().flatten().filter(|t| t.column == s.column).flat_map(|t| t.calls.iter())).cloned().collect() })
+                .collect()
         }
         Some(NodeEnum::TypeCast(t)) => {
             let target = t.type_name.as_ref().filter(|n| n.array_bounds.is_empty() && !n.setof && !n.pct_type).and_then(|n| builtin_name(&n.names));

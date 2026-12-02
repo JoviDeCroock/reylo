@@ -1,5 +1,6 @@
 coalesced.sql: at_most_one (nickname: text(UTF-8, ill-formed)?, email: text(UTF-8, ill-formed)?, id: int64) -> { nickname: TEXT(text(UTF-8, ill-formed) | bytes)?, email: TEXT(text(UTF-8, ill-formed) | bytes)? }
 generated_backward.sql: none (id: int64, b: int64, u: int64?) -> {  }
+generated_case.sql: none (id: int64, a: int64, b: int64, c: int64?, d: int64) -> {  }
 generated_chain.sql: none (id: int64, a: int64, u: int64?) -> {  }
 generated_insert.sql: none (id: int64, a: int64, b: int64, c: int64?, s: text(UTF-8, ill-formed), w: int64) -> {  }
 generated_update.sql: none (b: int64, c: int64?, s: text(UTF-8, ill-formed), w: int64, id: int64) -> {  }
@@ -8,3 +9,4 @@ insert_select.sql: one (id: int64, email: text(UTF-8, ill-formed), nickname: tex
 insert_values.sql: one (id: int64, email: text(UTF-8, ill-formed), nickname: text(UTF-8, ill-formed)) -> { id: INTEGER }
 update_set.sql: at_most_one (email: text(UTF-8, ill-formed), nickname: text(UTF-8, ill-formed), id: int64) -> { email: TEXT(text(UTF-8, ill-formed) | bytes), nickname: TEXT(text(UTF-8, ill-formed) | bytes) }
 upsert.sql: one (id: int64, email: text(UTF-8, ill-formed), nickname: text(UTF-8, ill-formed), note: text(UTF-8, ill-formed)?) -> { id: INTEGER }
+where_case.sql: many () -> { id: INTEGER, c: INTEGER(int64 | float(11,52) | text(UTF-8, ill-formed) | bytes) }

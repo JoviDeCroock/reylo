@@ -520,6 +520,7 @@ These column types and statement forms require an explicit projection or your ra
 | Non-UTF-8 bytes in `String` or `FixedString` columns, such as hashes | Encode as text with `hex(x)` or `base64Encode(x)` |
 | Empty tuples returned by `tuple()` | Omit them from the `SELECT` list |
 | Unnamed expression columns beside other columns, like `count()` | Add an alias: `count() AS orders` |
+| Columns computed from a scalar subquery when its result changes the type beyond nullability, such as decimal scale or array element type | Cast the column explicitly, such as `CAST(… AS Decimal(18, 4))` |
 | `WITH TOTALS` and the `extremes` setting | Use `WITH ROLLUP` or a second query |
 | Statements outside `SELECT`, `INSERT`, `DELETE` and `UPDATE` (such as `CREATE TABLE` or `SHOW TABLES`) | Run them directly on your client |
 

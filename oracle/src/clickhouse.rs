@@ -509,6 +509,7 @@ fn read_back(http: &Http, read: &str, params: &[(String, Named)], values: &[Stri
 
 fn check(states: &[Http], analyzed: &[(String, String, Value)], reads: &HashMap<String, String>, timeout_ms: u64) -> Report {
     let mut problems = Vec::new();
+    let mut notes = Vec::new();
     let mut tallies: Vec<Tally> = analyzed.iter().map(|_| Tally::default()).collect();
     let fields = settings(timeout_ms);
     // The reads first, on both databases; then each write once, on the first.
@@ -541,6 +542,14 @@ fn check(states: &[Http], analyzed: &[(String, String, Value)], reads: &HashMap<
             // Each run with its state's place: the seeded database is the first, the empty one the second.
             // A write runs once, or with each assignment where a read-back says what each one stored.
             let read = reads.get(file);
+            // A column's type that differs from the analysis on some runs, by the state and the
+            // column, and those another run on the same state held to: a parameter ClickHouse reads
+            // as a constant decides how it folds what it computes, so an edge value can give another
+            // type. Where another value gives the analysis's type on the same rows, the type follows
+            // the parameter's value, which the analysis cannot follow for every value (a documented
+            // limit). A row count follows the values as a WHERE's filter does, and stays checked.
+            let mut differed: Vec<(usize, String, String)> = Vec::new();
+            let mut held: std::collections::HashSet<(usize, String)> = std::collections::HashSet::new();
             let runs: Vec<(usize, &Http, &Vec<String>)> = if writes { all.iter().take(if read.is_some() { all.len() } else { 1 }).map(|values| (0, &states[0], values)).collect() } else { states.iter().enumerate().flat_map(|(state, http)| all.iter().map(move |values| (state, http, values))).collect() };
             for (state, http, values) in runs {
                 let mut request = fields.clone();
@@ -588,8 +597,13 @@ fn check(states: &[Http], analyzed: &[(String, String, Value)], reads: &HashMap<
                     // where the subquery finds a row, and the analysis marks it so.
                     let loose = (column["folded"].as_bool() == Some(true)).then(|| types::parse(described).and_then(|d| types::without_null(&d)).map(|d| d.to_string())).flatten();
                     match &came {
-                        Some(came) if came.to_string() == described || loose.as_deref() == Some(came.to_string().as_str()) => {}
-                        _ => problems.push(format!("{file}: column {name} came back as a {ty}, typed {described} (with {})", shown())),
+                        Some(came) if came.to_string() == described || loose.as_deref() == Some(came.to_string().as_str()) => {
+                            held.insert((state, format!("type of {name}")));
+                        }
+                        // A column computed from a scalar subquery the server folded in takes its type
+                        // from the rows the subquery finds, past nullability too (a documented limit).
+                        _ if column["folded"].as_bool() == Some(true) => notes.push(format!("{file}: column {name} came back as a {ty}, typed {described} (with {}): it is computed from a scalar subquery, whose answer ClickHouse folds into its type", shown())),
+                        _ => differed.push((state, format!("type of {name}"), format!("{file}: column {name} came back as a {ty}, typed {described} (with {})", shown()))),
                     }
                     named.push(came);
                 }
@@ -617,9 +631,16 @@ fn check(states: &[Http], analyzed: &[(String, String, Value)], reads: &HashMap<
                     }
                 }
             }
+            for (state, what, problem) in differed {
+                if held.contains(&(state, what)) {
+                    notes.push(format!("{problem}: another value of its parameters gives the analysis's on the same rows, so it follows the parameter's value"));
+                } else {
+                    problems.push(problem);
+                }
+            }
         }
     }
-    report(analyzed, &tallies, timeout_ms, problems, Vec::new())
+    report(analyzed, &tallies, timeout_ms, problems, notes)
 }
 
 #[cfg(test)]

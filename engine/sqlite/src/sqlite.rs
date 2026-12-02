@@ -1420,8 +1420,10 @@ fn strict_in(n: &Node, extras: &Extras) -> HashSet<(i64, String)> {
 /// concatenation, a bitwise operator, a comparison, NOT, a cast or a COLLATE, every column an
 /// operand answers NULL for; through `IN` and `BETWEEN`, every column the tested value does (a
 /// bound or a list member that is NULL leaves the answer false where another settles it); and
-/// through a built-in, every column the arguments [`strict_args`] names answer NULL for. A row
-/// value is NULL in none of its fields: `(NULL, 1) = (1, 2)` is false.
+/// through a built-in, every column the arguments [`strict_args`] names answer NULL for; through a
+/// CASE, every column each result it can give answers NULL for, a NULL answering NULL for every
+/// one and a CASE with no ELSE giving NULL where no WHEN holds. A row value is NULL in none of its
+/// fields: `(NULL, 1) = (1, 2)` is false.
 fn nulls_with(n: &Node, extras: &Extras) -> HashSet<(i64, String)> {
     match n.op.as_str() {
         "column" => n.column.clone().map(|c| HashSet::from([(n.cursor, c)])).unwrap_or_default(),
@@ -1430,6 +1432,23 @@ fn nulls_with(n: &Node, extras: &Extras) -> HashSet<(i64, String)> {
         // `x IN (SELECT …)` is false where the subquery returns no row; a list is never empty.
         "in" if n.select.is_none() => n.left.as_deref().map(|x| nulls_with(x, extras)).unwrap_or_default(),
         "function" => strict_args(n, extras).into_iter().filter_map(|i| n.args.get(i)).flat_map(|x| nulls_with(x, extras)).collect(),
+        // `list` alternates WHEN and THEN; an odd tail is the ELSE.
+        "case" => {
+            fn null(x: &Node) -> bool {
+                match x.op.as_str() {
+                    "null" => true,
+                    "cast" | "collate" => x.left.as_deref().is_some_and(null),
+                    _ => false,
+                }
+            }
+            let results = n.list.chunks(2).filter_map(|pair| if pair.len() == 2 { Some(&pair[1]) } else { None });
+            let otherwise = if n.list.len() % 2 == 1 { n.list.last() } else { None };
+            let each: Vec<HashSet<(i64, String)>> = results.chain(otherwise).filter(|x| !null(x)).map(|x| nulls_with(x, extras)).collect();
+            match each.split_first() {
+                Some((first, rest)) => first.iter().filter(|c| rest.iter().all(|r| r.contains(c))).cloned().collect(),
+                None => HashSet::new(),
+            }
+        }
         _ => HashSet::new(),
     }
 }

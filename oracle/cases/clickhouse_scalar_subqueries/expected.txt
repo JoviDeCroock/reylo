@@ -1,7 +1,9 @@
 answer.sql: many () -> { n: String(UTF-8, ill-formed)? }
 answer_of_none.sql: many () -> { n: String(UTF-8, ill-formed)? }
 case_branch.sql: many () -> { c: String(UTF-8, ill-formed)? }
+cast_answer.sql: many () -> { a: Int32[] }
 computed.sql: many () -> { n: UInt64? }
-low_cardinality.sql: many () -> { t: String(UTF-8, ill-formed) }
+low_cardinality.sql: many () -> { t: String(UTF-8, ill-formed)? }
+pruned_branch.sql: many (p: Int32[]) -> { d: Decimal(19,4)? }
 through_subquery.sql: many () -> { n: String(UTF-8, ill-formed)? }
 union_branch.sql: many () -> { n: String(UTF-8, ill-formed)? }

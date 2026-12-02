@@ -319,7 +319,10 @@ fn strip(e: &Expr) -> &Expr {
 /// the forms the parser reads apart: `SUBSTRING`, `TRIM`, `POSITION`, `EXTRACT`, `CEIL` and
 /// `FLOOR`. `[NOT] IN` over a list and `[NOT] BETWEEN` are NULL for a NULL value tested, and not
 /// for a NULL in the list or a bound: `1 in (1, NULL)` is 1, and `5 between NULL and 1` is 0. AND
-/// and OR give a value for NULL (`NULL and 0` is 0), and so do `IS`, `<=>`, CASE and a subquery.
+/// and OR give a value for NULL (`NULL and 0` is 0), and so do `IS`, `<=>` and a subquery. A CASE
+/// is NULL for a column only where each result it can give is, a NULL or NULL for that column, a
+/// CASE with no ELSE giving NULL where no WHEN holds: `case when c is null then null else c end`
+/// is NULL for `c`, whichever WHEN holds.
 pub(crate) fn nulls_with(e: &Expr) -> Vec<Vec<String>> {
     let all = |exprs: &[&Expr]| -> Vec<Vec<String>> { exprs.iter().flat_map(|e| nulls_with(e)).collect() };
     match e {
@@ -367,6 +370,21 @@ pub(crate) fn nulls_with(e: &Expr) -> Vec<Vec<String>> {
             out
         }
         Expr::Position { expr, r#in } => all(&[&**expr, &**r#in]),
+        Expr::Case { conditions, else_result, .. } => {
+            fn null(e: &Expr) -> bool {
+                match strip(e) {
+                    Expr::Value(v) => v.value == ast::Value::Null,
+                    Expr::Cast { expr, .. } => null(expr),
+                    _ => false,
+                }
+            }
+            // Each result's columns, but a NULL's, which is NULL for every column.
+            let results: Vec<Vec<Vec<String>>> = conditions.iter().map(|c| &c.result).chain(else_result.as_deref()).filter(|r| !null(r)).map(|r| nulls_with(r)).collect();
+            match results.split_first() {
+                Some((first, rest)) => first.iter().filter(|c| rest.iter().all(|r| r.contains(c))).cloned().collect(),
+                None => Vec::new(),
+            }
+        }
         Expr::Function(f) if f.over.is_none() && f.filter.is_none() && f.within_group.is_empty() => match &f.args {
             ast::FunctionArguments::List(list) if list.duplicate_treatment.is_none() && list.clauses.is_empty() => {
                 let count = list.args.len();
@@ -666,6 +684,12 @@ mod tests {
         assert_eq!(strict("trim(leading p.pad from p.title) = 'x'"), ["p.title", "p.pad"]);
         assert_eq!(strict("timestampdiff(day, p.at, now()) > 1"), ["p.at"]);
         assert_eq!(strict("(p.n div 2 = 1) xor (p.m & 1)"), ["p.n", "p.m"]);
+        // A CASE where each result it can give is NULL for a column, a NULL included, and a
+        // missing ELSE's; not where one result gives a value for it.
+        assert_eq!(strict("case when p.n is null then null else p.n end > 0"), ["p.n"]);
+        assert_eq!(strict("case p.k when 1 then p.n + 1 when 2 then p.n * p.m end = 3"), ["p.n"]);
+        assert_eq!(strict("case when p.k then p.n end = 3"), ["p.n"]);
+        assert!(strict("case when p.n is null then 0 else p.n end > 0").is_empty());
         assert_eq!(strict("p.n member of (p.doc)"), ["p.n", "p.doc"]);
         assert_eq!(strict("date_add(p.at, interval p.n day) < now()"), ["p.at", "p.n"]);
         assert_eq!(strict("p.id in (1, p.n)"), ["p.id"]);

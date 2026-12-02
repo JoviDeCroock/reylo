@@ -20,3 +20,5 @@ create table computed (id int primary key, j json, a text generated always as (j
 -- through `nullable_view`.
 create table nullable_base (id int primary key, n int);
 create view nullable_view as select * from nullable_base;
+-- A CASE is NULL wherever a column is where each result it can give is: `ga`, `gb` and `gd` refuse a NULL `a`, `b` and `d` whichever WHEN holds, a NULL cast or not, and `gc`'s ELSE gives 0 for a NULL `c`.
+create table cased (id int primary key, a int, b int, c int, d int, ga int generated always as (case when a is null then null else a end) stored not null, gb int generated always as (case when b > 0 then b * 2 else b - 1 end) virtual not null, gc int generated always as (case when c is null then 0 else c end) virtual not null, gd int generated always as (case when d is null then cast(null as signed) else d end) virtual not null);

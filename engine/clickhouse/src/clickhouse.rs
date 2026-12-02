@@ -858,11 +858,24 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     };
     // A scalar subquery the server ran as it described the statement and folded in as a constant
     // gives what it computes the type of the answer it found: `String` where it found a row, and
-    // `Nullable(String)` where it found none ([`crate::tree::folded`]). Such a column is typed as
-    // a subquery that finds no row types it, and marked, so the run time takes it back without the
+    // `Nullable(String)` where it found none. The resolved tree shows each one the server folded,
+    // through the subqueries a column reads ([`crate::tree::folded`]); the tree as the statement is
+    // written shows one in a branch a parameter's value then folded away, whose answer typed the
+    // column all the same ([`crate::tree::written_subqueries`]). Such a column is typed as a
+    // subquery that finds no row types it, and marked, so the run time takes it back without the
     // `Nullable` too ([`types::without_null`]).
     let mut columns = columns;
-    if let Some(folded) = crate::tree::folded(&lines).filter(|folded| folded.len() == columns.len()) {
+    let resolved = crate::tree::folded(&lines).filter(|folded| folded.len() == columns.len());
+    let written = parsed.as_ref().ok().and_then(|rows| crate::tree::written_subqueries(&node_lines(rows))).filter(|written| written.len() == columns.len());
+    let folded: Option<Vec<bool>> = match (resolved, written) {
+        (Some(resolved), Some(written)) => Some(resolved.iter().zip(&written).map(|(a, b)| *a || *b).collect()),
+        (one, other) => one.or(other),
+    };
+    // A column a CAST at its top converts has the type the statement names, whatever the subquery
+    // found ([`crate::tree::conversions`]).
+    let converted = crate::tree::conversions(&lines).filter(|converted| converted.len() == columns.len()).unwrap_or_default();
+    let folded = folded.map(|folded| folded.iter().enumerate().map(|(c, f)| *f && !converted.get(c).copied().unwrap_or(false)).collect::<Vec<bool>>());
+    if let Some(folded) = folded {
         for (column, _) in columns.iter_mut().zip(folded).filter(|(_, folded)| *folded) {
             let Some(described) = column.described.as_deref().and_then(types::parse) else { continue };
             match types::or_null(&described) {
@@ -870,8 +883,9 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
                     Ok(slot) => *column = Column { described: Some(ty.to_string()), folded: true, ..Column::new(column.name.clone(), slot.ty, slot.nullable) },
                     Err(_) => continue,
                 },
-                None if types::without_null(&described).is_some() => column.folded = true,
-                None => {}
+                // One already nullable, or of a type no `Nullable` holds, whose type may follow the
+                // rows past nullability: an array's elements (a documented limit).
+                None => column.folded = true,
             }
         }
     }

@@ -190,9 +190,10 @@ pub struct Column {
     /// a type the analysis read. The format's field leaves it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub described: Option<String>,
-    /// Whether `described` is a `Nullable` the server gave a scalar subquery's answer it found no row
-    /// for, which a result where the subquery finds one carries without the `Nullable`: the run time
-    /// takes that type too, and only for such a column.
+    /// Whether the column is computed from a scalar subquery the server folded in as it described the
+    /// statement, so its type follows the rows the subquery found: where `described` is a
+    /// `Nullable`, a result where the subquery finds a row carries it without the `Nullable`, and
+    /// the run time takes that type too, for such a column alone.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub folded: bool,
 }
