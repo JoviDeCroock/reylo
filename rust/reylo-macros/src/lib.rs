@@ -130,7 +130,16 @@ fn migrations() -> syn::Result<TokenStream2> {
         return Err(syn::Error::new(span, error));
     }
     let lock = included(home.join("reylo.lock"));
-    let schema = included(home.join("schema.sql"));
+    // A schema the project file declares is held by the commands of development and CI, and a deploy
+    // runs none of its commands; one source of the schema, as every command holds it to.
+    let schema = if reylo_build::analysis::declares_schema(std::path::Path::new(&manifest)).map_err(|e| syn::Error::new(span, e))? {
+        if home.join("schema.sql").is_file() {
+            return Err(syn::Error::new(span, format!(".reylo.yaml sets migrate.schema, and {shown}/schema.sql is here too: the schema is declared in one place, so delete {shown}/schema.sql, or take migrate.schema out of .reylo.yaml")));
+        }
+        quote!(::core::option::Option::None)
+    } else {
+        included(home.join("schema.sql"))
+    };
     // What the project file leaves out of every read, as the command line reads it. The file is
     // included, so that cargo compiles the crate again when it changes.
     let (exclude, file) = reylo_build::analysis::exclude(std::path::Path::new(&manifest)).map_err(|e| syn::Error::new(span, e))?;

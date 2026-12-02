@@ -74,6 +74,8 @@ To keep a password out of every file, use `$(…)`. It runs a command, such as a
 direct_url: postgres://app:$(op read op://dev/db/password)@db:5432/app
 ```
 
+Every `$(…)` command runs in `sh` on macOS and Linux, and in a built-in shell with `sh` syntax on Windows. Pipes, globs and built-ins like `cat` work on Windows too, so `$(cat a.sql b.sql)` runs on every OS.
+
 A type check or build reads this database, while `.run()` uses the client you pass in. Apply your migrations first in CI and on your host. To type-check a script against production directly:
 
 ```sh
@@ -172,6 +174,40 @@ shadow_url: ${SHADOW_URL}
 ```
 
 On [Aurora DSQL](/docs/aurora-dsql#shadow-clusters), leave it unset: each shadow is a cluster of its own.
+
+## `migrate.schema`
+
+The desired schema's SQL for [migrations](/docs/migrate), read in place of `reylo/schema.sql`. It interpolates `${VAR}`, `${VAR:-fallback}` and `$(command)` just like [`direct_url`](#direct_url), keeping output in memory:
+
+```yaml title=".reylo.yaml"
+migrate:
+  schema: $(npx drizzle-kit export)
+```
+
+Combine hand-written and generated SQL files:
+
+```yaml title=".reylo.yaml"
+migrate:
+  # a hand-written file plus one a generator writes
+  schema: $(cat schema/tables.sql schema/melange.generated.sql)
+```
+
+Mix inline SQL with command output:
+
+```yaml title=".reylo.yaml"
+migrate:
+  schema: |
+    create table users (id bigint primary key, email text not null);
+    $(cat schema/generated.sql)
+```
+
+How `migrate.schema` behaves across commands:
+
+- **Schema commands.** Every command that reads `schema.sql` runs this command instead. The lockfile checksums the output to catch unmigrated changes.
+- **Deploys stay standalone.** Running `reylo migrate deploy` or bundled migrations never runs the command. Running `deploy --dry-run` in CI does, so install what the command needs there.
+- **One schema source.** Having `reylo/schema.sql` beside `migrate.schema` is refused by every command. Running `reylo migrate init` with the key set writes `init.sql` and the lockfile, with no `schema.sql`.
+- **Errors and empty output.** A command that fails or prints nothing is refused. That catches tools like `prisma migrate diff` when they exit 0 with empty output.
+- **Watch mode.** Calling `reylo db push --watch` re-runs the command when any file not ignored by git changes.
 
 ## `migrate.exclude`
 

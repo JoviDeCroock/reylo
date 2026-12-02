@@ -12,12 +12,13 @@
 // `reylo analyze` and `reylo play`, once, and by the error a project with no connection gets; never by an error of
 // its own, since TypeScript makes every content mapper diagnostic one. With no URL, the dialect
 // is the one the entries of the project's cache (`reylo/.cache/`) record.
-import { spawnSync } from "node:child_process";
+import { spawnSync, type SpawnSyncOptionsWithStringEncoding } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type Engine, MissingEngine } from "./engine.ts";
+import { nativeBinary } from "./native.ts";
 import { DECIMAL_LIBRARIES, type Codecs, type DecimalLibrary, type Library } from "./codecs.ts";
 
 export type Dialect = "postgres" | "sqlite" | "mysql" | "clickhouse";
@@ -35,7 +36,7 @@ export type ProjectFile = {
   dir?: string;
   js?: { codecs?: Codecs };
   /** Reylo Migrate's settings, which its own code reads. */
-  migrate?: { exclude?: unknown; strict_checks?: boolean };
+  migrate?: { exclude?: unknown; schema?: string; strict_checks?: boolean };
 };
 
 export type ResolvedProject = {
@@ -73,6 +74,8 @@ export type ResolvedProject = {
   unread?: string | undefined;
   /** The project file's `migrate.exclude`, as the engine read it, for Reylo Migrate's own code. */
   exclude?: unknown;
+  /** Whether the project file's `migrate.schema` declares the schema, in place of `schema.sql`. */
+  schemaDeclared: boolean;
   /** That the file sets `url`, which Reylo does not read, and no `direct_url`: said once per project, never an error. */
   notice: string | undefined;
   /** What the project is told when it has no connection: where to set one. */
@@ -353,12 +356,26 @@ function inUserinfo(parts: UrlPart[]): Set<UrlPart> {
 /** What each command printed, by directory and command: run once per process, and again on a refused login or after a failure has stood a minute. */
 const commandOutputs = new Map<string, { value: string } | { error: string; at: number }>();
 
+/** The engine binary, whose `reylo shell -c` runs a command on Windows, or why there is none. */
+function windowsShell(): { binary: string } | { error: string } {
+  try {
+    return { binary: nativeBinary() };
+  } catch (e) {
+    return { error: (e as Error).message };
+  }
+}
+
 /** What a command prints, its trailing newlines dropped, or why it printed nothing usable. */
 function commandOutput(command: string, cwd: string, env: Record<string, string>, fresh: boolean): { value: string } | { error: string } {
   const key = `${cwd}\0${command}`;
   const kept = commandOutputs.get(key);
   if (!fresh && kept && ("value" in kept || Date.now() - kept.at < FAILED_COMMAND_TTL)) return kept;
-  const run = spawnSync(command, { shell: true, cwd, env, encoding: "utf8", timeout: COMMAND_TIMEOUT_MS, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+  // On Windows, which has no sh, in Reylo's own shell, which reads it as `sh -c` does elsewhere,
+  // as the engine runs every other `$(…)` of the file (engine/native/src/shell.rs).
+  const shell = process.platform === "win32" ? windowsShell() : undefined;
+  if (shell && "error" in shell) return { error: `which could not start: ${shell.error}` };
+  const options: SpawnSyncOptionsWithStringEncoding = { cwd, env, encoding: "utf8", timeout: COMMAND_TIMEOUT_MS, stdio: ["ignore", "pipe", "pipe"], windowsHide: true };
+  const run = shell ? spawnSync(shell.binary, ["shell", "-c", command], options) : spawnSync(command, { ...options, shell: true });
   const said = run.stderr?.split(/\r?\n/).map((line) => line.trim()).find(Boolean)?.slice(0, 300);
   let outcome: { value: string } | { error: string };
   if (run.error) {
@@ -515,7 +532,7 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
   const cache = join(resolve(root, config.dir ?? "reylo"), ".cache");
   const cached = url ? [] : cachedDialects(cache);
   if (cached.length === 1) dialect = cached[0];
-  return { file, root, cache, dialect: dialect ?? "postgres", strictParams: !(config.allow_untyped_params ?? false), allowNestedArrays: config.allow_nested_arrays ?? false, sqlcommenter: config.sqlcommenter ?? true, codecs: config.js?.codecs ?? {}, url, urlSource, refreshUrl, watched, error, unread, ...(config.migrate?.exclude !== undefined && { exclude: config.migrate.exclude }), notice, missingUrl };
+  return { file, root, cache, dialect: dialect ?? "postgres", strictParams: !(config.allow_untyped_params ?? false), allowNestedArrays: config.allow_nested_arrays ?? false, sqlcommenter: config.sqlcommenter ?? true, codecs: config.js?.codecs ?? {}, url, urlSource, refreshUrl, watched, error, unread, ...(config.migrate?.exclude !== undefined && { exclude: config.migrate.exclude }), schemaDeclared: config.migrate?.schema !== undefined, notice, missingUrl };
 }
 
 /**

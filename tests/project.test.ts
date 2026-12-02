@@ -41,8 +41,8 @@ test("an env file reads as dotenv reads it, and as the binary reads it", () => {
   assert.deepEqual({ ...readEnvFile(join(root, "bytes.env")) }, { A: "caf�", B: "2" });
 });
 
-// A project file's command runs in the system's shell, cmd.exe on Windows, and these tests write theirs for a POSIX shell.
-const posixShell = process.platform === "win32" && "its command is written for a POSIX shell, and Windows runs it in cmd.exe";
+// A project file's command runs in sh, and on Windows in Reylo's own shell, which has no printf, which these tests' commands use.
+const posixShell = process.platform === "win32" && "its command uses printf, which Reylo's shell on Windows doesn't have";
 
 test("without a project file, DATABASE_URL comes from the environment, then .env.local, then .env", async () => {
   const e = await engine("postgres");

@@ -264,6 +264,12 @@ pub fn exclude(dir: &Path) -> Result<(String, Option<PathBuf>), String> {
     Ok((serde_json::to_string(&project.config.migrate.exclude).map_err(|e| e.to_string())?, project.file))
 }
 
+/// Whether the project file at or above `dir` declares the schema itself, in `migrate.schema`, in
+/// place of `schema.sql`.
+pub fn declares_schema(dir: &Path) -> Result<bool, String> {
+    Ok(reylo_engine::project::Project::resolve(dir, std::env::vars().collect())?.config.migrate.schema.is_some())
+}
+
 fn home_of(project: &reylo_engine::project::Project) -> PathBuf {
     project.root.join(project.config.dir.as_deref().unwrap_or("reylo"))
 }

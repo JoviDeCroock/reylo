@@ -488,6 +488,13 @@ Running `drizzle-kit export` includes only what `schema.ts` declares. Triggers, 
 
 </Details>
 
+To keep `schema.ts` as your schema source, point [`migrate.schema`](/docs/configuration#migrateschema) at `drizzle-kit export` instead of keeping `reylo/schema.sql`:
+
+```yaml title=".reylo.yaml"
+migrate:
+  schema: $(npx drizzle-kit export)
+```
+
 Before deploying new constraints, dry-run the deploy against production to catch rows that break them:
 
 ```terminal

@@ -203,6 +203,7 @@ impl P {
             shadow_url: None,
             dir: self.dir.join("migrations"),
             schema: self.dir.join("schema.sql"),
+            declared: None,
             lock: self.dir.join(reylo_migrate::lock::LOCK),
             cache: self.dir.join(".cache"),
             root: self.dir.clone(),
@@ -577,6 +578,7 @@ for_each_dialect!(
     create_accepts_several_lossy_changes_with_one_command,
     create_assumes_a_rename_where_one_goes_and_one_comes,
     db_push_watch_syncs_again_when_schema_sql_changes,
+    db_push_watch_pushes_a_save_made_while_the_schema_command_runs,
     db_push_takes_a_development_database_to_schema_sql,
     db_push_rewinds_what_no_longer_agrees,
     db_push_keeps_what_no_migration_makes_yet,
@@ -4239,6 +4241,33 @@ async fn create_assumes_a_rename_where_one_goes_and_one_comes(mut p: P) {
     assert_eq!(p.dry_run().await, 0, "{}", p.peek());
 }
 
+async fn db_push_watch_pushes_a_save_made_while_the_schema_command_runs(mut p: P) {
+    let (id, text) = (p.t.id, p.t.text);
+    p.file("20261027100000_users.sql", &format!("create table users (id {id});"));
+    p.schema(&format!("create table users (id {id});"));
+    assert_eq!(p.run(async |o, log| reylo_migrate::dev(o, false, log).await).await, 0, "{}", p.peek());
+    std::fs::remove_file(p.dir.join("schema.sql")).unwrap();
+    p.output();
+    // migrate.schema's command reads input.sql, which is saved again before the first run is over:
+    // that save is pushed at once, though the project is no git repository.
+    let input = p.dir.join("input.sql");
+    std::fs::write(&input, format!("create table users (id {id});")).unwrap();
+    let later = format!("create table users (id {id}, bio {text});");
+    let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let read = move || {
+        let sql = std::fs::read_to_string(&input).map_err(|e| e.to_string())?;
+        if reads.fetch_add(1, Ordering::SeqCst) == 0 {
+            std::fs::write(&input, &later).unwrap();
+        }
+        Ok(sql)
+    };
+    let declared = std::sync::Arc::new(reylo_migrate::Declared::new(p.dir.join(".reylo.yaml"), true, read).probed(|| true));
+    let code = p.run(async move |o, log| reylo_migrate::db_push_watch(&Options { declared: Some(declared), ..o.clone() }, false, &Default::default(), Some(2), log).await).await;
+    assert_eq!(code, 0, "{}", p.peek());
+    assert_has!(p.output(), r"Watching the project's files, for migrate\.schema's command, and \S*migrations");
+    assert!(p.try_rows("select bio from users").await.is_ok());
+}
+
 async fn db_push_watch_syncs_again_when_schema_sql_changes(mut p: P) {
     let (id, text) = (p.t.id, p.t.text);
     p.file("20261027100000_users.sql", &format!("create table users (id {id});"));
@@ -6881,7 +6910,7 @@ mod adversarial {
         {
             let link = p.dir.join("linked");
             std::os::unix::fs::symlink(p.dir.join("nowhere"), &link).unwrap();
-            let opts = Options { dir: link.join("migrations"), schema: link.join("schema.sql"), lock: link.join(reylo_migrate::lock::LOCK), cache: link.join(".cache"), ..p.opts() };
+            let opts = Options { dir: link.join("migrations"), schema: link.join("schema.sql"), declared: None, lock: link.join(reylo_migrate::lock::LOCK), cache: link.join(".cache"), ..p.opts() };
             assert_eq!(reylo_migrate::init(&opts, &["public".to_string()], &mut |_: &str| {}).await.unwrap(), 1);
             assert!(std::fs::symlink_metadata(&link).is_ok(), "init took the link away");
         }
@@ -7167,7 +7196,7 @@ mod adversarial {
         p.exec("create table users (id int primary key)").await;
         // In a directory init makes, as a new project's `reylo/` is.
         let home = p.dir.join("reylo");
-        let opts = Options { dir: home.join("migrations"), schema: home.join("schema.sql"), lock: home.join(reylo_migrate::lock::LOCK), cache: home.join(".cache"), ..p.opts() };
+        let opts = Options { dir: home.join("migrations"), schema: home.join("schema.sql"), declared: None, lock: home.join(reylo_migrate::lock::LOCK), cache: home.join(".cache"), ..p.opts() };
         let mut out = Vec::new();
         let code = reylo_migrate::init(&opts, &[], &mut |l: &str| out.push(l.to_string())).await.unwrap_or_else(|e| panic!("init: {e}"));
         let said = out.join("\n");

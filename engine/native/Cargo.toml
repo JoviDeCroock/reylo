@@ -68,6 +68,11 @@ rustls-platform-verifier = { version = "0.6", optional = true }
 # Signs an Aurora DSQL login token (src/dsql.rs); the TLS above already links it.
 ring = { version = "0.17", optional = true }
 
+# Windows has no `sh`: a `$(command)` of the project file runs in Deno's shell there (src/shell.rs).
+[target.'cfg(windows)'.dependencies]
+deno_task_shell = "=0.33.3"
+tokio = { version = "1", features = ["macros", "rt", "time"] }
+
 # The WebAssembly component (engine/wasip2) has no operating system's certificate store.
 [target.'cfg(target_family = "wasm")'.dependencies]
 webpki-roots = { version = "1", optional = true }

@@ -271,6 +271,25 @@ create policy docs_read on docs for select to reader, writer using (owner_name =
 
 Text search configurations, security labels and a few other kinds are compared by name only, or not at all. Write their changes by hand. On MySQL, so is a routine, trigger or event made under another `sql_mode` than the server's.
 
+## Schema from a command
+
+Set [`migrate.schema`](/docs/configuration#migrateschema) in `.reylo.yaml` to read your desired schema from a command instead of `reylo/schema.sql`:
+
+```yaml title=".reylo.yaml"
+migrate:
+  schema: $(npx drizzle-kit export)
+```
+
+Combine hand-written SQL with generated files:
+
+```yaml title=".reylo.yaml"
+migrate:
+  # a hand-written file plus one a generator writes
+  schema: $(cat schema/tables.sql schema/melange.generated.sql)
+```
+
+Reylo reads the output in memory without writing a file, and refuses a `schema.sql` beside the key. The lockfile checksums the command's output just like `schema.sql`. Running `reylo migrate deploy` never runs the command, though `deploy --dry-run` in CI does.
+
 ## Disambiguation
 
 Some changes to `schema.sql` read two ways, such as a drop or a rename. Reylo Migrate asks which you mean, and you answer with a flag.

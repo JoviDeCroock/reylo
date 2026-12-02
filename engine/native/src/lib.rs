@@ -192,6 +192,8 @@ fn locked(message: &str) -> Value {
 
 /// The project file, `.reylo.yaml`, and the database it names, as every frontend reads them.
 pub mod project;
+#[cfg(windows)]
+pub mod shell;
 #[cfg(feature = "clickhouse")]
 pub mod clickhouse;
 #[cfg(feature = "mysql")]

@@ -267,3 +267,20 @@ test("reading a project's migrations runs none of its direct_url's commands", as
   await embeddedModule(root);
   assert.equal(readdirSync(root).includes("ran"), false);
 });
+
+test("a schema migrate.schema declares runs none of its commands in a bundle, and a schema.sql beside it gives migrate the error to throw", async () => {
+  const root = project();
+  mkdirSync(join(root, "reylo", "migrations"));
+  writeFileSync(join(root, "reylo", "migrations", "init.sql"), "create table users (id integer primary key);\n");
+  const ran = join(root, "ran");
+  writeFileSync(join(root, ".reylo.yaml"), `direct_url: file:./dev.sqlite\nmigrate:\n  schema: $(touch ${ran} && cat schema.sql)\n`);
+  assert.deepEqual(await names(root), ["init.sql"]);
+  const { code } = await embeddedModule(root);
+  assert.match(code, /^export const embedded = \[\{"name":"init.sql"/);
+  assert.ok(!code.includes('"schema"'), "no schema to check");
+  assert.equal(readdirSync(root).includes("ran"), false);
+  writeFileSync(join(root, "reylo", "schema.sql"), "create table users (id integer primary key);\n");
+  const error = ".reylo.yaml sets migrate.schema, and reylo/schema.sql is here too: the schema is declared in one place, so delete reylo/schema.sql, or take migrate.schema out of .reylo.yaml";
+  assert.equal((await projectMigrations(root)).error, error);
+  assert.match((await embeddedModule(root)).code, new RegExp(`export const files = \\{"error":${JSON.stringify(error).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\}`));
+});

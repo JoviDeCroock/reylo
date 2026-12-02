@@ -152,6 +152,78 @@ test("reylo migrate init starts a project, and needs nothing in the project file
   assert.match(again.out, /^✗ This project has started already \(reylo\/schema\.sql exists\)\n/);
 });
 
+test("a schema migrate.schema declares takes schema.sql's place, its commands run by every command but a deploy", () => {
+  const root = project();
+  mkdirSync(join(root, "schema"));
+  writeFileSync(join(root, "schema", "tables.sql"), "create table users (id integer primary key, name text not null);\n");
+  writeFileSync(join(root, "schema", "generated.sql"), "");
+  // The command leaves a mark, so that a deploy is seen to run none.
+  // Each command reads the same on Windows, whose $(…) runs in Reylo's own shell.
+  writeFileSync(join(root, ".reylo.yaml"), "migrate:\n  schema: $(echo ran > ran && cat schema/tables.sql schema/generated.sql)\n");
+  const ran = join(root, "ran");
+  const init = reylo(root, ["migrate", "init"]);
+  assert.equal(init.status, 0, init.err + init.out);
+  assert.match(init.out, /^✓ Started reylo\/ from \S+\n  reylo\/\n  ├── migrations\/\n  │   └── init\.sql +the same, recorded as run here\n  └── reylo\.lock +the order the migrations run in\n/);
+  assert.match(init.out, /migrate\.schema isn't held to init\.sql yet/);
+  assert.ok(!existsSync(join(root, "reylo", "schema.sql")), "init writes no schema.sql beside the declared one");
+  assert.ok(!existsSync(ran), "init doesn't read the schema");
+  // A change the command's output makes is the next migration's.
+  writeFileSync(join(root, "schema", "generated.sql"), "create table posts (id integer primary key, title text not null);\n");
+  const created = reylo(root, ["migrate", "new", "add_posts"]);
+  assert.equal(created.status, 0, created.err + created.out);
+  const [file] = readdirSync(join(root, "reylo", "migrations")).filter((f) => f.endsWith("_add_posts.sql"));
+  assert.match(readFileSync(join(root, "reylo", "migrations", file!), "utf8"), /create table posts/i);
+  const dev = reylo(root, ["migrate", "dev"]);
+  assert.equal(dev.status, 0, dev.err + dev.out);
+  const status = reylo(root, ["migrate", "status"]);
+  assert.equal(status.status, 0, status.err + status.out);
+  assert.match(status.out, /The migrations match migrate\.schema/);
+  // A schema ahead of its migrations is the dry run's to refuse; a deploy runs no command, and runs.
+  writeFileSync(join(root, "schema", "generated.sql"), "create table posts (id integer primary key, title text not null, body text);\n");
+  rmSync(ran);
+  const deploy = reylo(root, ["migrate", "deploy"]);
+  assert.equal(deploy.status, 0, deploy.err + deploy.out);
+  assert.ok(!existsSync(ran), "a deploy runs no command of migrate.schema's");
+  const dry = reylo(root, ["migrate", "deploy", "--dry-run"]);
+  assert.equal(dry.status, 1, dry.err + dry.out);
+  assert.match(dry.out, /The schema is ahead of the migrations/);
+  assert.ok(existsSync(ran));
+  // The schema has one source: a schema.sql beside the key is refused by every command.
+  writeFileSync(join(root, "reylo", "schema.sql"), "");
+  const both = reylo(root, ["migrate", "status"]);
+  assert.notEqual(both.status, 0);
+  assert.match(both.err + both.out, /\.reylo\.yaml sets migrate\.schema, and reylo\/schema\.sql is here too/);
+  rmSync(join(root, "reylo", "schema.sql"));
+  // A command that fails, or prints nothing, is said so, by the key that runs it.
+  writeFileSync(join(root, ".reylo.yaml"), "migrate:\n  schema: $(cat schema/missing.sql)\n");
+  const failed = reylo(root, ["migrate", "new", "x"]);
+  assert.equal(failed.status, 1);
+  assert.match(failed.err + failed.out, /"migrate\.schema" runs `cat schema\/missing\.sql`, which exited with code 1/);
+  writeFileSync(join(root, "schema", "empty.sql"), "");
+  writeFileSync(join(root, ".reylo.yaml"), "migrate:\n  schema: $(cat schema/empty.sql)\n");
+  const empty = reylo(root, ["migrate", "new", "x"]);
+  assert.match(empty.err + empty.out, /which printed nothing/);
+  // A schema of no SQL, as a variable set empty makes, is refused rather than read as dropping every table.
+  writeFileSync(join(root, ".reylo.yaml"), "migrate:\n  schema: ${SCHEMA_SQL:-}\n");
+  const blank = reylo(root, ["migrate", "new", "x"]);
+  assert.equal(blank.status, 1);
+  assert.match(blank.err + blank.out, /"migrate\.schema" declares no SQL/);
+});
+
+test("a deploy holds a migrate.schema of plain SQL to the lock, as it holds schema.sql", () => {
+  const root = project();
+  writeFileSync(join(root, ".reylo.yaml"), "migrate:\n  schema: create table users (id integer primary key, name text not null);\n");
+  for (const args of [["migrate", "init"], ["migrate", "dev"]]) {
+    const r = reylo(root, args);
+    assert.equal(r.status, 0, `${args.join(" ")}: ${r.err}${r.out}`);
+  }
+  // A table added to the schema with no migration is refused, as an edit to schema.sql is.
+  writeFileSync(join(root, ".reylo.yaml"), "migrate:\n  schema: |\n    create table users (id integer primary key, name text not null);\n    create table posts (id integer primary key);\n");
+  const deploy = reylo(root, ["migrate", "deploy"]);
+  assert.equal(deploy.status, 1, deploy.err + deploy.out);
+  assert.match(deploy.out, /The schema changed since the lock was written/);
+});
+
 /** Every command that reads or writes the lock. */
 const LOCK_COMMANDS = [["migrate", "init"], ["migrate", "new", "x"], ["migrate", "status"], ["migrate", "dev"], ["migrate", "deploy"], ["migrate", "deploy", "--dry-run"], ["migrate", "lock"], ["migrate", "history", "push"], ["migrate", "history", "pull"], ["db", "push"], ["db", "reset"]];
 

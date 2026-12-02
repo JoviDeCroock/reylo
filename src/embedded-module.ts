@@ -163,6 +163,19 @@ async function projectEngine(): Promise<Pick<Engine, "call"> | MissingEngine> {
   return projectFileReader().then((reader) => reader as Pick<Engine, "call">, () => engine);
 }
 
+/**
+ * The refusal of a `schema.sql` beside the project file's `migrate.schema`, as every migration command
+ * refuses it (`declared` in engine/cli/src/lib.rs), so that the schema has one source. A bundle runs
+ * none of the key's commands, as a deploy runs none: it holds no schema to check, and the lock's
+ * checksum of it is held by the commands of development and CI.
+ */
+function declaredBeside(project: { root: string; file: string | undefined; schemaDeclared: boolean }, schemaPath: string): string | undefined {
+  if (!project.schemaDeclared || !existsSync(schemaPath)) return undefined;
+  const shown = (p: string) => relative(project.root, p).split(sep).join("/");
+  const file = project.file === undefined ? ".reylo.yaml" : shown(project.file);
+  return `${file} sets migrate.schema, and ${shown(schemaPath)} is here too: the schema is declared in one place, so delete ${shown(schemaPath)}, or take migrate.schema out of ${file}`;
+}
+
 /** The project's migrations in the order they run, or why they can't be read; undefined for a project with none. */
 export async function projectMigrations(root: string): Promise<{ list?: Migration[]; error?: string; watched: string[] }> {
   // The deploy runs on a connection its caller gives, so the project's own is never read (as in
@@ -180,6 +193,8 @@ export async function projectMigrations(root: string): Promise<{ list?: Migratio
   const watched = [...(project.file ? [project.file] : []), lockPath, oldPath, migrationsDir, schemaPath];
   // A project file that couldn't be read may name another directory, whose migrations these aren't.
   if (project.unread !== undefined) return { error: project.unread, watched };
+  const both = declaredBeside(project, schemaPath);
+  if (both !== undefined) return { error: both, watched };
   if (!existsSync(migrationsDir)) return { watched };
   if (existsSync(oldPath)) {
     const error = existsSync(lockPath) ? `Both ${shown}/reylo-lock.yaml and ${shown}/reylo.lock are here: ${shown}/reylo.lock is the lock, and ${shown}/reylo-lock.yaml its name before 0.8.0, so keep ${shown}/reylo.lock and delete the other, with git rm ${shown}/reylo-lock.yaml, or rm ${shown}/reylo-lock.yaml in jj` : `The lock's old name is ${shown}/reylo-lock.yaml: rename it to ${shown}/reylo.lock, with git mv ${shown}/reylo-lock.yaml ${shown}/reylo.lock, or mv ${shown}/reylo-lock.yaml ${shown}/reylo.lock in jj`;
@@ -245,6 +260,8 @@ export async function projectFiles(root: string, reader?: Pick<Engine, "call">):
   const watched = [...(project.file ? [project.file] : []), lockPath, oldPath, migrationsDir, schemaPath];
   // A project file that couldn't be read may name another directory, whose migrations these aren't.
   if (project.unread !== undefined) return { watched, error: project.unread };
+  const both = declaredBeside(project, schemaPath);
+  if (both !== undefined) return { watched, error: both };
   if (!existsSync(migrationsDir)) return { watched };
   const names = readdirSync(migrationsDir).filter((name) => !name.startsWith(".")).sort(compareNames);
   // A migration's text, a link's as what it names; one that can't be read is refused, as the command

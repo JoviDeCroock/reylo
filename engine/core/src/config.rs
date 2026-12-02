@@ -87,6 +87,12 @@ impl Js {
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Migrate {
+    /// The schema the migrations are to reach, as SQL, in place of `schema.sql`: each `${VAR}` in it
+    /// replaced as in `direct_url`, and each `$(command)` by what the command prints, so that a
+    /// command can write the schema (`$(npx drizzle-kit export)`, `$(cat a.sql b.sql)`). Kept here as
+    /// written: the host replaces them, and refuses the key beside a `schema.sql`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
     #[serde(default, skip_serializing_if = "Exclude::is_empty")]
     pub exclude: Exclude,
     /// Whether `reylo migrate new` prepends a lock-free `do $$` pre-check before split Postgres
@@ -98,7 +104,7 @@ pub struct Migrate {
 
 impl Migrate {
     fn is_empty(&self) -> bool {
-        self.exclude.is_empty() && self.strict_checks.is_none()
+        self.schema.is_none() && self.exclude.is_empty() && self.strict_checks.is_none()
     }
 }
 
@@ -338,15 +344,29 @@ pub fn parse(text: &str) -> Result<Project, ConfigError> {
         ConfigError { message: unmask_placeholders(message.trim_end()), start, end }
     })?;
     if masked != text {
-        project.url = project.url.as_deref().map(unmask_placeholders);
-        project.direct_url = project.direct_url.as_deref().map(unmask_placeholders);
-        project.dir = project.dir.as_deref().map(unmask_placeholders);
-        project.shadow_url = project.shadow_url.as_deref().map(unmask_placeholders);
-        for item in project.env.iter_mut().flatten() {
-            *item = unmask_placeholders(item);
-        }
+        project = unmasked(project);
     }
     Ok(project)
+}
+
+/// The project with each `$<VAR>` in a value of the library's own keys spelled `${VAR}` again:
+/// every string of them, through their serialized form, so that a key added later is read as
+/// written too. The sections other hosts read (`api`, `rest`) are theirs, and stay as parsed.
+fn unmasked(project: Project) -> Project {
+    fn walk(value: &mut serde_yaml::Value) {
+        match value {
+            serde_yaml::Value::String(s) => *s = unmask_placeholders(s),
+            serde_yaml::Value::Sequence(items) => items.iter_mut().for_each(walk),
+            serde_yaml::Value::Mapping(map) => map.iter_mut().for_each(|(_, v)| walk(v)),
+            _ => {}
+        }
+    }
+    let Ok(mut value) = serde_yaml::to_value(&project) else { return project };
+    walk(&mut value);
+    match serde_yaml::from_value::<Project>(value) {
+        Ok(own) => Project { schema: project.schema, rest: project.rest, api: project.api, ..own },
+        Err(_) => project,
+    }
 }
 
 /// The text with each `${VAR}` spelled `$<VAR>`. A bare `${VAR}` inside a flow mapping or
@@ -433,6 +453,19 @@ mod tests {
         // A type of object with no list of its own is an error, so a typo does not pass for one.
         assert!(parse("migrate:\n  exclude:\n    views: [v]\n").is_err());
         assert!(parse("migrate:\n  exclude: [public.x]\n").is_err(), "a list per type, never one list");
+    }
+
+    #[test]
+    fn reads_the_schema_as_written() {
+        let p = parse("migrate:\n  schema: $(npx drizzle-kit export)\n").unwrap();
+        assert_eq!(p.migrate.schema.as_deref(), Some("$(npx drizzle-kit export)"));
+        let p = parse("migrate:\n  schema: |\n    create table t (id int);\n    $(cat gen.sql)\n").unwrap();
+        assert_eq!(p.migrate.schema.as_deref(), Some("create table t (id int);\n$(cat gen.sql)\n"));
+        assert_eq!(serde_json::to_value(&p).unwrap(), serde_json::json!({ "migrate": { "schema": "create table t (id int);\n$(cat gen.sql)\n" } }));
+        assert!(parse("migrate:\n  schema: [a.sql, b.sql]\n").is_err(), "one text, never a list of files");
+        // A variable in it is kept as written, as in every key of the library's.
+        let p = parse("direct_url: ${DATABASE_URL}\nmigrate:\n  schema: create schema ${SCHEMA};\n").unwrap();
+        assert_eq!(p.migrate.schema.as_deref(), Some("create schema ${SCHEMA};"));
     }
 
     #[test]

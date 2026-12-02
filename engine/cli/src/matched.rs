@@ -41,9 +41,9 @@ const EXE: &str = if cfg!(windows) { "reylo.exe" } else { "reylo" };
 /// Where the project in the working directory locks another version of `reylo` than this one: that
 /// version's exit status, having run it with `args`. `None` runs this one: outside a Rust project,
 /// in one that locks this version or holds `reylo` by path (a checkout of Reylo's own repository),
-/// with [`MATCHED`] set, and for `reylo engine`, which a frontend starts and pins itself.
+/// with [`MATCHED`] set, and for `reylo engine` and `reylo shell`, which a frontend starts and pins itself.
 pub fn elsewhere(args: &[String]) -> Option<i32> {
-    if std::env::var_os(MATCHED).is_some() || args.first().is_some_and(|a| a == "engine") {
+    if std::env::var_os(MATCHED).is_some() || args.first().is_some_and(|a| a == "engine" || a == "shell") {
         return None;
     }
     let (lock, wanted) = locked(&std::env::current_dir().ok()?)?;
