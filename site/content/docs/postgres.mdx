@@ -876,6 +876,8 @@ client.release();
 
 A client created with `binary: true` isn't supported, and neither is `pg.native`. A retry wrapper around a `Pool` must stay a `Pool`, as a subclass or a proxy. On any other object, `.run()` throws before it runs the query.
 
+Queries on `pg` run unnamed, so Postgres plans each call. Wrappers that add a `name` aren't supported. Use [postgres.js](#postgresjs) or [`Bun.sql`](#bunsql) if you want statements prepared once per connection.
+
 ### postgres.js
 
 Pass the `sql` function, or a transaction, savepoint or reserved connection taken from it:
