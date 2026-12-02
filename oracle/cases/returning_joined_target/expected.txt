@@ -1,0 +1,19 @@
+delete_instead_rule.sql: many () -> { id: int4?, name: text(¬NUL)? }
+delete_instead_rule_expression.sql: many (id: int4) -> { shouted: text(¬NUL)?, next_id: int4? }
+delete_instead_rule_plain.sql: many (id: int4) -> { id: int4?, name: text(¬NUL)? }
+delete_triggered.sql: many () -> { id: int4, name: text(¬NUL), slug: text(¬NUL), note: text(¬NUL)?, gone: text(¬NUL)? }
+delete_using.sql: many () -> { id: int4, name: text(¬NUL), note: text(¬NUL)?, next_name: text(¬NUL)? }
+insert_select.sql: many () -> { id: int4, name: text(¬NUL), note: text(¬NUL)? }
+insert_select_other_join.sql: many () -> { id: int4, name: text(¬NUL), slug: text(¬NUL), note: text(¬NUL)? }
+insert_select_triggered.sql: many () -> { id: int4?, name: text(¬NUL)?, slug: text(¬NUL)?, note: text(¬NUL)? }
+merge_returning_star.sql: many () -> { source_id: int4?, source_name: text(¬NUL)?, id: int4?, name: text(¬NUL)?, slug: text(¬NUL)?, note: text(¬NUL)? }
+merge_source_join.sql: many () -> { id: int4, name: text(¬NUL), slug: text(¬NUL) }
+merge_with_source_by_source.sql: many () -> { x: int4?, id: int4 }
+merge_with_source_matched.sql: many () -> { x: int4, id: int4 }
+select_aliased_join.sql: many () -> { slug: text(¬NUL)? }
+update_left_join.sql: many (name: text(¬NUL)) -> { id: int4, name: text(¬NUL), slug: text(¬NUL), note: text(¬NUL)?, next_name: text(¬NUL)? }
+update_old_new.sql: many (name: text(¬NUL)) -> { before: text(¬NUL), after: text(¬NUL), next_slug: text(¬NUL)? }
+update_other_join.sql: many (name: text(¬NUL)) -> { id: int4, name: text(¬NUL), next_name: text(¬NUL)? }
+update_returning_star.sql: many (name: text(¬NUL)) -> { id: int4?, name: text(¬NUL)?, slug: text(¬NUL)?, note: text(¬NUL)?, source_id: int4, source_note: text(¬NUL)? }
+update_star.sql: many () -> { id: int4, name: text(¬NUL), slug: text(¬NUL), note: text(¬NUL)?, joined_name: text(¬NUL)? }
+update_union_all.sql: many (name: text(¬NUL)) -> { id: int4, name: text(¬NUL), slug: text(¬NUL) }

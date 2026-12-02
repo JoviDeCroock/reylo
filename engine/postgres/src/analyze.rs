@@ -215,6 +215,23 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
             kind = StatementKind::Mutation;
             writes += 1;
             changes_keys |= key != "InsertStmt";
+            // A MERGE that acts where the source matches no target row joins the source on the
+            // nullable side (`transformMergeStmt`), as a LEFT JOIN of it would.
+            if key == "MergeStmt" {
+                let clauses = node.get("merge_when_clauses").and_then(|c| c.as_array()).map(Vec::as_slice).unwrap_or_default();
+                let by_source = clauses.iter().filter_map(|c| c.get("node").and_then(|n| n.get("MergeWhenClause"))).any(|c| {
+                    c.get("match_kind").and_then(|k| k.as_i64()) == Some(protobuf::MergeMatchKind::MergeWhenNotMatchedBySource as i64)
+                        && c.get("command_type").and_then(|k| k.as_i64()) != Some(protobuf::CmdType::CmdNothing as i64)
+                });
+                if let (true, Some(source)) = (by_source, node.get("source_relation")) {
+                    has_outer_join = true;
+                    for rel in relnames_in(source) {
+                        if !nullable_tables.contains(&rel) {
+                            nullable_tables.push(rel);
+                        }
+                    }
+                }
+            }
             if node.get("returning_clause").and_then(|c| c.get("exprs")).and_then(|l| l.as_array()).is_some_and(|l| !l.is_empty()) {
                 has_returning = true;
             }
@@ -224,6 +241,13 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
             let schema = node.get("relation").and_then(|r| r.get("schemaname")).and_then(|r| r.as_str()).unwrap_or("");
             let relation = relation_name(schema, relname);
             let relation = relation.as_str();
+            // The target is a reading of its table as a FROM item is, which the parse holds apart.
+            *occurrences.entry(relname.to_string()).or_default() += 1;
+            if relnames.iter().any(|r| r == relname) {
+                has_repeated_table = true;
+            } else {
+                relnames.push(relname.to_string());
+            }
             let mut set = |targets: Option<&Value>| {
                 for target in targets.and_then(|t| t.as_array()).into_iter().flatten() {
                     let Some(rt) = target.get("node").and_then(|n| n.get("ResTarget")) else { continue };

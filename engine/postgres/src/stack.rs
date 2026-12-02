@@ -4,7 +4,8 @@
 pub use syntax::postgres::ParseResult as Parsed;
 pub use reylo_engine_core::stack::{host, nested, run, MAX_DEPTH, STACK_BYTES};
 
-/// Parse `sql`, on the engine's stack. Every parse of the engine and of a host
+/// Parse `sql`, on the engine's stack, with its row comparisons read as the scalar comparisons
+/// Postgres makes of them ([`crate::row_comparisons`]). Every parse of the engine and of a host
 /// that reads the tree itself comes through here: the reading of the tree is the deepest recursion
 /// of an analysis, and a caller that is not on the engine's stack (a helper on a tokio worker) gets the
 /// room for it all the same. The tree comes back to the caller, whose own walks over it take far
@@ -17,7 +18,7 @@ pub fn parse(sql: &str) -> syntax::postgres::Result<Parsed> {
     if let Some(tree) = PARSED.with(|kept| kept.borrow().iter().find(|(text, _)| text == sql).map(|(_, tree)| tree.clone())) {
         return Ok(tree);
     }
-    let tree = run(|| syntax::postgres::parse_at_most(sql, MAX_DEPTH as u32).map(|protobuf| Parsed { protobuf }))?;
+    let tree = run(|| syntax::postgres::parse_at_most_with(sql, MAX_DEPTH as u32, crate::row_comparisons::expand).map(|protobuf| Parsed { protobuf }))?;
     PARSED.with(|kept| {
         let mut kept = kept.borrow_mut();
         if kept.len() >= KEPT {

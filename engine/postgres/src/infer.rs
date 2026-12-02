@@ -278,8 +278,9 @@ fn aggregate_type(name: &str) -> Ty {
         "avg" => Ty::Avg,
         "min" | "max" => Ty::Exact(MIN_MAX_TYPES),
         "bit_and" | "bit_or" => Ty::Exact(&[oid::INT2, oid::INT4, oid::INT8]),
-        // `any_value(anyelement)` returns its argument as it is.
-        "any_value" => Ty::Shared,
+        // `any_value(anyelement)` returns its argument as it is, and `string_agg` the type of its
+        // values, `text` or `bytea`, which its delimiter shares.
+        "any_value" | "string_agg" => Ty::Shared,
         "bool_and" | "bool_or" | "every" => Ty::Is(oid::BOOL),
         _ => Ty::Unknown,
     }
@@ -1235,7 +1236,10 @@ fn resolve_may(expr: &Expr, leaves: Option<&[DescribedColumn]>) -> (Fact, May) {
     // The fact, and what the value may be where the rules name no type for it.
     let (fact, untyped) = match expr {
         Expr::NonNull(type_oid) => (Fact { non_null: true, type_oid: *type_oid }, May { jsonb: false, path: true }),
-        Expr::Unknown | Expr::Unread(_) => (NOTHING, May::ANYTHING),
+        Expr::Unknown => (NOTHING, May::ANYTHING),
+        // A column no probe answers for proves nothing non-null, but its type is the catalog's,
+        // which says what it may be.
+        Expr::Unread(type_oid) => (Fact { non_null: false, type_oid: *type_oid }, May::ANYTHING),
         Expr::Nullable(inner) => {
             let (fact, may) = resolve_may(inner, leaves);
             (Fact { non_null: false, ..fact }, may)
@@ -2767,8 +2771,14 @@ impl Reader<'_> {
                 } else if POSTGRES_GROUPED_NEVER_NULL.contains(&n) {
                     Expr::Array { non_null: true, items: f.args.iter().take(1).map(|a| self.read(a)).collect(), converted: None }
                 } else {
-                    Expr::Every(self.args(f, projection).into_iter().take(1).collect(), Ty::Unknown)
+                    Expr::Every(self.args(f, projection).into_iter().take(1).collect(), aggregate_type(n))
                 }
+            }
+            // Anywhere else, filtered or over a frame that may be empty, it may see no rows and be
+            // NULL, and is otherwise what a group's is, of the same type, as a user's overload of
+            // the name that resolves to the built-in is ([`Reader::builtin_claim`]).
+            (Dialect::Postgres, n, 1 | 2) if self.trust.builtin(n) && POSTGRES_GROUPED.contains(&n) => {
+                Expr::Nullable(Box::new(Expr::Every(self.args(f, projection).into_iter().take(1).collect(), aggregate_type(n))))
             }
             // Anywhere else `array_agg` may see no rows and be NULL, but its elements are still the
             // values of its argument.
@@ -2912,7 +2922,7 @@ impl Reader<'_> {
                 }
             }
             // Anywhere else, filtered or over a frame, it may see no rows and be NULL.
-            (n @ ("sum" | "avg" | "min" | "max"), 1) => (Claim::Nullable(aggregate_type(n)), None),
+            (n, 1 | 2) if POSTGRES_GROUPED.contains(&n) => (Claim::Nullable(aggregate_type(n)), None),
             ("array_agg", 1) => (Claim::Array(false), None),
             ("array_remove", 2) => (Claim::Removed(is_null_literal(&f.args[1])), None),
             ("random", 2) => (Claim::Every(None, Ty::Unknown), None),
@@ -3226,9 +3236,10 @@ thread_local! {
     static READS: std::cell::RefCell<Vec<(String, Option<(Vec<ItemRead>, Vec<ItemQuery>)>)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Per target of the select list, what it reads of the FROM items that are statements of their
-/// own, and those items. `None` when the statement is not a plain SELECT that reads one, or when
-/// a `(row).*` hides how many columns a target is.
+/// Per target of the select list, or of a write's RETURNING list, what it reads of the FROM items
+/// that are statements of their own, and those items. `None` when the statement is a set
+/// operation or a `VALUES`, reads no such item, or when a `(row).*` hides how many columns a
+/// target is.
 pub fn item_reads(sql: &str) -> Option<(Vec<ItemRead>, Vec<ItemQuery>)> {
     let (reads, queries) = crate::stack::kept(&READS, sql, || crate::stack::run(|| reads_here(sql)))?;
     let read = |i: usize| reads.iter().any(|r| matches!(r, ItemRead::Column { item, .. } | ItemRead::Bare { item, .. } | ItemRead::Defaulted { item, .. } | ItemRead::Star { item: Some(item) } if *item == i));
@@ -3245,14 +3256,22 @@ fn reads_here(sql: &str) -> Option<(Vec<ItemRead>, Vec<ItemQuery>)> {
     let parsed = crate::stack::parse(sql).ok()?;
     let version = parsed.protobuf.version;
     let top = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref())?;
-    let NodeEnum::SelectStmt(select) = top else { return None };
-    if set_kind(select).is_some() || !select.values_lists.is_empty() {
+    if matches!(top, NodeEnum::SelectStmt(select) if !select.values_lists.is_empty()) {
         return None;
     }
-    let mut items = Items { version, with: select.with_clause.as_ref(), names: Vec::new(), shows: Vec::new(), merged: false, before: None, beside: Vec::new(), queries: Vec::new() };
-    for (at, item) in select.from_clause.iter().enumerate() {
-        items.before = Some(select.from_clause[..at].to_vec());
-        items.beside = select.from_clause[..at].to_vec();
+    // A write's RETURNING list reads its target and what it joined in as a select list reads its
+    // FROM, and its old and new rows by the target's name.
+    let (targets, from, with) = crate::jsonshape::top_context(top)?;
+    // A write's target is the table even where a WITH query goes by its name, which the items
+    // would read in its place.
+    if target_named_by_with(top, with.as_ref()) {
+        return None;
+    }
+    let rows = Rows::of(top);
+    let mut items = Items { version, with: with.as_ref(), names: Vec::new(), shows: Vec::new(), merged: false, before: None, beside: Vec::new(), queries: Vec::new() };
+    for (at, item) in from.iter().enumerate() {
+        items.before = Some(from[..at].to_vec());
+        items.beside = from[..at].to_vec();
         items.read(item, false)?;
     }
     let strings = |fields: &[Node]| -> Option<Vec<String>> {
@@ -3261,9 +3280,19 @@ fn reads_here(sql: &str) -> Option<(Vec<ItemRead>, Vec<ItemQuery>)> {
             _ => None,
         }).collect()
     };
-    let mut reads = Vec::with_capacity(select.target_list.len());
-    for target in &select.target_list {
+    let mut reads = Vec::with_capacity(targets.len());
+    for target in &targets {
         let Some(NodeEnum::ResTarget(rt)) = target.node.as_ref() else { return None };
+        let mut rt = rt.clone();
+        if let (Some(rows), Some(val)) = (&rows, rt.val.as_deref()) {
+            let (val, missing) = rows.returned(val);
+            // A row the statement may not have is no read of the target's own.
+            if missing {
+                reads.push(ItemRead::Other);
+                continue;
+            }
+            rt.val = Some(Box::new(val));
+        }
         // A bare reference to a column of an item with a statement of its own.
         let column_of = |c: &protobuf::ColumnRef| match strings(&c.fields).as_deref() {
             Some([name, column]) => items.named(name).map(|item| (item, column.clone())),
@@ -6086,8 +6115,10 @@ mod tests {
         assert!(fact("SELECT length(name || 'x') FROM t", &[col(false, oid::TEXT)], &plain));
         assert!(fact("SELECT abs(length(name)) FROM t", &[col(false, oid::TEXT)], &plain));
         assert!(fact("SELECT md5('x')", &[], &plain));
-        // `max` of a row may be a row, and a column of its own over a `record` before 16.
-        assert!(!fact("SELECT length(max(p)) FROM t GROUP BY id", &[col(false, oid::TEXT)], &plain));
+        // `max` of a row may be a row, and a column of its own over a `record` before 16; `max` of
+        // text is text.
+        assert!(!fact("SELECT length(max(p)) FROM t GROUP BY id", &[col(false, PAIR)], &plain));
+        assert!(fact("SELECT length(max(p)) FROM t GROUP BY id", &[col(false, oid::TEXT)], &plain));
         // A function of no argument over one is that column alone; `concat_ws` of one too.
         assert_eq!(pg("SELECT now(t) FROM t").head[0], Some(Expr::Unknown));
         assert!(!fact("SELECT concat_ws(p) FROM t", &[col(false, PAIR)], &plain));

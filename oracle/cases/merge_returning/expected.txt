@@ -5,7 +5,7 @@ by_target.sql: many () -> { action: text(¬NUL), source_name: text(¬NUL), cur: 
 delete.sql: many () -> { gone: text(¬NUL), source_name: text(¬NUL), shout: text(¬NUL) }
 json.sql: many () -> { j: json { source: text(¬NUL)?, target: text(¬NUL), row: { id: int4, name: text(¬NUL), label: text(¬NUL) }?, mine: { id: int4, name: text(¬NUL), nick: text(¬NUL)? } } }
 json_matched.sql: many () -> { j: json { source: text(¬NUL), target: text(¬NUL), row: { id: int4, name: text(¬NUL), label: text(¬NUL) } } }
-param_source.sql: many (id: int4, name: text(¬NUL)) -> { action: text(¬NUL), cur: text(¬NUL), given: text(¬NUL)? }
+param_source.sql: many (id: int4, name: text(¬NUL)) -> { action: text(¬NUL), cur: text(¬NUL), given: text(¬NUL) }
 self.sql: many () -> { prev: text(¬NUL)?, cur: text(¬NUL) }
 star.sql: many () -> { id: int4?, name: text(¬NUL)?, label: text(¬NUL)?, id: int4?, name: text(¬NUL)?, nick: text(¬NUL)? } !! reylo14: Columns 1 and 4 are both named "id", and a row keeps only the last of them. Give one of them another name with `as`. !! reylo14: Columns 2 and 5 are both named "name", and a row keeps only the last of them. Give one of them another name with `as`.
 star_source.sql: many () -> { id: int4?, name: text(¬NUL)?, label: text(¬NUL)?, id: int4?, name: text(¬NUL)?, nick: text(¬NUL)? } !! reylo14: Columns 1 and 4 are both named "id", and a row keeps only the last of them. Give one of them another name with `as`. !! reylo14: Columns 2 and 5 are both named "name", and a row keeps only the last of them. Give one of them another name with `as`.

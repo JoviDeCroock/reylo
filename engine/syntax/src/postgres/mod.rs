@@ -113,7 +113,14 @@ pub fn on_deep_stack<T>(f: impl FnOnce() -> T) -> T {
 
 /// The tree of `sql`, nested at most `max_depth` messages deep.
 pub fn parse_at_most(sql: &str, max_depth: u32) -> Result<pb::ParseResult> {
-    match parse_statements(sql, max_depth) {
+    parse_at_most_with(sql, max_depth, |_| ())
+}
+
+/// [`parse_at_most`], with `rewrite` run over the grammar's values ([`parse_values`]) before they
+/// become [`pb`]'s structs: a reader of the tree that takes a construct for the one Postgres's
+/// analysis turns it into changes the values in place, through the fields' setters.
+pub fn parse_at_most_with(sql: &str, max_depth: u32, rewrite: impl FnOnce(&nodes::V)) -> Result<pb::ParseResult> {
+    match parse_statements_with(sql, max_depth, rewrite) {
         Ok(stmts) => Ok(pb::ParseResult { version: generated::PG_VERSION_NUM, stmts }),
         Err(ParseError::Syntax(message)) => Err(Error::Parse(message)),
         Err(ParseError::TooDeep) => Err(Error::TooDeep),
@@ -452,7 +459,13 @@ pub enum ParseError {
 
 /// The statements of `text`, as the structures Postgres's parser builds, nested at most `max_depth` messages deep.
 pub fn parse_statements(text: &str, max_depth: u32) -> core::result::Result<Vec<pb::RawStmt>, ParseError> {
+    parse_statements_with(text, max_depth, |_| ())
+}
+
+/// [`parse_statements`], with `rewrite` run over the grammar's values first ([`parse_at_most_with`]).
+pub fn parse_statements_with(text: &str, max_depth: u32, rewrite: impl FnOnce(&nodes::V)) -> core::result::Result<Vec<pb::RawStmt>, ParseError> {
     let list = parse_values(text)?;
+    rewrite(&list);
     convert::statements(&list, max_depth).map_err(|_| ParseError::TooDeep)
 }
 
