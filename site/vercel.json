@@ -126,7 +126,7 @@
       }
     },
     {
-      "src": "^/docs/(typescript|rust|inference|configuration|compare|faq|cli|postgres|mysql|sqlite|clickhouse|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|typedefs|migrate)/?$",
+      "src": "^/docs/(typescript|rust|inference|configuration|compare|faq|cli|postgres|mysql|sqlite|clickhouse|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|typedefs|migrate)/?$",
       "has": [
         {
           "type": "header",
@@ -216,7 +216,7 @@
       }
     },
     {
-      "src": "^/(typescript|rust|inference|configuration|compare|faq|cli|postgres|mysql|sqlite|clickhouse|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|typedefs)(?:/|/index\\.html)$",
+      "src": "^/(typescript|rust|inference|configuration|compare|faq|cli|postgres|mysql|sqlite|clickhouse|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|typedefs)(?:/|/index\\.html)$",
       "status": 308,
       "headers": {
         "Location": "/docs/$1"
@@ -251,7 +251,7 @@
       }
     },
     {
-      "src": "^/(typescript|rust|inference|configuration|compare|faq|cli|postgres|mysql|sqlite|clickhouse|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|typedefs|migrate)\\.md/$",
+      "src": "^/(typescript|rust|inference|configuration|compare|faq|cli|postgres|mysql|sqlite|clickhouse|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|typedefs|migrate)\\.md/$",
       "status": 308,
       "headers": {
         "Location": "/docs/$1.md"
@@ -410,6 +410,11 @@
       "permanent": true
     },
     {
+      "source": "/drizzle",
+      "destination": "/docs/drizzle",
+      "permanent": true
+    },
+    {
       "source": "/typedefs",
       "destination": "/docs/typedefs",
       "permanent": true
@@ -425,7 +430,7 @@
       "permanent": true
     },
     {
-      "source": "/:page(typescript|rust|inference|configuration|compare|faq|cli|postgres|mysql|sqlite|clickhouse|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|typedefs|migrate).md",
+      "source": "/:page(typescript|rust|inference|configuration|compare|faq|cli|postgres|mysql|sqlite|clickhouse|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|typedefs|migrate).md",
       "destination": "/docs/:page.md",
       "permanent": true
     },
@@ -505,7 +510,7 @@
       ]
     },
     {
-      "source": "/docs/:page(typescript|rust|inference|configuration|compare|faq|cli|postgres|mysql|sqlite|clickhouse|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|typedefs|migrate)",
+      "source": "/docs/:page(typescript|rust|inference|configuration|compare|faq|cli|postgres|mysql|sqlite|clickhouse|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|typedefs|migrate)",
       "headers": [
         {
           "key": "Vary",
@@ -514,7 +519,7 @@
       ]
     },
     {
-      "source": "/docs/:page(typescript|rust|inference|configuration|compare|faq|cli|postgres|mysql|sqlite|clickhouse|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|typedefs|migrate)/",
+      "source": "/docs/:page(typescript|rust|inference|configuration|compare|faq|cli|postgres|mysql|sqlite|clickhouse|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|typedefs|migrate)/",
       "headers": [
         {
           "key": "Vary",

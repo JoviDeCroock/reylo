@@ -387,6 +387,435 @@
         }
       }
     },
+    "drizzle_dashboard_counts.sql": {
+      "d42fd1dfcb3b7788": {
+        "descriptor": {
+          "params": [],
+          "result": {
+            "kind": "table",
+            "cardinality": "one",
+            "columns": [
+              {
+                "name": "users",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int4"
+                }
+              },
+              {
+                "name": "published",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int4"
+                }
+              },
+              {
+                "name": "drafts",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int4"
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "drizzle_get_user.sql": {
+      "9251caaaaca67d16": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "id",
+              "type": {
+                "kind": "text",
+                "code_points": [
+                  [
+                    1,
+                    1114111
+                  ]
+                ],
+                "label": "text"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "at_most_one",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "text",
+                  "code_points": [
+                    [
+                      1,
+                      1114111
+                    ]
+                  ],
+                  "label": "text"
+                }
+              },
+              {
+                "name": "email",
+                "type": {
+                  "kind": "text",
+                  "code_points": [
+                    [
+                      1,
+                      1114111
+                    ]
+                  ],
+                  "label": "text"
+                }
+              },
+              {
+                "name": "name",
+                "type": {
+                  "kind": "text",
+                  "code_points": [
+                    [
+                      1,
+                      1114111
+                    ]
+                  ],
+                  "label": "text"
+                },
+                "nullable": true
+              },
+              {
+                "name": "role",
+                "type": {
+                  "kind": "enum",
+                  "type": {
+                    "kind": "text"
+                  },
+                  "values": [
+                    {
+                      "value": "admin"
+                    },
+                    {
+                      "value": "member"
+                    }
+                  ],
+                  "label": "public.role"
+                }
+              },
+              {
+                "name": "status",
+                "type": {
+                  "kind": "enum",
+                  "type": {
+                    "kind": "text",
+                    "code_points": [
+                      [
+                        1,
+                        1114111
+                      ]
+                    ],
+                    "label": "text"
+                  },
+                  "values": [
+                    {
+                      "value": "active"
+                    },
+                    {
+                      "value": "banned"
+                    }
+                  ]
+                }
+              },
+              {
+                "name": "settings",
+                "type": {
+                  "kind": "json",
+                  "schema": {
+                    "type": "object",
+                    "properties": {
+                      "theme": {
+                        "enum": [
+                          "dark",
+                          "light"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "theme"
+                    ],
+                    "additionalProperties": false,
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
+                  },
+                  "label": "jsonb"
+                },
+                "nullable": true
+              }
+            ]
+          }
+        }
+      }
+    },
+    "drizzle_insert_posts.sql": {
+      "4fe152d5cd453d92": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "posts",
+              "type": {
+                "kind": "json",
+                "label": "jsonb"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "uuid",
+                  "label": "uuid"
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "drizzle_insert_user_if_new.sql": {
+      "b936d818eaf1e495": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "email",
+              "type": {
+                "kind": "text",
+                "code_points": [
+                  [
+                    1,
+                    1114111
+                  ]
+                ],
+                "label": "text"
+              }
+            },
+            {
+              "name": "name",
+              "type": {
+                "kind": "text",
+                "code_points": [
+                  [
+                    1,
+                    1114111
+                  ]
+                ],
+                "label": "text"
+              },
+              "nullable": true
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "at_most_one",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "text",
+                  "code_points": [
+                    [
+                      1,
+                      1114111
+                    ]
+                  ],
+                  "label": "text"
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "drizzle_search_users.sql": {
+      "eca5f8ffe13f9424": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "filters",
+              "type": {
+                "kind": "json",
+                "label": "jsonb"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "text",
+                  "code_points": [
+                    [
+                      1,
+                      1114111
+                    ]
+                  ],
+                  "label": "text"
+                }
+              },
+              {
+                "name": "email",
+                "type": {
+                  "kind": "text",
+                  "code_points": [
+                    [
+                      1,
+                      1114111
+                    ]
+                  ],
+                  "label": "text"
+                }
+              },
+              {
+                "name": "role",
+                "type": {
+                  "kind": "enum",
+                  "type": {
+                    "kind": "text"
+                  },
+                  "values": [
+                    {
+                      "value": "admin"
+                    },
+                    {
+                      "value": "member"
+                    }
+                  ],
+                  "label": "public.role"
+                }
+              }
+            ],
+            "unique": [
+              [
+                "id"
+              ],
+              [
+                "email"
+              ]
+            ]
+          }
+        }
+      }
+    },
+    "drizzle_user_with_posts.sql": {
+      "2d591742456ce733": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "id",
+              "type": {
+                "kind": "text",
+                "code_points": [
+                  [
+                    1,
+                    1114111
+                  ]
+                ],
+                "label": "text"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "at_most_one",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "text",
+                  "code_points": [
+                    [
+                      1,
+                      1114111
+                    ]
+                  ],
+                  "label": "text"
+                }
+              },
+              {
+                "name": "name",
+                "type": {
+                  "kind": "text",
+                  "code_points": [
+                    [
+                      1,
+                      1114111
+                    ]
+                  ],
+                  "label": "text"
+                },
+                "nullable": true
+              },
+              {
+                "name": "posts",
+                "type": {
+                  "kind": "json",
+                  "content": {
+                    "type": {
+                      "kind": "array",
+                      "element": {
+                        "type": {
+                          "kind": "struct",
+                          "fields": [
+                            {
+                              "name": "id",
+                              "type": {
+                                "kind": "uuid",
+                                "label": "uuid"
+                              }
+                            },
+                            {
+                              "name": "title",
+                              "type": {
+                                "kind": "text",
+                                "code_points": [
+                                  [
+                                    1,
+                                    1114111
+                                  ]
+                                ],
+                                "label": "text"
+                              }
+                            },
+                            {
+                              "name": "createdAt",
+                              "type": {
+                                "kind": "instant",
+                                "tick": "1/1000000",
+                                "min": "-4713-11-24T00:00:00Z",
+                                "max": "+294276-12-31T23:59:59.999999Z",
+                                "infinity": true,
+                                "label": "timestamptz"
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  },
+                  "label": "jsonb"
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
     "get_user.sql": {
       "d20ef17d86b8b9ce": {
         "descriptor": {
@@ -1951,6 +2380,75 @@
         "rust": {
           "params": "Query { user_id: i32 }",
           "returns": "{ count: i32 }"
+        }
+      }
+    },
+    "prisma_search_users.sql": {
+      "3027166db6f37811": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "filters",
+              "type": {
+                "kind": "json",
+                "label": "jsonb"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "text",
+                  "code_points": [
+                    [
+                      1,
+                      1114111
+                    ]
+                  ],
+                  "label": "text"
+                }
+              },
+              {
+                "name": "email",
+                "type": {
+                  "kind": "text",
+                  "code_points": [
+                    [
+                      1,
+                      1114111
+                    ]
+                  ],
+                  "label": "text"
+                }
+              },
+              {
+                "name": "name",
+                "type": {
+                  "kind": "text",
+                  "code_points": [
+                    [
+                      1,
+                      1114111
+                    ]
+                  ],
+                  "label": "text"
+                },
+                "nullable": true
+              }
+            ],
+            "unique": [
+              [
+                "id"
+              ],
+              [
+                "email"
+              ]
+            ]
+          }
         }
       }
     },
