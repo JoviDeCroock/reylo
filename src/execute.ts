@@ -225,7 +225,7 @@ export type QueryModule<D extends Dialect = Dialect> = {
   readonly key?: readonly string[] | undefined;
   /** Whether the statement's ORDER BY orders its rows totally, where the analysis proves it. */
   readonly ordered?: boolean | undefined;
-  /** For a statement the engine read as a query, what about it a query around it would undo or could not take (an ORDER BY or a LIMIT at its end, a locking clause, a WITH that writes), which a variant refuses (src/variant.ts); absent for any other statement. */
+  /** For a statement the engine read as a query, what about it a query around it would undo or could not take (an ORDER BY or a LIMIT at its end, a locking clause, a WITH that writes), which `.with`'s clauses refuse (src/clauses.ts); absent for any other statement. */
   readonly outer?: { readonly order?: true; readonly limit?: true; readonly lock?: true; readonly writes?: true; readonly end?: number } | undefined;
   /** How many rows the statement returns, which a query's Standard Query says beside its `decode`. */
   readonly cardinality?: "many" | "one" | "maybeOne" | "none" | undefined;
@@ -255,8 +255,10 @@ export type QueryModule<D extends Dialect = Dialect> = {
   readonly runtime: Runtime<D>;
   /** The drivers the statement runs on, which a build step passes for the ones the project installs (src/loader.ts, `moduleDrivers`), in the order they are tried. */
   readonly drivers?: readonly DriverClient<D, any>[] | undefined;
-  /** Values the statement binds beside the caller's, by name in `order`: a variant's filters, sort and page (src/variant.ts). */
+  /** Values the statement binds beside the caller's, by name in `order`: its clauses' (src/clauses.ts). */
   readonly fixed?: Readonly<Record<string, unknown>> | undefined;
+  /** The module the statement's clauses were first given to, and every clause it holds, in order, which a later `.with` adds to (src/clauses.ts). */
+  readonly composed?: { readonly base: QueryModule; readonly clauses: readonly import("./clauses.ts").Clause[] } | undefined;
 };
 
 /**

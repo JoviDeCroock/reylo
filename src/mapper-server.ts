@@ -117,8 +117,9 @@ export function mapperHandlers(): MapperHandlers {
       // `compiled` is the engine's rewritten text, the query's `sql`, which an analysis that failed
       // has not given: then `sql` is any string. The comment at the top of the file and the statement
       // go into the query's doc comment, so a hover over the import shows the prose and the
-      // statement as written. `sql` and `raw` are declared as their own texts, which a hover over
-      // either shows once, with no doc comment to repeat it.
+      // statement as written. The module's `sql` and `raw` exports are declared as their own texts,
+      // which a hover over either shows once, with no doc comment to repeat it; the query's `raw`
+      // is its text too, and its `sql` a string with the statement in its doc comment.
       const leading = leadingComment(sql, dialect);
       const emit = (compiled: string | undefined, paramsType: string, rowType: string, cardinality: string, names: string[], queryError = queryErrorType(dialect, undefined), columns?: string, ordered = false) => {
         const written = statementAfter(sql, leading);
@@ -135,7 +136,9 @@ export function mapperHandlers(): MapperHandlers {
           // texts go in by `typeof`, so a hover over the query names them and one over its `sql`
           // shows the statement.
           `${docComment(leading.prose, written, outcome.ok ? [...(outcome.analysis.notes ?? []), ...(outcome.unverified ? [`reylo: ${outcome.unverified}`] : [])].join("\n\n") : undefined)}declare const query: Query<${paramsType}, ${rowType}, ${JSON.stringify(cardinality)}, ${JSON.stringify(dialect)}, QueryError> & {`,
-          `  readonly sql: typeof sql;`,
+          // A query with clauses (`.with`) runs other SQL, so the query's `sql` is a string, whose
+          // doc comment shows the statement this one sends.
+          `${docComment("", compiled?.trim(), "", "  ")}  readonly sql: string;`,
           `  readonly raw: typeof raw;`,
           // Every build step writes the file's path into the module, so an import's source is never
           // missing. Its text is not given: the build reads the root from the file's own project,

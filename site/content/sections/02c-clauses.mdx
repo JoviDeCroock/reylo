@@ -1,0 +1,181 @@
+---
+title: "Filtering and sorting"
+---
+
+## Filtering and sorting
+
+Call `.with()` on a list query to filter, sort, page or count its rows at run time. Values bind as parameters, and the database keeps using its indexes:
+
+```ts twoslash tab="main.ts" dialect="postgres"
+declare const db: import("postgres").Sql;
+declare const search: string | undefined;
+// ---cut---
+import { orderBy, sql, take, where } from "reylo";
+import userPosts from "./user_posts.sql";
+
+const { title, published_at } = userPosts.columns;
+
+let posts = userPosts;
+if (search !== undefined) {
+  posts = posts.with(where(sql`${title} ilike ${`%${search}%`}`));
+}
+
+const page = await posts
+  .with(orderBy(sql`${published_at} desc nulls last`), take(20))
+  .run(db, { user_id: 3 });
+```
+
+```sql tab="user_posts.sql" dialect="postgres,mysql,sqlite"
+select id, title, published_at
+from posts
+where user_id = :user_id
+```
+
+Calling `.with()` returns a new query and leaves the original unchanged. These helpers are in preview and may change in a future release.
+
+### Filters
+
+Write filters in your database's own SQL with `where()` and the `sql` tag. Columns from `.columns` become quoted identifiers, and every other value binds as a parameter:
+
+```ts twoslash dialect="postgres"
+declare const db: import("postgres").Sql;
+declare const since: string | undefined;
+// ---cut---
+import { sql, where } from "reylo";
+import userPosts from "./user_posts.sql";
+
+const { title, published_at } = userPosts.columns;
+
+let posts = userPosts.with(where(sql`${title} ilike ${"Release%"}`));
+if (since !== undefined) {
+  posts = posts.with(where(sql`${published_at} >= ${since}`));
+}
+
+const rows = await posts.run(db, { user_id: 3 });
+```
+
+Multiple `where()` clauses join with `and`, each wrapped in parentheses so an `or` keeps its precedence. Interpolating `undefined` throws, so add optional clauses only when their value is defined. Passing a `Date` also throws, so bind `date.toISOString()` and cast it in the fragment where needed.
+
+Nest another `sql` fragment to compose reusable conditions:
+
+```ts twoslash dialect="postgres"
+declare const db: import("postgres").Sql;
+// ---cut---
+import { sql, where } from "reylo";
+import userPosts from "./user_posts.sql";
+
+const { title, published_at } = userPosts.columns;
+const published = sql`${published_at} is not null`;
+
+const rows = await userPosts
+  .with(where(sql`${published} and ${title} ilike ${"%postgres%"}`))
+  .run(db, { user_id: 3 });
+```
+
+### Sort order and pagination
+
+Pass dialect `ORDER BY` expressions to `orderBy()`, then page with `take()` and `skip()`. Multiple `orderBy()` clauses sort in the order given:
+
+```ts twoslash dialect="postgres"
+declare const db: import("postgres").Sql;
+// ---cut---
+import { orderBy, skip, sql, take } from "reylo";
+import userPosts from "./user_posts.sql";
+
+const { id, published_at } = userPosts.columns;
+
+const page = await userPosts
+  .with(
+    orderBy(sql`${published_at} desc nulls last`),
+    orderBy(sql`${id} asc`),
+    take(20),
+    skip(40),
+  )
+  .run(db, { user_id: 3 });
+```
+
+Both `take()` and `skip()` expect whole numbers of 0 or more, at most once after filters and sorts. Calling `skip()` without `take()` returns all remaining rows.
+
+### Row counts
+
+Pass `count()` last to count the rows your filters keep. Calling `.run()` resolves to a `number`:
+
+```ts twoslash dialect="postgres"
+declare const db: import("postgres").Sql;
+declare const search: string | undefined;
+// ---cut---
+import { count, orderBy, sql, take, where } from "reylo";
+import userPosts from "./user_posts.sql";
+
+const { title, published_at } = userPosts.columns;
+
+let posts = userPosts;
+if (search !== undefined) {
+  posts = posts.with(where(sql`${title} ilike ${`%${search}%`}`));
+}
+
+const page = await posts
+  .with(orderBy(sql`${published_at} desc`), take(20))
+  .run(db, { user_id: 3 });
+const total = await posts.with(count()).run(db, { user_id: 3 });
+//    ^?
+```
+
+Any `orderBy()` clause is dropped when counting, since order never changes a count. Passing `take()` or `skip()` with `count()` throws.
+
+### Untrusted input
+
+Choose dynamic sorts from a fixed map of `sql` fragments rather than interpolating request strings. Columns come only from `.columns`, so a request cannot pick an arbitrary column:
+
+```ts twoslash dialect="postgres"
+declare const db: import("postgres").Sql;
+declare const input: { search?: string; sort?: "newest" | "title"; page?: number };
+// ---cut---
+import { orderBy, skip, sql, take, where } from "reylo";
+import userPosts from "./user_posts.sql";
+
+const { title, published_at } = userPosts.columns;
+const sorts = {
+  newest: sql`${published_at} desc nulls last`,
+  title: sql`${title} asc`,
+};
+
+let posts = userPosts;
+if (input.search) {
+  posts = posts.with(where(sql`${title} ilike ${`%${input.search}%`}`));
+}
+
+const rows = await posts
+  .with(
+    orderBy(sorts[input.sort ?? "newest"]),
+    take(20),
+    skip(((input.page ?? 1) - 1) * 20),
+  )
+  .run(db, { user_id: 3 });
+```
+
+### Generated SQL
+
+Reylo wraps your statement unchanged inside an outer query:
+
+```sql
+select * from (
+  select id, title, published_at from posts where user_id = $1
+) reylo_query
+where (reylo_query."title" ilike $2)
+order by reylo_query."published_at" desc nulls last
+limit $3
+```
+
+Filters and sorts sit directly in the outer query. Postgres, MySQL and SQLite flatten that wrapper into your statement so the planner uses your indexes. With `count()`, Reylo selects `count(*)` over the filtered wrapper and returns a JavaScript `number`.
+
+### Query rules
+
+A query using `.with()` clauses must follow these rules:
+
+- **List queries only.** The statement must return a list of rows (`many`). Single-row queries, write statements and row-locking clauses like `for update` are refused.
+- **No outer `order by` or `limit`.** Leave sorting and pagination out of the `.sql` file. Inner `order by` or `limit` clauses inside a CTE are allowed.
+- **Unique named columns.** Every selected column must have a unique name, checked case-insensitively on MySQL and SQLite. Unnamed single-column expressions need an `as` alias.
+- **Matching query columns.** Columns interpolated into `sql` must belong to the query's own `.columns`. Passing another query's missing column is a type error.
+- **Clause order.** Pass filters and sorts in any order before `take()` or `skip()`. Place `count()` last, with no `take()` or `skip()`.
+- **Postgres, MySQL and SQLite.** ClickHouse is not supported.

@@ -100,14 +100,16 @@ test("SQLite: `sql` is the compiled statement and `raw` the file, at run time an
       `export declare const sql: "select id, name, email from users where id = ?";`,
       `export declare const raw: "select id, name, email from users where id = :id\\n";`,
       `declare const query: Query<…> & {`,
-      `  readonly sql: typeof sql;`,
+      `  readonly sql: string;`,
       `  readonly raw: typeof raw;`,
       `  readonly source: string;`,
     ]);
-    // The query's doc comment is the statement as written; `sql` and `raw` carry none, so a hover
-    // over either shows its text once, as its type.
+    // The query's doc comment is the statement as written; `raw` carries none, so a hover over it
+    // shows its text once, as its type. `sql` is a string, which a query with clauses writes again,
+    // and its doc comment the statement this one sends.
     assert.ok(declared["get_user.sql"]!.includes("/**\n * ```sql\n * select id, name, email from users where id = :id\n * ```\n */\ndeclare const query:"), declared["get_user.sql"]!);
-    assert.equal(declared["get_user.sql"]!.split("/**").length, 2, declared["get_user.sql"]!);
+    assert.ok(declared["get_user.sql"]!.includes("  /**\n   * ```sql\n   * select id, name, email from users where id = ?\n   * ```\n   */\n  readonly sql: string;"), declared["get_user.sql"]!);
+    assert.equal(declared["get_user.sql"]!.split("/**").length, 3, declared["get_user.sql"]!);
     // The parameters are one object type, with no tuple beside it.
     const lines = declared["get_user.sql"]!.split("\n");
     assert.ok(lines.includes("export type Params = { id: number };"), declared["get_user.sql"]!);
@@ -173,7 +175,7 @@ test("Postgres: `sql` numbers the parameters and keeps a typed JSON parameter's 
       `export declare const sql: "select id, name, email from users where id = $1";`,
       `export declare const raw: "select id, name, email from users where id = :id\\n";`,
       `declare const query: Query<…> & {`,
-      `  readonly sql: typeof sql;`,
+      `  readonly sql: string;`,
       `  readonly raw: typeof raw;`,
       `  readonly source: string;`,
     ]);
@@ -307,7 +309,7 @@ test("MySQL: `sql` has `?` placeholders and writes a typed JSON parameter's cast
       `export declare const sql: "select id, name, email from users where id = ?";`,
       `export declare const raw: "select id, name, email from users where id = :id\\n";`,
       `declare const query: Query<…> & {`,
-      `  readonly sql: typeof sql;`,
+      `  readonly sql: string;`,
       `  readonly raw: typeof raw;`,
       `  readonly source: string;`,
     ]);

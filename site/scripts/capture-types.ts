@@ -149,7 +149,7 @@ async function render(session: Session, source: string, written: string, sql: st
       `export declare const raw: ${JSON.stringify(written)};`,
       `export declare const params: readonly [${names.map((n) => JSON.stringify(n)).join(', ')}];`,
       `${docComment(prose, shown)}declare const query: Query<${paramsType}, ${rowType}, ${JSON.stringify(cardinality)}, ${JSON.stringify(project.dialect)}, QueryError> & {`,
-      `  readonly sql: typeof sql;`,
+      `${docComment('', compiled.trim(), '', '  ')}  readonly sql: string;`,
       `  readonly raw: typeof raw;`,
       `  readonly source: string;`,
       ...(columns === undefined && !ordered ? [] : [`  readonly "~standard": { readonly query: { ${[columns === undefined ? "" : `readonly columns: ${columns}`, ordered ? "readonly ordered: true" : ""].filter(Boolean).join("; ")} } };`]),
