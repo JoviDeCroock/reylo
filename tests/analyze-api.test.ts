@@ -212,6 +212,25 @@ test("analyze says what a Postgres statement may do: the tables it reaches, and 
   }
 });
 
+test("analyze names an extension's own tables only where the statement runs that extension's code", { skip: pgLive }, async () => {
+  const db = await postgresDatabase("reylo_analyze_api_extension_tables", `
+    create extension hstore;
+    create extension pg_stat_statements;
+    create table hstore_own (id int primary key);
+    alter extension hstore add table hstore_own;
+    create table tagged (id int primary key, tags hstore);
+    create table plain (id int primary key, note text);
+  `);
+  try {
+    const [tagged, plain] = await same(db.url, ["select id from tagged where id = :id", "select id from plain where note = :note"]);
+    // A column of hstore's type runs hstore's code, which may read what hstore owns, and so may a comparison, whose = may be hstore's; pg_stat_statements' views are another extension's.
+    assert.deepEqual(tagged!.capabilities, { tables: { "public.hstore_own": "read", "public.tagged": "read" } });
+    assert.deepEqual(plain!.capabilities, { tables: { "public.hstore_own": "read", "public.plain": "read" } });
+  } finally {
+    await db.drop();
+  }
+});
+
 test("analyze reads the catalog as it stands at each call, though calls share a connection", { skip: pgLive }, async () => {
   const db = await postgresDatabase("reylo_analyze_api_fresh", "create table notes (id int primary key, body text)");
   try {

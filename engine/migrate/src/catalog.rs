@@ -1050,21 +1050,23 @@ pub(crate) fn extension_member_privileges() -> String {
     format!(
         "select ext, type, identity, format('%s', json_build_array(have, made)) as privileges from (
         select format('%I', x.extname) as ext, o.type, o.identity, {} as have, {} as made
-        from (
-          select 'pg_proc'::regclass as cls, p.oid, p.proacl as acl, p.proowner as owner, 'f'::\"char\" as kind from pg_proc p
-          union all select 'pg_class'::regclass, c.oid, c.relacl, c.relowner, case when c.relkind = 'S' then 's' else 'r' end::\"char\" from pg_class c where c.relkind in ('r', 'v', 'm', 'S', 'f', 'p')
-          union all select 'pg_namespace'::regclass, n.oid, n.nspacl, n.nspowner, 'n' from pg_namespace n
-          union all select 'pg_type'::regclass, t.oid, t.typacl, t.typowner, 'T' from pg_type t
-          union all select 'pg_foreign_data_wrapper'::regclass, w.oid, w.fdwacl, w.fdwowner, 'F' from pg_foreign_data_wrapper w
-          union all select 'pg_foreign_server'::regclass, v.oid, v.srvacl, v.srvowner, 'S' from pg_foreign_server v
-          union all select 'pg_language'::regclass, l.oid, l.lanacl, l.lanowner, 'l' from pg_language l
-        ) m
-        join pg_depend d on d.classid = m.cls and d.objid = m.oid and d.objsubid = 0 and d.deptype = 'e' and d.refclassid = 'pg_extension'::regclass
+        -- From each member to its catalog's row by oid: a join of every catalog to the members
+        -- reads all of pg_class once for each of them.
+        from pg_depend d
         join pg_extension x on x.oid = d.refobjid
         join pg_namespace xn on xn.oid = x.extnamespace
+        cross join lateral (
+          select 'pg_proc'::regclass as cls, p.oid, p.proacl as acl, p.proowner as owner, 'f'::\"char\" as kind from pg_proc p where d.classid = 'pg_proc'::regclass and p.oid = d.objid
+          union all select 'pg_class'::regclass, c.oid, c.relacl, c.relowner, case when c.relkind = 'S' then 's' else 'r' end::\"char\" from pg_class c where d.classid = 'pg_class'::regclass and c.oid = d.objid and c.relkind in ('r', 'v', 'm', 'S', 'f', 'p')
+          union all select 'pg_namespace'::regclass, n.oid, n.nspacl, n.nspowner, 'n' from pg_namespace n where d.classid = 'pg_namespace'::regclass and n.oid = d.objid
+          union all select 'pg_type'::regclass, t.oid, t.typacl, t.typowner, 'T' from pg_type t where d.classid = 'pg_type'::regclass and t.oid = d.objid
+          union all select 'pg_foreign_data_wrapper'::regclass, w.oid, w.fdwacl, w.fdwowner, 'F' from pg_foreign_data_wrapper w where d.classid = 'pg_foreign_data_wrapper'::regclass and w.oid = d.objid
+          union all select 'pg_foreign_server'::regclass, v.oid, v.srvacl, v.srvowner, 'S' from pg_foreign_server v where d.classid = 'pg_foreign_server'::regclass and v.oid = d.objid
+          union all select 'pg_language'::regclass, l.oid, l.lanacl, l.lanowner, 'l' from pg_language l where d.classid = 'pg_language'::regclass and l.oid = d.objid
+        ) m
         left join pg_init_privs i on i.classoid = m.cls and i.objoid = m.oid and i.objsubid = 0
         , lateral pg_identify_object(m.cls, m.oid, 0) o
-        where m.acl is distinct from i.initprivs and {}
+        where d.objsubid = 0 and d.deptype = 'e' and d.refclassid = 'pg_extension'::regclass and m.acl is distinct from i.initprivs and {}
         ) p where have::text is distinct from made::text
         order by type, identity",
         explode("m.acl"),
@@ -1162,20 +1164,50 @@ pub(crate) async fn index_def(db: &mut Db) -> &'static str {
 const DSQL_FIXED: [&str; 3] = ["bytea_output", "quote_all_identifiers", "standard_conforming_strings"];
 
 async fn postgres(db: &mut Db) -> Result<Vec<String>, Error> {
-    // Each put back as it was, since the session goes on to run migrations.
-    let mut was = Vec::new();
     let dsql = db.is_dsql();
-    for (name, value) in PINNED.into_iter().filter(|(name, _)| !(dsql && DSQL_FIXED.contains(name))) {
-        let before = db.rows(&format!("select current_setting({}) as v", literal(name))).await?.first().map(|r| r.text("v").to_string()).unwrap_or_default();
-        db.exec(&format!("select set_config({}, {}, false)", literal(name), literal(value))).await?;
-        was.push((name, before));
-    }
-    let result = postgres_lines(db).await;
-    for (name, before) in was {
-        db.exec(&format!("select set_config({}, {}, false)", literal(name), literal(&before))).await?;
-    }
+    let pinned: Vec<(&str, &str)> = PINNED.into_iter().filter(|(name, _)| !(dsql && DSQL_FIXED.contains(name))).collect();
+    let current = pinned.iter().enumerate().map(|(i, (name, _))| format!("current_setting({}) as s{i}", literal(name))).collect::<Vec<_>>().join(", ");
+    let now = db.rows(&format!("select current_setting('server_version_num') as version, {current}")).await?.into_iter().next();
+    let version: i64 = now.as_ref().and_then(|r| r.get("version")?.parse().ok()).unwrap_or(0);
+    // Each put back as it was, since the session goes on to run migrations.
+    let set = |values: &mut dyn Iterator<Item = (&str, String)>| format!("select {}", values.map(|(name, value)| format!("set_config({}, {}, false)", literal(name), literal(&value))).collect::<Vec<_>>().join(", "));
+    let pin = set(&mut pinned.iter().map(|(name, value)| (*name, value.to_string())));
+    let restore = set(&mut pinned.iter().enumerate().map(|(i, (name, _))| (*name, now.as_ref().and_then(|r| r.get(&format!("s{i}"))).unwrap_or_default().to_string())));
+    // Every read is learned first, then sent at once, between the pin and its restore, so that the
+    // catalog waits on the network twice rather than once per read.
+    let mut learn = Reads::Learn(vec![]);
+    postgres_lines(db, &mut learn, version).await?;
+    let Reads::Learn(sqls) = learn else { unreachable!() };
+    let all: Vec<String> = std::iter::once(pin).chain(sqls.iter().cloned()).chain(std::iter::once(restore)).collect();
+    let mut answers = db.rows_each(&all).await?;
+    answers.pop();
+    let mut serve = Reads::Serve(sqls.into_iter().zip(answers.into_iter().skip(1)).collect::<Vec<_>>().into_iter());
+    let lines = postgres_lines(db, &mut serve, version).await?;
     // A comment's line holds its text as JSON, which is no SQL.
-    result.map(|lines| lines.iter().map(|l| if l.starts_with("comment ") { l.clone() } else { pg_reread(l) }).collect())
+    Ok(lines.iter().map(|l| if l.starts_with("comment ") { l.clone() } else { pg_reread(l) }).collect())
+}
+
+/// The reads of the catalog, which [`postgres_lines`] makes twice: once to learn every statement,
+/// whose rows it doesn't see, and once more over their answers, in the same order. None depends on
+/// another's answer, so both passes send the same statements.
+enum Reads {
+    Learn(Vec<String>),
+    Serve(std::vec::IntoIter<(String, Vec<Row>)>),
+}
+
+impl Reads {
+    fn rows(&mut self, sql: String) -> Result<Vec<Row>, Error> {
+        match self {
+            Reads::Learn(sqls) => {
+                sqls.push(sql);
+                Ok(vec![])
+            }
+            Reads::Serve(answers) => match answers.next() {
+                Some((asked, rows)) if asked == sql => Ok(rows),
+                _ => Err(Error::new("the catalog's reads changed between learning them and reading their answers".into())),
+            },
+        }
+    }
 }
 
 /// Postgres's rendering of an expression as Postgres renders it once it reads that rendering back.
@@ -1365,24 +1397,22 @@ fn flattened_at(text: &str, t: &[Token], close: &[Option<usize>], k: usize) -> O
     Some(format!("{}{}{}", &text[..t[k + 1].start], &text[t[k + 2].start..t[inner - 1].end], &text[t[inner].end..]))
 }
 
-async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
+async fn postgres_lines(db: &mut Db, reads: &mut Reads, version: i64) -> Result<Vec<String>, Error> {
     let mut lines = Vec::new();
     let ns = PG_USER_NS;
     let (kept_s, kept_sx, kept_x) = (on_a_kept_table("s"), on_a_kept_table("sx"), on_a_kept_table("x"));
-    let version: i64 = db.rows("select current_setting('server_version_num') as v").await?.first().and_then(|r| r.first()?.parse().ok()).unwrap_or(0);
     // Another tool's publications, and the tables of another tool's a publication of the project's lists.
     let (published, tool_publication, tool_publication_pb) = (pg_published("c", "n"), pg_tool_publication("p"), pg_tool_publication("pb"));
 
-    for r in db
-        .rows(&format!(
+    for r in reads
+        .rows(format!(
             "select n.nspname as name, {} as acl, {} as owner_lacks, obj_description(n.oid, 'pg_namespace') as comment from pg_namespace n where {ns} and {} and {} and {}",
             acl("n.nspacl", "n.nspowner", 'n'),
             owner_lacks("n.nspacl", "n.nspowner", 'n'),
             not_extension("pg_namespace", "n"),
             not_platform_schema("n"),
             pg_not_history_schema("n")
-        ))
-        .await?
+        ))?
     {
         let name = r.text("name");
         lines.push(format!("schema {name}"));
@@ -1402,20 +1432,19 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
     // `pg_catalog` (Azure's `pgaadauth`) the platform's; one the project made is compared wherever it
     // is, `pg_catalog` included, where a trusted extension may be put by a role that is no superuser,
     // and one in a schema of the project's is compared whoever owns it.
-    for r in db
-        .rows(&format!(
+    for r in reads
+        .rows(format!(
             "select x.extname as name, n.nspname as schema from pg_extension x join pg_namespace n on n.oid = x.extnamespace where x.extname <> 'plpgsql' and {}",
             project_extension("x", "n")
-        ))
-        .await?
+        ))?
     {
         lines.push(format!("extension {} schema={}", r.text("name"), r.text("schema")));
     }
 
     // Relations: tables, partitioned tables, views, materialized views, foreign tables, composite types.
     let table_am = table_access_method(db).await;
-    for r in db
-        .rows(&format!(
+    for r in reads
+        .rows(format!(
             "select format('%I.%I', n.nspname, c.relname) as name, c.relkind as kind, c.relpersistence as persistence,
               c.relrowsecurity as rls, c.relforcerowsecurity as force,
               (select string_agg(o, ', ' order by o) from (select unnest(c.reloptions) as o union all select 'toast.' || unnest(tc.reloptions) from pg_class tc where tc.oid = c.reltoastrelid) x) as options,
@@ -1439,8 +1468,7 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
             not_extension("pg_class", "c"),
             project_relation("c", "n"),
             pg_not_history("c")
-        ))
-        .await?
+        ))?
     {
         let kind = match r.text("kind") {
             "r" | "p" => "table",
@@ -1503,8 +1531,8 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
 
     // A composite type's attributes in their order, which every use of the type is positional in
     // (`row(1, 2)::pair`), where a table's columns are compared as a set.
-    for r in db
-        .rows(&format!(
+    for r in reads
+        .rows(format!(
             "select format('%I.%I', n.nspname, c.relname) as rel, string_agg(format('%I', a.attname), ', ' order by a.attnum) as attrs
             from pg_class c join pg_namespace n on n.oid = c.relnamespace join pg_attribute a on a.attrelid = c.oid
             where c.relkind = 'c' and a.attnum > 0 and not a.attisdropped and {ns} and {} and {}
@@ -1512,15 +1540,14 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
             group by 1",
             not_extension("pg_class", "c"),
             project_relation("c", "n")
-        ))
-        .await?
+        ))?
     {
         lines.push(format!("attributes {} ({})", r.text("rel"), r.text("attrs")));
     }
 
     let compressed = compressed(db).await;
-    for r in db
-        .rows(&format!(
+    for r in reads
+        .rows(format!(
             "select format('%I.%I', n.nspname, c.relname) as rel, a.attname as name, format_type(a.atttypid, a.atttypmod) as type, a.attnotnull as notnull,
               pg_get_expr(d.adbin, d.adrelid) as def, a.attidentity as identity, {} as identity_options, a.attgenerated as generated,
               case when a.attcollation <> t.typcollation then (select format('%I.%I', cn.nspname, co.collname) from pg_collation co join pg_namespace cn on cn.oid = co.collnamespace where co.oid = a.attcollation) end as collation,
@@ -1542,8 +1569,7 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
             not_extension("pg_class", "c"),
             project_relation("c", "n"),
             pg_not_history("c")
-        ))
-        .await?
+        ))?
     {
         let column = format!("{}.{}", r.text("rel"), r.text("name"));
         let mut parts = vec![format!("column {column} {}", r.text("type"))];
@@ -1588,8 +1614,8 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
 
     // Constraints (not the not-null ones Postgres 18 records, which the columns carry).
     let constraint_def = constraint_def(db).await;
-    for r in db
-        .rows(&format!(
+    for r in reads
+        .rows(format!(
             "select case when c.oid is not null then format('%I.%I', n.nspname, c.relname) else format('%I.%I', tn.nspname, t.typname) end as rel,
               -- A foreign key's copy for each partition of the table it references is named in the
               -- order the partitions were made: it is read as its key's, for that partition.
@@ -1607,16 +1633,15 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
             pg_not_history("c"),
             format!("(case when c.oid is not null then {} else {} end)", project_relation("c", "n"), not_platform("t.typowner")),
             not_extension("pg_constraint", "co")
-        ))
-        .await?
+        ))?
     {
         // The server's rendering says DEFERRABLE, INITIALLY DEFERRED and NOT VALID itself.
         lines.push(format!("constraint {} {} {}", r.text("rel"), r.text("name"), r.text("def")));
     }
 
     let index_def = index_def(db).await;
-    for r in db
-        .rows(&format!(
+    for r in reads
+        .rows(format!(
             "select {index_def} as def, i.indisvalid as valid, i.indisready as ready, i.indisclustered as clustered,
               (select string_agg(a.attnum || '=' || a.attstattarget, ',' order by a.attnum) from pg_attribute a where a.attrelid = i.indexrelid and coalesce(a.attstattarget, -1) >= 0) as stattargets,
               (select format('%I.%I', pn.nspname, pc.relname) from pg_inherits h join pg_class pc on pc.oid = h.inhparent join pg_namespace pn on pn.oid = pc.relnamespace where h.inhrelid = i.indexrelid) as parent
@@ -1626,8 +1651,7 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
             not_extension("pg_class", "c"),
             project_relation("t", "n"),
             pg_not_history("t")
-        ))
-        .await?
+        ))?
     {
         // A partition's index attached to its table's, as every partition's must be for that one to be valid.
         let attached = r.get("parent").map(|p| format!(" attached to {p}")).unwrap_or_default();
@@ -1636,21 +1660,20 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
         lines.push(format!("index {}{}{}{attached}{}{statistics}", r.text("def"), if r.flag("valid") { "" } else { " (invalid)" }, if r.flag("ready") { "" } else { " (not ready)" }, if r.flag("clustered") { " (clustered)" } else { "" }));
     }
 
-    for r in db
-        .rows(&format!(
+    for r in reads
+        .rows(format!(
             "select format('%I.%I', n.nspname, c.relname) as name, pg_get_viewdef(c.oid, false) as def
             from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relkind in ('v', 'm') and {ns} and {} and {} and {}",
             pg_not_history("c"),
             not_extension("pg_class", "c"),
             project_relation("c", "n")
-        ))
-        .await?
+        ))?
     {
         lines.push(format!("view {} as {}", r.text("name"), one_line(r.text("def"))));
     }
 
-    for r in db
-        .rows(&format!(
+    for r in reads
+        .rows(format!(
             "select format('%I.%I', n.nspname, c.relname) as name, format_type(s.seqtypid, null) as type, s.seqstart as start, s.seqincrement as inc,
               s.seqmin as min, s.seqmax as max, s.seqcache as cache, s.seqcycle as cycle, c.relpersistence = 'u' as unlogged,
               (select format('%I.%I.%I', tn.nspname, t.relname, a.attname) from pg_depend d join pg_class t on t.oid = d.refobjid join pg_namespace tn on tn.oid = t.relnamespace
@@ -1661,8 +1684,7 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
             not_extension("pg_class", "c"),
             project_relation("c", "n"),
             pg_not_history("c")
-        ))
-        .await?
+        ))?
     {
         lines.push(format!(
             "sequence {} as {} start {} increment {} min {} max {} cache {}{}{}{}",
@@ -1679,8 +1701,8 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
         ));
     }
 
-    for r in db
-        .rows(&format!(
+    for r in reads
+        .rows(format!(
             "select format('%I.%I', n.nspname, t.typname) as name, t.typtype as kind,
               (select string_agg(format('%s', to_json(e.enumlabel::text)), ', ' order by e.enumsortorder) from pg_enum e where e.enumtypid = t.oid) as labels,
               case when t.typtype = 'd' then format_type(t.typbasetype, t.typtypmod) end as base, t.typnotnull as notnull, t.typdefault as def,
@@ -1696,8 +1718,7 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
             where t.typtype in ('e', 'd', 'r') and {ns} and {} and {}",
             not_extension("pg_type", "t"),
             not_platform("t.typowner")
-        ))
-        .await?
+        ))?
     {
         let name = r.text("name");
         match r.text("kind") {
@@ -1713,20 +1734,19 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
         }
     }
 
-    for r in db
-        .rows(&format!(
+    for r in reads
+        .rows(format!(
             "select pg_get_functiondef(p.oid) as def from pg_proc p join pg_namespace n on n.oid = p.pronamespace
             where p.prokind in ('f', 'p', 'w') and {ns} and {} and {}",
             not_extension("pg_proc", "p"),
             not_platform("p.proowner")
-        ))
-        .await?
+        ))?
     {
         lines.push(format!("function {}", r.text("def").trim()));
     }
 
-    for r in db
-        .rows(&format!(
+    for r in reads
+        .rows(format!(
             "select pg_get_triggerdef(tg.oid, false) as def, tg.tgenabled as enabled
             from pg_trigger tg join pg_class c on c.oid = tg.tgrelid join pg_namespace n on n.oid = c.relnamespace join pg_proc f on f.oid = tg.tgfoid
             where not tg.tgisinternal and {ns} and {} and {} and {} and not {}",
@@ -1734,15 +1754,14 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
             not_platform("f.proowner"),
             pg_not_history("c"),
             pg_tool_trigger("tg")
-        ))
-        .await?
+        ))?
     {
         let enabled = r.text("enabled");
         lines.push(format!("trigger {}{}", r.text("def"), if enabled == "O" { String::new() } else { format!(" enabled={enabled}") }));
     }
 
-    for r in db
-        .rows(&format!(
+    for r in reads
+        .rows(format!(
             "select format('%I.%I', n.nspname, c.relname) as rel, p.polname as name, p.polcmd as cmd, p.polpermissive as permissive,
               (select string_agg(case when r = 0 then 'PUBLIC' else pg_get_userbyid(r) end, ',' order by 1) from unnest(p.polroles) r) as roles,
               pg_get_expr(p.polqual, p.polrelid) as qual, pg_get_expr(p.polwithcheck, p.polrelid) as check
@@ -1750,8 +1769,7 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
             pg_not_history("c"),
             // One on an extension's table is the extension's, as pg_dump has it (pg_cron's on `cron.job`).
             not_extension("pg_class", "c")
-        ))
-        .await?
+        ))?
     {
         lines.push(format!(
             "policy {} {} {} for {} to {}{}{}",
@@ -1765,8 +1783,8 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
         ));
     }
 
-    for r in db
-        .rows(&format!(
+    for r in reads
+        .rows(format!(
             "select format('aggregate %s (%s) kind=%s', p.oid::regprocedure, ({}), a.aggkind) as line
             from pg_aggregate a join pg_proc p on p.oid = a.aggfnoid join pg_namespace n on n.oid = p.pronamespace
             where {ns} and {} and {}
@@ -1781,16 +1799,15 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
             not_extension("pg_rewrite", "r"),
             pg_not_history("c"),
             format!("({} or {})", not_platform("s.stxowner"), not_platform_schema("n"))
-        ))
-        .await?
+        ))?
     {
         let line = r.text("line");
         lines.push(line.strip_prefix("statistics ").map(|d| format!("statistics {}", statistics_def(d))).unwrap_or_else(|| line.to_string()));
     }
 
     // Privileges on sequences, functions and types, and comments on what is not a relation.
-    for r in db
-        .rows(&format!(
+    for r in reads
+        .rows(format!(
             "select coalesce((select 'sequence of identity ' || format('%I.%I.%I', tn.nspname, tc.relname, ta.attname) from pg_depend d join pg_class tc on tc.oid = d.refobjid join pg_namespace tn on tn.oid = tc.relnamespace
                 join pg_attribute ta on ta.attrelid = tc.oid and ta.attnum = d.refobjsubid where d.classid = 'pg_class'::regclass and d.objid = c.oid and d.refclassid = 'pg_class'::regclass and d.deptype = 'i'),
                 'sequence ' || format('%I.%I', n.nspname, c.relname)) as name, {} as acl, obj_description(c.oid, 'pg_class') as comment, {} as owner_lacks
@@ -1852,8 +1869,7 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
             acl("sv.srvacl", "sv.srvowner", 'S'),
             not_platform("sv.srvowner"),
             project_extension("x", "n"),
-        ))
-        .await?
+        ))?
     {
         let name = r.text("name");
         if let Some(acl) = r.get("acl") {
@@ -1868,8 +1884,8 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
     }
 
     // Publications, with what each publishes; base types, with the functions that make them.
-    for r in db
-        .rows(&format!(
+    for r in reads
+        .rows(format!(
             "select format('publication %I%s%s%s operations=%s%s', p.pubname, case when p.puballtables then ' all tables' else '' end, {},
               coalesce(' tables=' || (select string_agg(format('%I.%I', n.nspname, c.relname){}{}, ', ' order by format('%I.%I', n.nspname, c.relname))
                 from pg_publication_rel pr join pg_class c on c.oid = pr.prrelid join pg_namespace n on n.oid = c.relnamespace where pr.prpubid = p.oid and {published}), ''),
@@ -1904,16 +1920,15 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
             not_platform("t.typowner"),
             not_extension("pg_type", "t"),
             not_platform("t.typowner"),
-        ))
-        .await?
+        ))?
     {
         lines.push(r.text("line").to_string());
     }
 
     // Collations: what decides how text sorts and compares, which the server's library version
     // aside, so that an upgrade of it is no drift.
-    for r in db
-        .rows(&format!(
+    for r in reads
+        .rows(format!(
             "select format('collation %I.%I provider=%s deterministic=%s', n.nspname, c.collname, c.collprovider, c.collisdeterministic)
               || coalesce(' collate=' || nullif(c.collcollate, ''), '') || coalesce(' ctype=' || nullif(c.collctype, ''), '')
               || coalesce(' locale=' || coalesce(to_jsonb(c) ->> 'colllocale', to_jsonb(c) ->> 'colliculocale'), '')
@@ -1921,15 +1936,14 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
             from pg_collation c join pg_namespace n on n.oid = c.collnamespace where {ns} and {} and {}",
             not_extension("pg_collation", "c"),
             not_platform("c.collowner")
-        ))
-        .await?
+        ))?
     {
         lines.push(r.text("line").to_string());
     }
 
     // Foreign-data wrappers, with their functions and options; event triggers, with what fires them.
-    for r in db
-        .rows(&format!(
+    for r in reads
+        .rows(format!(
             "select format('foreign data wrapper %I handler=%s validator=%s', w.fdwname, w.fdwhandler::regproc, w.fdwvalidator::regproc)
               || coalesce(' options (' || (select string_agg(o, ', ' order by o) from unnest(w.fdwoptions) o) || ')', '') as line
             from pg_foreign_data_wrapper w where {} and {}
@@ -1940,21 +1954,19 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
             not_platform("w.fdwowner"),
             not_extension("pg_event_trigger", "et"),
             not_platform("et.evtowner")
-        ))
-        .await?
+        ))?
     {
         lines.push(r.text("line").to_string());
     }
 
     // Foreign servers, with their wrapper and options.
-    for r in db
-        .rows(&format!(
+    for r in reads
+        .rows(format!(
             "select format('server %I wrapper=%I', s.srvname, w.fdwname) || coalesce(' type=' || s.srvtype, '') || coalesce(' version=' || s.srvversion, '')
               || coalesce(' options (' || (select string_agg(o, ', ' order by o) from unnest(s.srvoptions) o) || ')', '') as line
             from pg_foreign_server s join pg_foreign_data_wrapper w on w.oid = s.srvfdw where {}",
             not_platform("s.srvowner")
-        ))
-        .await?
+        ))?
     {
         lines.push(r.text("line").to_string());
     }
@@ -1981,9 +1993,8 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
         .collect();
     let user_casts = user_cast(db, "x").await;
     kinds.push(format!("select 'pg_cast'::regclass, x.oid from pg_cast x where {user_casts} and {}", not_extension("pg_cast", "x")));
-    for r in db
-        .rows(&format!("select 'object ' || o.type || ' ' || o.identity || ' (definition not compared)' as line from ({}) k, lateral pg_identify_object(k.classid, k.objid, 0) o", kinds.join(" union all ")))
-        .await?
+    for r in reads
+        .rows(format!("select 'object ' || o.type || ' ' || o.identity || ' (definition not compared)' as line from ({}) k, lateral pg_identify_object(k.classid, k.objid, 0) o", kinds.join(" union all ")))?
     {
         lines.push(r.text("line").to_string());
     }
@@ -1998,20 +2009,20 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
     let owner = format!(
         "case when k.classid = 'pg_namespace'::regclass and o.identity = 'public' and k.owner = {runner} and k.owner = (select datdba from pg_database where datname = current_database()) then coalesce(to_regrole('pg_database_owner')::oid, k.owner) else k.owner end"
     );
-    for r in db.rows(&format!("select format('owner %s is %I (%s)', o.identity, pg_get_userbyid({owner}), o.type) as line from ({}) k, lateral pg_identify_object(k.classid, k.objid, 0) o where {owner} <> {runner}", owned_objects())).await? {
+    for r in reads.rows(format!("select format('owner %s is %I (%s)', o.identity, pg_get_userbyid({owner}), o.type) as line from ({}) k, lateral pg_identify_object(k.classid, k.objid, 0) o where {owner} <> {runner}", owned_objects()))? {
         lines.push(r.text("line").to_string());
     }
 
     // Default privileges, a line per grant, as the statements that make them.
-    for statement in crate::db::default_privileges(db).await? {
+    for statement in crate::db::default_privileges_of(reads.rows(crate::db::default_privileges_read())?) {
         if let Some(rest) = statement.strip_prefix("alter ") {
             lines.push(rest.to_string());
         }
     }
     // A statistics object's own target, a foreign table column's options for its wrapper, and
     // what a migration made depend on an extension, which goes with it.
-    for r in db
-        .rows(&format!(
+    for r in reads
+        .rows(format!(
             "select 'statistics target ' || format('%I.%I', n.nspname, x.stxname) || ' ' || x.stxstattarget as line from pg_statistic_ext x join pg_namespace n on n.oid = x.stxnamespace where coalesce(x.stxstattarget::int, -1) <> -1 and {ns} and {kept_x}
             union all select 'wrapper options ' || format('%I.%I.%I', n.nspname, c.relname, a.attname) || ' ' || array_to_string(a.attfdwoptions, ',') from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace
               where c.relkind = 'f' and a.attnum > 0 and a.attfdwoptions is not null and {ns}
@@ -2020,13 +2031,12 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
             union all select 'identity sequence ' || format('%I.%I.%I', n.nspname, tc.relname, a.attname) || ' ' || case sc.relpersistence when 'u' then 'unlogged' else 'logged' end
             from pg_depend sd join pg_class sc on sc.oid = sd.objid join pg_class tc on tc.oid = sd.refobjid join pg_namespace n on n.oid = tc.relnamespace join pg_attribute a on a.attrelid = tc.oid and a.attnum = sd.refobjsubid
               where sd.classid = 'pg_class'::regclass and sd.refclassid = 'pg_class'::regclass and sd.deptype = 'i' and sc.relkind = 'S' and sc.relpersistence <> tc.relpersistence and {ns}"
-        ))
-        .await?
+        ))?
     {
         lines.push(r.text("line").to_string());
     }
     // Privileges granted or revoked on what an extension made, since it made it.
-    for r in db.rows(&extension_member_privileges()).await? {
+    for r in reads.rows(extension_member_privileges())? {
         lines.push(format!("{EXTENSION_GRANT}{} {} {}", privilege_target(r.text("type")), r.text("identity"), r.text("privileges")));
     }
     Ok(lines)
@@ -2862,6 +2872,112 @@ mod tests {
         assert_eq!(fold_names("concat('it\\'s `X`', `Y`)"), "concat('it\\'s `X`', `y`)");
     }
     use super::*;
+
+    /// A Postgres catalog waits on the network twice whatever the schema holds, where a read at a
+    /// time waits once for each of its dozens of reads: through a proxy that reads the protocol's
+    /// messages and passes each answer on late, a round trip is a query the client sends while it
+    /// waits on no answer, on the server
+    /// `REYLO_TEST_PG` names, and skipped without it. The session's settings are as they were after
+    /// it, and the lines are a direct connection's.
+    #[cfg(feature = "cli")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_postgres_catalog_takes_two_round_trips() {
+        use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let Ok(url) = std::env::var("REYLO_TEST_PG") else { return };
+        let name = format!("reylo_catalog_trips_{}", std::process::id());
+        let mut admin = Db::Postgres(crate::db::open_postgres(&url).await.unwrap(), false);
+        admin.exec(&format!("drop database if exists {name}")).await.unwrap();
+        admin.exec(&format!("create database {name}")).await.unwrap();
+        let (head, _) = url.split_once('?').map_or(url.as_str(), |(u, _)| u).rsplit_once('/').unwrap();
+        let mut db = Db::Postgres(crate::db::open_postgres(&format!("{head}/{name}")).await.unwrap(), false);
+        db.exec("create type mood as enum ('ok', 'meh'); create table t (id int primary key, m mood not null default 'ok', note text check (note <> '')); create index on t (note); create view v as select id from t; create sequence s").await.unwrap();
+        let expected = catalog(&mut db).await.unwrap();
+        db.close().await;
+        // Each side's messages, a type byte and a length that counts itself, read off the bytes as
+        // they pass: the client's first, its startup, has no type byte.
+        fn messages(pending: &mut Vec<u8>, bytes: &[u8], typed: &mut bool) -> Vec<u8> {
+            pending.extend_from_slice(bytes);
+            let mut kinds = Vec::new();
+            loop {
+                let at = usize::from(*typed);
+                let Some(length) = pending.get(at..at + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize) else { break };
+                if pending.len() < at + length {
+                    break;
+                }
+                if *typed {
+                    kinds.push(pending[0]);
+                }
+                pending.drain(..at + length);
+                *typed = true;
+            }
+            kinds
+        }
+        let authority = head.split_once("//").unwrap().1;
+        let (credentials, upstream) = authority.rsplit_once('@').map(|(c, h)| (format!("{c}@"), h.to_string())).unwrap_or((String::new(), authority.to_string()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // How many answers the client waits on, and how many queries it sent while it waited on
+        // none: the first is the server's at startup, its first ReadyForQuery.
+        let (waiting, trips) = (Arc::new(AtomicIsize::new(1)), Arc::new(AtomicUsize::new(0)));
+        let (w, t) = (waiting.clone(), trips.clone());
+        tokio::spawn(async move {
+            let (client, _) = listener.accept().await.unwrap();
+            let server = tokio::net::TcpStream::connect(upstream).await.unwrap();
+            let ((mut client_in, mut client_out), (mut server_in, mut server_out)) = (client.into_split(), server.into_split());
+            // The server's answers are read as they come, so that it never waits on the proxy, and
+            // each is passed on 20 ms later, as one from across the internet is: a client that
+            // sends its reads at once has sent them all before the first comes back.
+            let (late, mut due) = tokio::sync::mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>)>();
+            tokio::spawn(async move {
+                let mut buf = vec![0; 1 << 16];
+                while let Ok(n @ 1..) = server_in.read(&mut buf).await {
+                    if late.send((tokio::time::Instant::now() + std::time::Duration::from_millis(20), buf[..n].to_vec())).is_err() {
+                        break;
+                    }
+                }
+            });
+            let w2 = w.clone();
+            tokio::spawn(async move {
+                let (mut pending, mut typed) = (Vec::new(), true);
+                while let Some((at, bytes)) = due.recv().await {
+                    tokio::time::sleep_until(at).await;
+                    for kind in messages(&mut pending, &bytes, &mut typed) {
+                        if kind == b'Z' {
+                            w2.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    }
+                    if client_out.write_all(&bytes).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            let (mut buf, mut pending, mut typed) = (vec![0; 1 << 16], Vec::new(), false);
+            while let Ok(n @ 1..) = client_in.read(&mut buf).await {
+                for kind in messages(&mut pending, &buf[..n], &mut typed) {
+                    if matches!(kind, b'Q' | b'S') && w.fetch_add(1, Ordering::SeqCst) <= 0 {
+                        t.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                if server_out.write_all(&buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let mut db = Db::Postgres(crate::db::open_postgres(&format!("postgres://{credentials}127.0.0.1:{port}/{name}?sslmode=disable")).await.unwrap(), false);
+        db.exec("set datestyle = 'SQL, DMY'; set search_path = pg_catalog").await.unwrap();
+        let before = trips.load(Ordering::SeqCst);
+        let lines = catalog(&mut db).await.unwrap();
+        let taken = trips.load(Ordering::SeqCst) - before;
+        let settings = db.rows("select current_setting('DateStyle') as d, current_setting('search_path') as p").await.unwrap();
+        db.close().await;
+        admin.exec(&format!("drop database {name} with (force)")).await.unwrap();
+        admin.close().await;
+        assert_eq!(lines, expected);
+        assert_eq!(taken, 2, "the catalog's reads took {taken} round trips");
+        assert_eq!((settings[0].text("d"), settings[0].text("p")), ("SQL, DMY", "pg_catalog"));
+    }
 
     #[test]
     fn a_mysql_views_body_is_read_past_its_name_and_its_column_list() {
