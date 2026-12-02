@@ -230,6 +230,9 @@ function assemble<D extends Dialect>(module: QueryModule<D>, given: readonly Cla
     inputs[bound] = { type: { kind: kind === "int" ? "integer" : "unknown", bits: 64 } as unknown as EngineType, kind, nullable: true };
     return STAND_IN;
   };
+  // A fragment that may end in a line comment ends its line, so the comment takes in none of the
+  // SQL written after it, its parent fragment's or the query's.
+  const ended = (text: string) => (/--|#/.test(text) ? `${text}\n` : text);
   // A fragment's SQL: its text as written, a column as its name, a nested fragment as its own SQL,
   // and any other value bound. A value left undefined is the app's to leave out with its clause.
   const write = (fragment: Fragment, stage: string): string => {
@@ -239,7 +242,7 @@ function assemble<D extends Dialect>(module: QueryModule<D>, given: readonly Cla
       if (isColumn(v)) {
         if (!names.has(v[COLUMN])) reject(`A ${stage} names the column "${v[COLUMN]}", which this query doesn't return: it returns ${[...names].map((n) => `"${n}"`).join(", ")}.`);
         out += `reylo_query.${quote(v[COLUMN])}`;
-      } else if (isFragment(v)) out += write(v, stage);
+      } else if (isFragment(v)) out += ended(write(v, stage));
       else if (v === undefined) reject(`A ${stage} binds undefined at its value ${i + 1}: give the clause only where its value is defined.`);
       // A fragment's value has no SQL type of its own, and each driver writes a Date as one of its
       // own choosing (SQLite's as no value at all), so the app writes the text it means.
@@ -249,12 +252,7 @@ function assemble<D extends Dialect>(module: QueryModule<D>, given: readonly Cla
     });
     return out;
   };
-  // A fragment that may end in a line comment ends its line, so the comment takes in none of the
-  // SQL written after it.
-  const own = (fragment: Fragment, stage: string) => {
-    const text = write(fragment, stage);
-    return /--|#/.test(text) ? `${text}\n` : text;
-  };
+  const own = (fragment: Fragment, stage: string) => ended(write(fragment, stage));
   const filters = clauses.filter((c) => c[CLAUSE].stage === "where").map((c) => `(${own(c[CLAUSE].fragment!, "filter")})`);
   if (filters.length) text += ` where ${filters.join(" and ")}`;
   // A sort leaves the count of the rows as it is, so a count takes none.

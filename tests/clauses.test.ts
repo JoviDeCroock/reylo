@@ -262,6 +262,7 @@ test("SQLite: clauses on a built module bind a date and binary data, and page wi
   assert.match(q.with(where(sql`${id} = ${forged}`)).sql, /reylo_query\."id" = \?\)$/);
   // A fragment's line comment ends its line, and takes in nothing written after it.
   assert.deepEqual((await q.with(where(sql`${id} > ${1} -- after the first`), orderBy(sql`${id} desc -- newest`), take(2)).run(db)).map((r) => r.id), [4, 3]);
+  assert.deepEqual((await q.with(where(sql`${sql`${id} > ${1} -- lower bound`} and ${id} < ${3}`)).run(db)).map((r) => r.id), [2]);
   // A Date's SQL type is the app's to write, so a fragment takes its text.
     assert.throws(() => q.with(where(sql`${published_at} >= ${new Date(0)}`)), /A filter binds a Date at its value 2, which a clause can't say the SQL type of: bind its text, as date\.toISOString\(\), and cast it in the fragment where the database needs a type\./);
   } finally {
