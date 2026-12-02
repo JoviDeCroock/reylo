@@ -165,8 +165,10 @@ Reylo is bring-your-own-driver. Pass `.run()` a client from any of these, or a D
 
 - **Postgres** — `pg`, postgres.js, `Bun.sql`, PGlite, Neon, `pg-promise`, `slonik`, `@vercel/postgres`, Drizzle Postgres
 - **MySQL** — `mysql2`, `mariadb`, PlanetScale, `Bun.sql`
-- **SQLite** — `better-sqlite3`, `node:sqlite`, `Bun.sql`, libSQL, Turso, SQLite Wasm, sql.js, Cloudflare D1 and Durable Objects, `sqlite3`, `sqlite`
+- **SQLite** — `better-sqlite3`, `node:sqlite`, `bun:sqlite`, `Bun.sql`, libSQL, Turso, SQLite Wasm, sql.js, Cloudflare D1 and Durable Objects, `sqlite3`, `sqlite`
 - **ClickHouse** (preview) — `@clickhouse/client`, `@clickhouse/client-web`
+
+Inside an Effect, run queries with `effect(query, params)` from `reylo/effect` over `@effect/sql-pg`, `@effect/sql-mysql2`, `@effect/sql-sqlite-*`, `@effect/sql-d1` or `@effect/sql-libsql`.
 
 ## Documentation
 

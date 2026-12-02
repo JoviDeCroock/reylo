@@ -537,6 +537,7 @@ What Reylo can't type on ClickHouse, and what to do instead:
 | An `ALTER TABLE` with several commands | One statement for each command |
 | `WITH TOTALS` and the `extremes` setting, whose extra rows a typed result has no place for | `WITH ROLLUP`, whose totals are rows, or a second query |
 | A `SETTINGS` clause that names the result's format, `default_format` | Leave it out: Reylo asks for the format it reads |
+| A `SETTINGS` clause that sets `limit` or `offset`, which ClickHouse drops from its query tree | Write `LIMIT` and `OFFSET` in the query instead |
 | A statement other than a `SELECT`, an `INSERT`, a `DELETE` or an `UPDATE`, such as `CREATE TABLE`, `SHOW TABLES` or an `ALTER` that changes the table | Run it on your client |
 | A `clickhouse+https://` server whose certificate no public authority signed, such as a self-signed one | None: the type check verifies the certificate against Mozilla's roots |
 | A server before 25.11, or a proxy that drops the `X-ClickHouse-Exception-Tag` header, where an error that ends a result isn't marked | None: the type check stops at an older server, and `.run()` refuses the result |

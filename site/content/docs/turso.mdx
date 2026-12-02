@@ -13,8 +13,8 @@ Turso Cloud runs libSQL, a fork of SQLite, so everything on the [SQLite](/docs/s
 | The type check reads | A local SQLite file with your schema, never a `libsql://` URL |
 | Turso Cloud | `@libsql/client`, with `.run()` |
 | Turso's own engine | `@tursodatabase/database` 0.6.1 or later, with `.run()`, and `.runSync()` on its compat `Database` |
-| Migrations | [`reylo migrate`](/docs/migrate), on Turso Cloud through its `libsql://` URL |
-| SQLite versions | Reylo's 3.53, and the SQLite of each driver your `package.json` lists: 3.45.1 for `@libsql/client` |
+| Migrations | [`reylo migrate`](/docs/migrate) on Turso Cloud through its `libsql://` URL, and `migrate(db)` on Turso's own engine |
+| SQLite versions | Reylo's 3.53, plus each driver your `package.json` lists: 3.45.1 for `@libsql/client` and your installed `@tursodatabase/database` |
 | libSQL's own SQL | Vector columns and indexes, the vector functions, `vector_top_k` and `alter table … alter column` ([Vectors](#vectors)) |
 | Extensions | The functions of the sqlean extensions Turso Cloud loads ([Extensions](#extensions)) |
 | Turso's own engine's SQL | Full-text search, string UUIDs and time functions ([Turso's own engine](#turso-engine)) |
@@ -78,6 +78,7 @@ About the client:
 - The client answers through a promise, so use `.run()`, not `.runSync()`.
 - With the default `intMode`, libSQL throws a `RangeError` on an integer past 2^53. Set `intMode: "bigint"` to get it exact.
 - A Drizzle connection over `@libsql/client` works too ([Drizzle](/docs/sqlite#drizzle)).
+- Calling `.run()` with `@tursodatabase/serverless` throws a `TypeError`. Pass `@libsql/client` (or Drizzle over it) with your `libsql://` URL instead.
 
 ## Local database
 

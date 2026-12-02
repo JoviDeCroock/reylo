@@ -89,10 +89,11 @@ export default {
 select id, name, email from users where id = :id
 ```
 
-D1 differs from SQLite in two ways:
+D1 differs from SQLite in three ways:
 
 - D1 has no transaction a query can join. Its `batch()` takes D1's own prepared statements.
 - D1 rounds an integer past 2^53, so Reylo throws an error rather than return it, even for a `BIGINT` column. A whole number from 2^53 to 2^63 in a column with no type throws too, since it may be such an integer.
+- D1 sends rows as JSON, so a `REAL` infinity returns as `null` and `-0` as `0`. It also sends an infinity parameter as `null`, so Reylo refuses `Infinity` and `-Infinity` parameters on D1.
 
 <Callout title="Blocked functions">
 

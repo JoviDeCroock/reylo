@@ -11,7 +11,7 @@ description: How Reylo infers types from SQL queries on Postgres. Each column's 
 | --- | --- |
 | Postgres versions | 14 to 19 |
 | Connection | A `postgres://` URL in `DATABASE_URL` or [`direct_url`](/docs/configuration#direct_url), and nothing else: Reylo never reads `PGHOST`, `PGPASSWORD` or the other PG variables, and refuses a URL that leaves out a host, port, user, database or `options` one of them sets. Connect directly or through a pooler in session mode, not one in transaction mode such as PgBouncer's. |
-| Drivers | <Rust>In TypeScript, </Rust>postgres.js, `pg`, `pg-promise`, `Bun.sql`, PGlite, Neon, `@vercel/postgres`, Slonik and Drizzle Postgres, Drizzle over `pg`, postgres.js, Neon, PGlite, `Bun.sql` or Drizzle Postgres, and Knex over `pg` ([Drivers](#drivers))<Rust>; in Rust, sqlx</Rust> |
+| Drivers | <Rust>In TypeScript, </Rust>postgres.js, `pg`, `pg-promise`, `Bun.sql`, PGlite, Neon, `@vercel/postgres`, Slonik and Drizzle Postgres, Drizzle over `pg`, postgres.js, Neon, PGlite, `Bun.sql` or Drizzle Postgres, Knex over `pg`, and Effect over `@effect/sql-pg` ([Drivers](#drivers))<Rust>; in Rust, sqlx</Rust> |
 | Type checking | Reylo's engine connects to Postgres itself, so your project needs no driver for it |
 
 <PageSchema>
@@ -1087,6 +1087,30 @@ await db.transaction(async (trx) => {
   await trx.transaction((sp) => getUser.run(sp, { id: 1 }));
 });
 ```
+
+### Effect
+
+Run a query inside an Effect with `effect(query, params)` from `reylo/effect` and `@effect/sql-pg`. It reads the `SqlClient` from context, and runs on the active transaction inside `sql.withTransaction()`:
+
+```ts twoslash tab="main.ts"
+import { Effect, Redacted } from "effect";
+import { PgClient } from "@effect/sql-pg";
+import { SqlClient } from "effect/sql";
+import { effect } from "reylo/effect";
+import getUser from "./pg_get_user.sql";
+
+const db = PgClient.layer({ url: Redacted.make(process.env.DATABASE_URL!) });
+
+const program = Effect.gen(function* () {
+  const user = yield* effect(getUser, { id: 1 });
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql.withTransaction(effect(getUser, { id: 1 }));
+});
+
+await Effect.runPromise(program.pipe(Effect.provide(db)));
+```
+
+Requires Effect 4.1.6 or later. Passing an Effect `SqlClient` to `.run()` throws. Database errors fail the Effect with `SqlError`, while refused values and row-count mismatches are defects.
 
 ### Standard Query
 
