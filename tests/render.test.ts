@@ -4,7 +4,7 @@ import type { EngineType } from "../src/engine.ts";
 import { analysisWithNestedArrays } from "../src/engine-type.ts";
 import { jsonNumbers, orNull, renderParamType, renderType } from "../src/render.ts";
 import { columnKind, numbersInJson } from "../src/values.ts";
-import { POSTGRES_TEXT_IN_JSON } from "../src/in-document.ts";
+import { inDocument, POSTGRES_TEXT_IN_JSON } from "../src/in-document.ts";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { ROOT } from "./helpers.ts";
@@ -130,6 +130,11 @@ test("inside a document an oid is its text, a geometry its GeoJSON, and an exten
   assert.equal(renderType(pg("geometry"), true, "postgres"), "{ type: string; [key: string]: Json | undefined }");
   // A pgvector vector, a geography, a cube or an isbn inside a document is the JSON string of its text: `{"v" : "[1,2,3]"}`.
   for (const name of ["vector", "halfvec", "sparsevec", "geography", "cube", "seg", "isbn", "semver", "ulid", "point"]) assert.equal(renderType(pg(name), true, "postgres"), "string", name);
+});
+
+test("inside a JSON document a key that may be absent is optional, as SQL Server's for json leaves out a NULL one", () => {
+  const row = record([field("id", { kind: "integer", bits: 32, label: "int" } as EngineType), field("body", { kind: "text", label: "nvarchar" } as EngineType, false, true), field("flag", { kind: "boolean", label: "bit" } as EngineType)]);
+  assert.equal(renderType(doc({ kind: "array", element: { type: row } } as EngineType), false, "sqlserver"), "{ id: number; body?: string; flag: boolean }[]");
 });
 
 test("a composite with no columns is an empty object", () => {
@@ -433,4 +438,8 @@ test("the types Postgres writes as their text inside a document are the engine's
   const list = /pub const POSTGRES_TEXT_IN_JSON: &\[&str\] = &\[([^\]]*)\];/.exec(source)?.[1];
   assert.ok(list !== undefined, "engine/core/src/schema.rs names no POSTGRES_TEXT_IN_JSON");
   assert.deepEqual([...list.matchAll(/"([^"]+)"/g)].map((m) => m[1]), [...POSTGRES_TEXT_IN_JSON]);
+});
+
+test("a SQL Server datetimeoffset inside a document is its ISO 8601 text", () => {
+  assert.equal(inDocument({ kind: "zoned_datetime", tick: "1/10000000", offset_only: true, label: "datetimeoffset" } as EngineType, "sqlserver"), "string");
 });

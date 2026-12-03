@@ -243,7 +243,7 @@ The command exits with 0 when an index can serve every filter and join. It exits
 What `reylo lint` checks:
 
 - **Filters and joins.** Reports unindexed filters (on Postgres and SQLite, including expressions like `lower(name) = :name`) and unindexed join columns. A query that asks for every row of a table, and an `order by` sort, are not reported.
-- **Dialects.** Supports Postgres, MySQL and SQLite. ClickHouse is skipped because its sort key is its index and full-part reads are normal there.
+- **Dialects.** Supports Postgres, MySQL, and SQLite. ClickHouse is skipped because its sort key is its index and full-part reads are normal there. SQL Server is skipped while it's in preview.
 - **MySQL lookups.** MySQL plans with parameter values filled in. When an earlier key lookup finds no row, MySQL stops planning and skips joined tables after it.
 
 The same note shows in your editor hover and `reylo generate typescript` doc comments, without failing the type check.

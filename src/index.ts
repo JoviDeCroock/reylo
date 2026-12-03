@@ -18,10 +18,11 @@ import { installPostgresCatalog, postgres, postgresCatalog, postgresDrivers } fr
 import { mysql, mysqlDrivers } from "./decode-mysql.ts";
 import { sqlite, sqliteDrivers } from "./decode-sqlite.ts";
 import { clickhouse } from "./decode-clickhouse.ts";
+import { sqlserver } from "./decode-sqlserver.ts";
 import { listening, retypedOf, warnRetyped, type QueryTrace } from "./trace.ts";
 import { buildTime, type AnalyzeInput, type StatementDescriptor } from "./build-time.ts";
 
-export type { ClickhouseClient, ClientFor, Dialect, Inputs, MysqlClient, PostgresClient, RunOptions, SqliteClient, SyncClientFor } from "./execute.ts";
+export type { ClickhouseClient, ClientFor, Dialect, Inputs, MysqlClient, PostgresClient, RunOptions, SqliteClient, SqlserverClient, SyncClientFor } from "./execute.ts";
 export type { QueryTrace } from "./trace.ts";
 export type { StandardQueryV1 } from "./standard-query.ts";
 export { checks } from "./checks.ts";
@@ -32,7 +33,7 @@ export { migrate, type MigrationStorage, type MigrationConnection } from "./migr
 export type { MigrateOptions } from "./build-time.ts";
 export type { AnalyzeInput } from "./build-time.ts";
 export type * as TypeDefs from "../spec/index.ts";
-export type { ClickhouseCode, ClickhouseErrorFields, ClickhouseQueryError, MysqlCode, MysqlErrorFields, MysqlNarrowing, MysqlQueryError, PostgresCode, PostgresCondition, PostgresErrorFields, PostgresNarrowing, PostgresQueryError, QueryError, SqliteCode, SqliteErrorFields, SqliteNarrowing, SqliteQueryError } from "./query-error.ts";
+export type { ClickhouseCode, ClickhouseErrorFields, ClickhouseQueryError, MysqlCode, MysqlErrorFields, MysqlNarrowing, MysqlQueryError, PostgresCode, PostgresCondition, PostgresErrorFields, PostgresNarrowing, PostgresQueryError, QueryError, SqliteCode, SqliteErrorFields, SqliteNarrowing, SqliteQueryError, SqlserverErrorFields, SqlserverQueryError } from "./query-error.ts";
 export type { MysqlErrno } from "./error-codes-mysql.ts";
 export { clickhouseErrors, mysqlErrors, postgresErrors } from "./errors.ts";
 
@@ -239,15 +240,15 @@ function checkReaders(columns: Columns | undefined, readers: Readers | undefined
 }
 
 /** Each dialect's drivers, every one, for a query defined by hand; a dialect whose module names none runs on its runtime's own. */
-const DRIVERS: { readonly [D in Dialect]: readonly DriverClient<D, any>[] | undefined } = { postgres: postgresDrivers, mysql: mysqlDrivers, sqlite: sqliteDrivers, clickhouse: undefined };
+const DRIVERS: { readonly [D in Dialect]: readonly DriverClient<D, any>[] | undefined } = { postgres: postgresDrivers, mysql: mysqlDrivers, sqlite: sqliteDrivers, clickhouse: undefined, sqlserver: undefined };
 
 /** Each dialect's half of the run time, for a query defined by hand, which names its dialect. */
-const RUNTIMES: { readonly [D in Dialect]: Runtime<D> } = { postgres, mysql, sqlite, clickhouse };
+const RUNTIMES: { readonly [D in Dialect]: Runtime<D> } = { postgres, mysql, sqlite, clickhouse, sqlserver };
 
 /**
  * A query, from its definition: a query defined by hand names its dialect. A module a build step
  * writes calls its dialect's own define function instead (`definePostgresQuery`, `defineMysqlQuery`,
- * `defineSqliteQuery`), which alone names that dialect's half of the run time,
+ * `defineSqliteQuery`, `defineSqlserverQuery`), which alone names that dialect's half of the run time,
  * so that a bundle holds no other dialect's drivers and error codes.
  */
 export function defineQuery<Params, Row, C extends Cardinality, D extends Dialect>(def: QueryDefinition & { dialect: D; cardinality?: C }): Query<Params, Row, C, D> {
@@ -277,6 +278,11 @@ export function defineMysqlQuery<Params, Row, C extends Cardinality>(def: Omit<Q
 /** A SQLite query, as a module a build step writes defines one (`defineQuery`). */
 export function defineSqliteQuery<Params, Row, C extends Cardinality>(def: Omit<QueryDefinition, "dialect"> & { cardinality?: C }): Query<Params, Row, C, "sqlite"> {
   return define(sqlite, def);
+}
+
+/** A SQL Server query, as a module a build step writes defines one (`defineQuery`). */
+export function defineSqlserverQuery<Params, Row, C extends Cardinality>(def: Omit<QueryDefinition, "dialect"> & { cardinality?: C }): Query<Params, Row, C, "sqlserver"> {
+  return define(sqlserver, def);
 }
 
 /** A ClickHouse query, as a module a build step writes defines one (`defineQuery`). */

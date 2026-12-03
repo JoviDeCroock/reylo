@@ -261,8 +261,8 @@ fn lex<'a>(sql: &'a str, dialect: Dialect, out: &mut Vec<(Token, &'a str)>) {
         } else if c == b'"' || c == b'`' {
             (Token::Plain, quoted(b, i, c, false))
         } else if c == b'[' && rules.bracketed_names {
-            // SQLite's `[name]`, to its first `]`.
-            (Token::Plain, b[i..].iter().position(|&x| x == b']').map_or(b.len(), |p| i + p + 1))
+            // SQLite's `[name]`, to its first `]`, and SQL Server's, where `]]` is one `]`.
+            (Token::Plain, rules.bracketed_name_end(b, i).unwrap_or(b.len()))
         } else if c == b'$' {
             match dollar_tag(sql, i, &rules) {
                 Some(tag) => {

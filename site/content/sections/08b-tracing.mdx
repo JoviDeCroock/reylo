@@ -82,4 +82,4 @@ When every column matches or the driver doesn't report column types, `changed` i
 - **Added columns under `select *`.** Extra columns are skipped so you can add columns before deploying new code.
 - **Same kind of value.** Retypes Reylo reads the same way, like `int4` to `int2` or `varchar` to `text`.
 - **Types your database created.** A retype to an enum, a composite or an extension's type, like `hstore` or `vector`.
-- **Other databases.** MySQL and SQLite aren't checked, and [ClickHouse](/docs/clickhouse#nullability) throws on any mismatch.
+- **Other databases.** MySQL, SQLite, and SQL Server aren't checked, and [ClickHouse](/docs/clickhouse#nullability) throws on any mismatch.

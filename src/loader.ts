@@ -240,6 +240,8 @@ export function moduleImports(m: ModuleInput): { checked: boolean; coded: boolea
   const libraries = moduleLibraries(m);
   const library = [...libraries].find((l) => l !== "ip-address");
   const imports = [...(library === undefined ? [] : [`import ReyloDecimal from ${JSON.stringify(library)};`]), ...(libraries.has("ip-address") ? [`import * as ReyloIpAddress from "ip-address";`] : [])];
+  // A SQL Server statement's parameters are bound as their types, from the app's own mssql (src/decode-sqlserver.ts).
+  if (m.dialect === "sqlserver" && analysis.params.length > 0) imports.push(`import ReyloMssql from "mssql";`);
   // A typed JSON, structured or cast parameter is checked with reylo's `checks`, imported only where
   // the statement has one, so that an app none of whose statements has one bundles none of them
   // (src/checks.ts). A non-null JSON parameter whose type alone carries a schema needs them too,
@@ -298,6 +300,9 @@ export function moduleDefinition(m: ModuleInput, names: { raw: string; sql: stri
   const libraries = moduleLibraries(m);
   const library = [...libraries].find((l) => l !== "ip-address");
   const handed = [...(library === undefined ? [] : ["decimal: ReyloDecimal"]), ...(libraries.has("ip-address") ? ["inet: ReyloIpAddress"] : [])];
+  // A SQL Server statement's parameters are bound as their types, which the app's own mssql makes
+  // (src/decode-sqlserver.ts): the module imports it (`moduleImports`), as the app does to run the statement.
+  if (dialect === "sqlserver" && analysis.params.length > 0) handed.push("mssql: ReyloMssql.TYPES");
   const { checked, coded, typed, readers, valueChecks, dimensions } = moduleImports(m);
   const text = compiledText(m);
   // A structured parameter's lists, at JavaScript's offsets into the statement (the engine's are
@@ -343,7 +348,7 @@ export function moduleDefinition(m: ModuleInput, names: { raw: string; sql: stri
 }
 
 /** The define function from "reylo/module" a module of each dialect calls (src/index.ts). */
-export const DEFINE: Record<Dialect, string> = { postgres: "definePostgresQuery", mysql: "defineMysqlQuery", sqlite: "defineSqliteQuery", clickhouse: "defineClickhouseQuery" };
+export const DEFINE: Record<Dialect, string> = { postgres: "definePostgresQuery", mysql: "defineMysqlQuery", sqlite: "defineSqliteQuery", clickhouse: "defineClickhouseQuery", sqlserver: "defineSqlserverQuery" };
 
 /**
  * Each placeholder's place in `text`, the compiled statement, at JavaScript's offsets, in text

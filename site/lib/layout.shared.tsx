@@ -99,6 +99,7 @@ export const pageGroups = [
       { title: 'MySQL', href: '/docs/mysql' },
       { title: 'SQLite', href: '/docs/sqlite' },
       { title: 'ClickHouse', href: '/docs/clickhouse', badge: 'Preview' },
+      { title: 'SQL Server', href: '/docs/sqlserver', badge: 'Preview' },
     ],
   },
 ];

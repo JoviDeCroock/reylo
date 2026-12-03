@@ -7,6 +7,7 @@ import { Foot, Install, Nav } from './home-chrome';
 import { CompareTable } from './compare-table';
 import { HowItWorksDiagram } from './how-it-works-diagram';
 import { FileIcon, MigrateRows, Row } from './migrate-landing';
+import { DIALECT_BADGES, type DialectName } from '@/lib/dialects';
 import type { HomeExample, HomeVariant, Line } from '@/lib/home-examples';
 import './home-landing.css';
 
@@ -24,7 +25,7 @@ import './home-landing.css';
  * the scroll position.
  */
 
-type Dialect = 'postgres' | 'mysql' | 'sqlite';
+type Dialect = 'postgres' | 'mysql' | 'sqlite' | 'sqlserver';
 
 /** The examples the homepage shows, by the Inference section's anchors, in its order. Named parameters are left out: `:name` is Reylo's addition to SQL, not what Reylo infers. */
 const SHOWN = [
@@ -62,7 +63,7 @@ const EXAMPLES = SHOWN.map((id) => data.examples.find((e) => e.id === id))
   .map((e) => ({ ...e, ...OWN[e.id] }));
 
 
-const DIALECT_NAMES: Record<Dialect, string> = { postgres: 'Postgres', mysql: 'MySQL', sqlite: 'SQLite' };
+const DIALECT_NAMES: Record<Dialect, DialectName> = { postgres: 'Postgres', mysql: 'MySQL', sqlite: 'SQLite', sqlserver: 'SQL Server' };
 
 export function HomeLanding({ stars, agentPrompt }: { stars?: number; agentPrompt?: string }) {
   return (
@@ -81,7 +82,7 @@ export function HomeLanding({ stars, agentPrompt }: { stars?: number; agentPromp
         </section>
         <section id="migrate" className="rh-part">
           <PartHead chip="Migration engine" title="SQL-first schema and migrations">
-            Model your schema in <code>schema.sql</code>. Generate migrations, or write your own. Works on Postgres, MySQL and SQLite.
+            Model your schema in <code>schema.sql</code>. Generate migrations, or write your own. Works on Postgres, MySQL, SQLite, and SQL Server (preview).
           </PartHead>
           <MigrateRows hosts={false} />
           <section className="ml-table">
@@ -248,6 +249,7 @@ function Switch({ dialects, dialect, onDialect }: { dialects: Dialect[]; dialect
             >
               <DatabaseLogo name={DIALECT_NAMES[d]} />
               <span>{DIALECT_NAMES[d]}</span>
+              {DIALECT_BADGES[DIALECT_NAMES[d]] ? <span className="reylo-db-badge">{DIALECT_BADGES[DIALECT_NAMES[d]]}</span> : null}
               <Check />
             </button>
           ))}
@@ -371,7 +373,7 @@ function Pillars() {
         <span className="rh-pillar-chip">Inference engine</span>
         <h2 className="rh-pillar-title">Reylo</h2>
         <p className="rh-pillar-body">
-          Import <code>.sql</code> files into TypeScript with types inferred from your live database. Postgres, MySQL, SQLite, and ClickHouse (preview).
+          Import <code>.sql</code> files into TypeScript with types inferred from your live database. Postgres, MySQL, SQLite, ClickHouse (preview), and SQL Server (preview).
         </p>
         <pre className="rh-pillar-code" aria-hidden="true">
           <span className="rh-pillar-line">
@@ -396,7 +398,7 @@ function Pillars() {
         <span className="rh-pillar-chip">Migration engine</span>
         <h2 className="rh-pillar-title">Reylo Migrate</h2>
         <p className="rh-pillar-body">
-          Model your schema in <code>schema.sql</code> and generate editable SQL migrations checked on shadow databases. Postgres, MySQL, and SQLite.
+          Model your schema in <code>schema.sql</code> and generate editable SQL migrations checked on shadow databases. Postgres, MySQL, SQLite, and SQL Server (preview).
         </p>
         <pre className="rh-pillar-code" aria-hidden="true">
           <span className="rh-pillar-line">
@@ -479,16 +481,16 @@ function ReyloRows() {
       body: <p>A query and its types are one file. An agent edits the SQL, and the types follow, with nothing else to update.</p>,
     },
     {
-      title: 'Postgres, MySQL and SQLite',
+      title: 'Postgres, MySQL, SQLite, and more',
       visual: <Dialects />,
-      body: <p>Each in its own dialect, on Neon, Supabase, PlanetScale, Cloudflare D1, Turso and more.</p>,
+      body: <p>Each in its own dialect, plus ClickHouse and SQL Server in preview, on Neon, Supabase, PlanetScale, Cloudflare D1, Turso, and more.</p>,
     },
     {
       title: 'Your own driver',
       visual: <Drivers />,
       body: (
         <p>
-          Runs on <code>pg</code>, postgres.js, Bun.sql, Neon, <code>mysql2</code>, <code>mariadb</code>, PlanetScale, <code>better-sqlite3</code>, <code>node:sqlite</code>, libSQL, Cloudflare D1 and more, or through Drizzle and Knex.
+          Runs on <code>pg</code>, postgres.js, Bun.sql, Neon, <code>mysql2</code>, <code>mariadb</code>, PlanetScale, <code>better-sqlite3</code>, <code>node:sqlite</code>, libSQL, Cloudflare D1, <code>@clickhouse/client</code>, <code>mssql</code>, and more, or through Drizzle and Knex.
         </p>
       ),
     },
@@ -626,9 +628,9 @@ function AgentEdit() {
   );
 }
 
-/** One example in the three dialects, behind the docs' database switch: JSON aggregation, which each writes its own way. */
+/** One example across dialects, behind the docs' database switch: JSON aggregation, which each writes its own way. */
 function Dialects() {
-  const example = EXAMPLES.find((e) => e.id === 'json' && Object.keys(e.variants).length === 3) ?? EXAMPLES.find((e) => Object.keys(e.variants).length === 3)!;
+  const example = EXAMPLES.find((e) => e.id === 'json' && Object.keys(e.variants).length >= 3) ?? EXAMPLES.find((e) => Object.keys(e.variants).length >= 3)!;
   const [dialect, setDialect] = useState<Dialect>('postgres');
   return <Card variant={example.variants[dialect]!} dialects={Object.keys(example.variants) as Dialect[]} dialect={dialect} onDialect={setDialect} />;
 }

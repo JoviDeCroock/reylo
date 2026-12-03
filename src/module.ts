@@ -2,7 +2,7 @@
 // pieces of the run time its statement uses, each its own export, so that an app's bundle holds the
 // ones its statements use and no other. Nothing here is for an app to call: a query defined by
 // hand uses `defineQuery` from "reylo", which passes every piece.
-export { definePostgresQuery, defineMysqlQuery, defineSqliteQuery, defineClickhouseQuery } from "./index.ts";
+export { definePostgresQuery, defineMysqlQuery, defineSqliteQuery, defineClickhouseQuery, defineSqlserverQuery } from "./index.ts";
 export { checks } from "./checks.ts";
 export { codecRuntime } from "./codecs.ts";
 export { postgresTypes } from "./postgres-types.ts";

@@ -17,7 +17,7 @@ const db = postgres(process.env.DATABASE_URL);
 const user = await getUser.run(db, { id: 1 });
 ```
 
-```sql tab="get_user.sql" dialect="postgres,mysql,sqlite"
+```sql tab="get_user.sql" dialect="postgres,mysql,sqlite,sqlserver"
 select id, name, email from users where id = :id::int
 ```
 
@@ -400,6 +400,29 @@ await createUser.run(db, { id: 2, name: "Ada" });
 ```
 
 The web client, `@clickhouse/client-web`, takes the same queries ([ClickHouse](/docs/clickhouse#client)).
+
+#### SQL Server [#sqlserver-drivers]
+
+```ts twoslash tab="mssql" dialect="sqlserver" tab-group="sqlserver-driver"
+// tedious's decimalAsString, until a release of tedious declares it (tediousjs/tedious#1839)
+declare module "mssql" { interface IOptions { decimalAsString?: boolean } }
+// ---cut---
+import sql from "mssql";
+import getUser from "./get_user.sql";
+
+const db = await new sql.ConnectionPool({
+  server: "localhost",
+  database: "app",
+  user: "reylo",
+  password: process.env.DB_PASSWORD,
+  // decimals as their exact text (SQL Server page)
+  options: { decimalAsString: true },
+}).connect();
+
+const user = await getUser.run(db, { id: 1 });
+```
+
+SQL Server support is in preview ([SQL Server](/docs/sqlserver#driver)).
 
 #### Transactions
 
@@ -929,6 +952,38 @@ const program = Effect.gen(function* () {
 await Effect.runPromise(program.pipe(Effect.provide(db)));
 ```
 
+**SQL Server**
+
+```ts twoslash tab="mssql" dialect="sqlserver" tab-group="sqlserver-driver"
+// tedious's decimalAsString, until a release of tedious declares it (tediousjs/tedious#1839)
+declare module "mssql" { interface IOptions { decimalAsString?: boolean } }
+// ---cut---
+import sql from "mssql";
+import createUser from "./create_user.sql";
+
+const db = await new sql.ConnectionPool({
+  server: "localhost",
+  database: "app",
+  user: "reylo",
+  password: process.env.DB_PASSWORD,
+  // decimals as their exact text (SQL Server page)
+  options: { decimalAsString: true },
+}).connect();
+
+// two inserts in one transaction: both land, or neither
+const tx = new sql.Transaction(db);
+await tx.begin();
+try {
+  await createUser.run(tx, { name: "Ada", email: "ada@example.com" });
+  await createUser.run(tx, { name: "Grace", email: "grace@example.com" });
+} catch (error) {
+  // SQL Server may have rolled it back already
+  await tx.rollback().catch(() => {});
+  throw error;
+}
+await tx.commit();
+```
+
 #### Cancellation
 
 To cancel a query or give it a timeout, pass `{ signal }` after its parameters:
@@ -953,7 +1008,7 @@ What an abort mid-statement does depends on your driver:
 | `postgres.js` 4.2 | Cancels the running query on Postgres |
 | `@clickhouse/client`, `@clickhouse/client-web` | Runs `KILL QUERY` by query ID on a query that writes nothing (`.readOnly`); one that may write runs to its end |
 | Pools of `drizzle-orm/postgres/client`, Neon HTTP | Stops a query that writes nothing (`.readOnly`) at once; one that may write runs to its end |
-| `pg`, `postgres.js` before 4.2, `mysql2`, PGlite, `pg-promise`, Slonik, `Bun.sql`, `mariadb`, Drizzle `connect()`, PlanetScale, SQLite drivers | Checked before sending only; running statements finish normally |
+| `pg`, `postgres.js` before 4.2, `mysql2`, PGlite, `pg-promise`, Slonik, `Bun.sql`, `mariadb`, Drizzle `connect()`, PlanetScale, SQLite drivers, `mssql` | Checked before sending only; running statements finish normally |
 
 Drizzle or Knex over one of these drivers cancels as that driver does, and Knex stops waiting for a pool's connection when the signal aborts. A cancelled call rejects with `signal.reason`, and Reylo removes its listener, so one signal can serve many calls. A bare `AbortSignal`, an unknown option, or a `signal` among the parameters rejects with a `TypeError`. `.runSync()` takes no signal.
 
@@ -1041,6 +1096,19 @@ if (result.error?.number === 252) {
 }
 ```
 
+```ts twoslash tab="main.ts (SQL Server)" dialect="sqlserver"
+import createUser from "./create_user.sql";
+
+const result = await createUser.try(db, {
+  name: "Ada",
+  email: "ada@example.com",
+});
+if (result.error?.number === 2627) {
+  result.error.constraint;
+  //           ^?
+}
+```
+
 ```sql tab="create_user.sql (Postgres)" file="create_user.sql" dialect="postgres"
 insert into users (name, email) values (:name, :email)
 ```
@@ -1058,6 +1126,10 @@ INSERT INTO users (id, name, email)
 VALUES ({id:UInt32}, {name:String}, {email:Nullable(String)})
 ```
 
+```sql tab="create_user.sql (SQL Server)" file="create_user.sql" dialect="sqlserver"
+insert into users (name, email) values (@name, @email)
+```
+
 Each error carries the code its database sent, and the fields its database names:
 
 | Database | Its code | What else it names |
@@ -1066,6 +1138,7 @@ Each error carries the code its database sent, and the fields its database names
 | MySQL | `errno`, the error's number, and `sqlState` | `key`, `constraint`, `table`, `column` |
 | SQLite | `code`, the result code's name, and `errcode` | `table`, `columns`, `constraint` |
 | ClickHouse | `number`, the error's number | |
+| SQL Server | `number`, the error's number | `constraint`, `table`, `column` |
 
 To name an error, as in a log, import its database's list of names:
 
@@ -1077,14 +1150,14 @@ const result = await createUser.try(db, { name: "Ada", email: "ada@example.com" 
 if (result.error) console.error(postgresErrors[result.error.code]); // "unique_violation"
 ```
 
-The lists are `postgresErrors`, `mysqlErrors` and `clickhouseErrors`. A bundle holds a list only where the app imports it.
+The lists are `postgresErrors`, `mysqlErrors`, and `clickhouseErrors`. A bundle holds a list only where the app imports it.
 
 Reylo also narrows each error to the names it can carry. A unique violation names one of the unique keys of the tables the query writes. A trigger or function of your own turns this off. Your database's page lists what it narrows.
 
 - Each driver's error is read into the same fields, and the driver's own error is the `cause`. Any other error, such as a refused connection, still throws.
 - A cancelled query rejects with `signal.reason` instead of returning `{ error }`, even when the database reports a cancel error.
 - The file exports the error's type as `QueryError`. On a synchronous SQLite driver, `.trySync()` returns the result itself.
-- On Postgres, any error aborts its transaction, even one `.try()` returned. Every later statement in it fails, and the transaction rolls back. MySQL and SQLite keep it open after most errors. On Postgres, [a savepoint](/docs/postgres#database-errors) lets a transaction carry on after one.
+- On Postgres, any error aborts its transaction, even one `.try()` returned. Every later statement in it fails, and the transaction rolls back. MySQL, SQLite, and SQL Server keep it open after most errors. On Postgres, [a savepoint](/docs/postgres#database-errors) lets a transaction carry on after one.
 
 ### `.readOnly`
 

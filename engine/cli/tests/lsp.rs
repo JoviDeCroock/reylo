@@ -1,4 +1,5 @@
-//! `reylo lsp` over its real protocol, on a SQLite project and once on ClickHouse: what an editor sends, and what it gets back.
+//! `reylo lsp` over its real protocol, on a SQLite project, once on ClickHouse, and on a SQL Server
+//! database where `REYLO_TEST_SQLSERVER` names a server: what an editor sends, and what it gets back.
 
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -39,6 +40,39 @@ impl Project {
 impl Drop for Project {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A project on a SQL Server database of its own, on the server `REYLO_TEST_SQLSERVER` names, which is dropped after it.
+struct SqlserverProject {
+    project: Project,
+    server: String,
+    name: String,
+}
+
+impl SqlserverProject {
+    fn new(base: &str, name: &str) -> SqlserverProject {
+        let db = format!("reylo_lsp_{name}_{}", std::process::id());
+        let project = Project::new(&format!("sqlserver-{name}"));
+        let server = base.to_string();
+        let made = SqlserverProject { project, server, name: db };
+        made.run(&made.server, &[&format!("if db_id(N'{0}') is not null begin alter database [{0}] set single_user with rollback immediate; drop database [{0}]; end", made.name), &format!("create database [{}]", made.name)]);
+        let url = reylo_migrate::db::with_database(base, &made.name);
+        made.run(&url, &["create table users (id int primary key, name nvarchar(100) not null, nick nvarchar(50))", "create table posts (id int primary key, user_id int not null references users(id), body nvarchar(max))"]);
+        std::fs::write(made.project.0.join(".env"), format!("DATABASE_URL={url}\n")).unwrap();
+        std::fs::write(made.project.0.join("reylo/schema.sql"), "create table users (id int primary key, name nvarchar(100) not null, nick nvarchar(50));\ncreate table posts (id int primary key, user_id int not null references users(id), body nvarchar(max));\n").unwrap();
+        made
+    }
+
+    fn run(&self, url: &str, sql: &[&str]) {
+        let ran = Command::new(env!("CARGO_BIN_EXE_reylo")).arg("run").args(["--url", url]).args(sql).current_dir(&self.project.0).env_remove("DATABASE_URL").output().unwrap();
+        assert!(ran.status.success(), "{}{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
+    }
+}
+
+impl Drop for SqlserverProject {
+    fn drop(&mut self) {
+        let _ = Command::new(env!("CARGO_BIN_EXE_reylo")).args(["run", "--url", &self.server, &format!("alter database [{0}] set single_user with rollback immediate; drop database [{0}]", self.name)]).current_dir(&self.project.0).env_remove("DATABASE_URL").output();
     }
 }
 
@@ -688,4 +722,35 @@ fn a_column_reads_as_declared_in_every_hover_on_mysql() {
     assert_eq!(found[0]["message"], "Unknown column 'nmae' in 'field list'", "{found}");
     client.finish();
     run_in(&project.0, &format!("drop database {name}"));
+}
+
+/// The editor's SQL Server path, on the server `REYLO_TEST_SQLSERVER` names and skipped without one: a statement's types, its columns listed for completion, and the server's error.
+#[test]
+fn an_editor_on_sql_server_gets_types_completion_and_its_errors() {
+    let Ok(base) = std::env::var("REYLO_TEST_SQLSERVER") else {
+        eprintln!("skipped: REYLO_TEST_SQLSERVER is not set");
+        return;
+    };
+    let project = SqlserverProject::new(&base, "editor");
+    let mut client = Client::start(&project.project.0);
+    let uri = project.project.uri("q.sql");
+    client.open(&uri, QUERY);
+
+    let body = client.hover(&uri, QUERY, "body");
+    assert!(body.contains("posts.body") && body.contains("In this result"), "{body}");
+    let id = client.hover(&uri, QUERY, ":id");
+    assert!(id.contains(":id: int\n"), "{id}");
+    let definition = client.at("textDocument/definition", &uri, QUERY, "users", false);
+    assert!(definition["uri"].as_str().unwrap().ends_with("reylo/schema.sql"), "{definition}");
+
+    client.change(&uri, 2, "select nope from users");
+    client.wait_for(&uri, "Invalid column name 'nope'");
+
+    let typing = "select u. from users u";
+    client.change(&uri, 3, typing);
+    assert_eq!(labels(&client.complete(&uri, typing, "u.")), ["id", "name", "nick"]);
+    let from = "select id from ";
+    client.change(&uri, 4, from);
+    assert_eq!(labels(&client.complete(&uri, from, "from ")), ["posts", "users"]);
+    client.finish();
 }

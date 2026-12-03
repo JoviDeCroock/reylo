@@ -13,7 +13,7 @@
 //! reading of its own (`engine/migrate/src/lock.rs`).
 //!
 //! Each rule is the database's own: Postgres's `scan.l`, SQLite's `tokenize.c`, MySQL's
-//! `sql_lex.cc` and ClickHouse's `Lexer.cpp`.
+//! `sql_lex.cc`, ClickHouse's `Lexer.cpp` and SQL Server's documented T-SQL syntax.
 
 use crate::dialect::Dialect;
 
@@ -53,8 +53,11 @@ pub struct Rules {
     /// as ClickHouse reads them, for text pasted from a word processor. Everywhere else they are
     /// characters of a name.
     pub unicode_spaces: bool,
-    /// Whether a carriage return ends a `--` comment as a line feed does (Postgres). Elsewhere the
-    /// comment runs on to the line feed.
+    /// Whether every ASCII control character is whitespace between tokens, as SQL Server reads it
+    /// (and the editor's reader of SQL Server, `engine/syntax/src/tolerant.rs`).
+    pub control_spaces: bool,
+    /// Whether a carriage return ends a `--` comment as a line feed does (Postgres, SQL Server).
+    /// Elsewhere the comment runs on to the line feed.
     pub carriage_return_ends_comment: bool,
     /// Whether `--` starts a comment only before whitespace, a control character or the text's
     /// end (MySQL, which reads `--x` as two minus signs).
@@ -63,7 +66,7 @@ pub struct Rules {
     /// Whether `//` starts a line comment (ClickHouse).
     pub slash_comments: bool,
     /// Whether a `/*` inside a block comment opens one more, which its own `*/` closes first
-    /// (Postgres, ClickHouse).
+    /// (Postgres, ClickHouse, SQL Server).
     pub nested_comments: bool,
     /// Whether a block comment that no `*/` closes runs to the text's end (SQLite), where
     /// elsewhere it is an error.
@@ -77,8 +80,12 @@ pub struct Rules {
     pub backslash_in_names: bool,
     /// Whether `"…"` is a string by default (MySQL, unless its `sql_mode` has ANSI_QUOTES).
     pub double_quoted_strings: bool,
-    /// Whether `[…]` quotes a name (SQLite), where elsewhere it is a subscript or an array.
+    /// Whether `[…]` quotes a name (SQLite, SQL Server), where elsewhere it is a subscript or an
+    /// array.
     pub bracketed_names: bool,
+    /// Whether `]]` inside a bracketed name is one `]` (SQL Server), where SQLite ends the name at
+    /// its first `]`.
+    pub doubled_brackets: bool,
     /// Whether a byte-order mark at a token's start is whitespace (SQLite), where it starts a name on
     /// Postgres and MySQL and is one of ClickHouse's Unicode spaces. Inside a name it is the name's.
     pub byte_order_mark: bool,
@@ -94,6 +101,7 @@ impl Rules {
             dialect,
             vertical_tab: true,
             unicode_spaces: false,
+            control_spaces: false,
             carriage_return_ends_comment: false,
             dashes_need_a_space: false,
             hash: Hash::Never,
@@ -105,6 +113,7 @@ impl Rules {
             backslash_in_names: false,
             double_quoted_strings: false,
             bracketed_names: false,
+            doubled_brackets: false,
             byte_order_mark: false,
             typographic_quotes: false,
             dollar: Dollar::Nothing,
@@ -113,13 +122,14 @@ impl Rules {
             Dialect::Postgres => Rules { carriage_return_ends_comment: true, nested_comments: true, escape_strings: true, dollar: Dollar::Quote, ..base },
             Dialect::Sqlite => Rules { vertical_tab: false, open_comment_runs_on: true, bracketed_names: true, byte_order_mark: true, ..base },
             Dialect::Mysql => Rules { dashes_need_a_space: true, hash: Hash::Always, backslash_in_strings: true, double_quoted_strings: true, ..base },
+            Dialect::Sqlserver => Rules { control_spaces: true, carriage_return_ends_comment: true, nested_comments: true, bracketed_names: true, doubled_brackets: true, ..base },
             Dialect::Clickhouse => Rules { unicode_spaces: true, hash: Hash::BeforeSpaceOrBang, slash_comments: true, nested_comments: true, backslash_in_strings: true, backslash_in_names: true, typographic_quotes: true, dollar: Dollar::Heredoc, ..base },
         }
     }
 
     /// The length in bytes of the whitespace character at `i`, or 0 where none stands there. ASCII's
     /// space, tab, line feed, carriage return and form feed are whitespace everywhere; then the
-    /// vertical tab and Unicode's spaces where the dialect reads them so. A no-break space or an
+    /// vertical tab, the other control characters and Unicode's spaces where the dialect reads them so. A no-break space or an
     /// ideographic space is a character of a name on Postgres, MySQL and SQLite (`as x\u{a0}` names
     /// a column `x\u{a0}`), so no reader may take one for spacing there.
     pub fn space_at(&self, b: &[u8], i: usize) -> usize {
@@ -128,6 +138,7 @@ impl Rules {
             Some(0x0b) if self.vertical_tab || (i > 0 && matches!(b[i - 1], b' ' | b'\t' | b'\n' | b'\r' | 0x0c | 0x0b)) => 1,
             Some(0xef) if self.byte_order_mark && b.get(i + 1..i + 3) == Some(&[0xbb, 0xbf]) => 3,
             Some(&c) if c >= 0x80 && self.unicode_spaces => unicode_space(&b[i..]),
+            Some(&c) if c < b' ' && self.control_spaces => 1,
             _ => 0,
         }
     }
@@ -143,8 +154,9 @@ impl Rules {
     }
 
     /// Whether a name (a keyword or an identifier) may start with the byte: an ASCII letter or `_`
-    /// everywhere, a byte past ASCII on Postgres, SQLite and MySQL, and a `$` on MySQL and
-    /// ClickHouse.
+    /// everywhere, a byte past ASCII on Postgres, SQLite, MySQL and SQL Server, a `$` on MySQL and
+    /// ClickHouse, and on SQL Server a `#`, which starts a temporary table's name, and an `@`, a
+    /// variable's.
     pub fn name_start(&self, c: u8) -> bool {
         c.is_ascii_alphabetic()
             || c == b'_'
@@ -152,14 +164,15 @@ impl Rules {
                 Dialect::Postgres | Dialect::Sqlite => c >= 0x80,
                 Dialect::Mysql => c >= 0x80 || c == b'$',
                 Dialect::Clickhouse => c == b'$',
+                Dialect::Sqlserver => c >= 0x80 || c == b'#' || c == b'@',
             }
     }
 
-    /// Whether a name may go on with the byte past its first: a digit and a `$` everywhere, and a
-    /// byte past ASCII but on ClickHouse, whose names are ASCII. So `a$$b` and `é$a` are each one
-    /// name, in which nothing opens.
+    /// Whether a name may go on with the byte past its first: a digit and a `$` everywhere, a
+    /// byte past ASCII but on ClickHouse, whose names are ASCII, and a `#` and an `@` on SQL
+    /// Server. So `a$$b` and `é$a` are each one name, in which nothing opens.
     pub fn name_part(&self, c: u8) -> bool {
-        c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || (c >= 0x80 && self.dialect != Dialect::Clickhouse)
+        c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || (c >= 0x80 && self.dialect != Dialect::Clickhouse) || (self.dialect == Dialect::Sqlserver && matches!(c, b'#' | b'@'))
     }
 
     /// The end of the name that starts at `start`, whose first byte [`Rules::name_start`] takes.
@@ -209,6 +222,20 @@ impl Rules {
             }
         }
         (self.open_comment_runs_on && i + 2 < b.len()).then_some(b.len())
+    }
+
+    /// Where the bracketed name that opens at `i` (`[`) ends, past its `]`: the first `]` on
+    /// SQLite, and on SQL Server the first that no second `]` follows, since `]]` is one `]` there.
+    /// `None` where nothing closes it.
+    pub fn bracketed_name_end(&self, b: &[u8], i: usize) -> Option<usize> {
+        let mut j = i + 1;
+        loop {
+            match b.get(j)? {
+                b']' if self.doubled_brackets && b.get(j + 1) == Some(&b']') => j += 2,
+                b']' => return Some(j + 1),
+                _ => j += 1,
+            }
+        }
     }
 
     /// The end of the dollar quote's or heredoc's opening tag at `i`, one past its second `$`,
@@ -372,6 +399,11 @@ mod tests {
         assert_eq!(ch.dollar_tag_end("$本$".as_bytes(), 0), None);
         assert_eq!(ch.dollar_tag_end(b"$ x $", 0), None);
         assert_eq!(Rules::of(Dialect::Sqlite).dollar_tag_end(b"$$", 0), None);
+        let ms = Rules::of(Dialect::Sqlserver);
+        assert_eq!(ms.name_end(b"#t@a$b x", 0), 6);
+        assert_eq!(ms.bracketed_name_end(b"[a]]b] x", 0), Some(6));
+        assert_eq!(Rules::of(Dialect::Sqlite).bracketed_name_end(b"[a]]b] x", 0), Some(3));
+        assert_eq!(ms.bracketed_name_end(b"[a]]", 0), None);
     }
 
     #[test]
@@ -381,6 +413,7 @@ mod tests {
         assert_eq!(Rules::of(Dialect::Postgres).line_comment_end(b"-- a\rb", 0), 4);
         assert_eq!(mysql.line_comment_end(b"-- a\rb", 0), 6);
         assert_eq!(Rules::of(Dialect::Postgres).block_comment_end(b"/* /* */ */x", 0), Some(11));
+        assert_eq!(Rules::of(Dialect::Sqlserver).block_comment_end(b"/* /* */ */x", 0), Some(11));
         assert_eq!(Rules::of(Dialect::Sqlite).block_comment_end(b"/* /* */ */x", 0), Some(8));
         assert_eq!(Rules::of(Dialect::Sqlite).block_comment_end(b"/* a", 0), Some(4));
         assert_eq!(Rules::of(Dialect::Sqlite).block_comment_end(b"/*", 0), None);

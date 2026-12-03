@@ -47,6 +47,7 @@ const DRIVERS: { readonly [D in Dialect]: readonly string[] } = {
   mysql: ["mysql2"],
   sqlite: ["sqlite-node", "sqlite-bun", "sqlite-do", "d1", "libsql"],
   clickhouse: [],
+  sqlserver: [],
 };
 
 /**

@@ -1,6 +1,6 @@
 ---
 title: Reylo Migrate
-description: Put your schema in schema.sql, and Reylo Migrate writes, checks and runs each migration, on Postgres, MySQL and SQLite.
+description: Put your schema in schema.sql, and Reylo Migrate writes, checks, and runs each migration on Postgres, MySQL, SQLite, and SQL Server (in preview).
 ---
 
 <p className="dk-subheader">Put your schema in a SQL file, and Reylo Migrate writes the migrations</p>
@@ -96,7 +96,7 @@ A coding agent can set it up for you:
 <AgentPrompt title="Set up Reylo Migrate with an agent">
 
 ```text
-Set up Reylo Migrate in this project. Reylo Migrate keeps the schema in a schema.sql file and writes, checks and runs each migration on Postgres, MySQL and SQLite. Its docs are https://reylo.dev/docs/migrate, https://reylo.dev/docs/migrate/usage and https://reylo.dev/docs/migrate/cli — fetch any page as Markdown with Accept: text/markdown, or read the index at https://reylo.dev/llms.txt. Each step below links its section.
+Set up Reylo Migrate in this project. Reylo Migrate keeps the schema in a schema.sql file and writes, checks, and runs each migration on Postgres, MySQL, SQLite, and SQL Server (in preview). Its docs are https://reylo.dev/docs/migrate, https://reylo.dev/docs/migrate/usage, and https://reylo.dev/docs/migrate/cli — fetch any page as Markdown with Accept: text/markdown, or read the index at https://reylo.dev/llms.txt. Each step below links its section.
 
 1. Install the reylo command: https://reylo.dev/docs/migrate#basic-usage
 2. Point it at the development database with DATABASE_URL, or with direct_url in .reylo.yaml. If the database role can't create databases, set shadow_url too: https://reylo.dev/docs/migrate/cli#configuration

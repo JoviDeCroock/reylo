@@ -3,10 +3,12 @@
 //! halfway) and checks what the command refuses and what the database ends up as. The adversarial
 //! ones are chosen to break it: ways a shadow can differ from the target that are not the
 //! migrations' doing, objects the comparison does not read, and commands that record what they did
-//! not run. Postgres's and MySQL's run against the servers `REYLO_TEST_PG` and `REYLO_TEST_MYSQL`
-//! name, and are skipped where the variable is not set; SQLite's always run. Turso's are SQLite's on a
-//! libSQL server, over HTTP: each scenario starts a server of its own, the `sqld` that
-//! `REYLO_TEST_SQLD` names, and is skipped where the variable is not set.
+//! not run. Postgres's, MySQL's and SQL Server's run against the servers `REYLO_TEST_PG`,
+//! `REYLO_TEST_MYSQL` and `REYLO_TEST_SQLSERVER` name, and are skipped where the variable is not
+//! set; SQLite's always run. Turso's are SQLite's on a libSQL server, over HTTP: each scenario starts
+//! a server of its own, the `sqld` that `REYLO_TEST_SQLD` names, and is skipped where the variable is
+//! not set. A scenario's SQL is written once, in the spelling Postgres, MySQL and SQLite share; on SQL
+//! Server, `add column` is written `add` (`tsql`).
 
 use reylo_migrate::catalog::catalog;
 use reylo_migrate::db::{with_database, Db, Row, Server};
@@ -111,6 +113,33 @@ fn base(d: Dialect) -> Option<String> {
         Dialect::Postgres => std::env::var("REYLO_TEST_PG").ok(),
         Dialect::Mysql => std::env::var("REYLO_TEST_MYSQL").ok(),
         Dialect::Sqlite => Some(String::new()),
+        Dialect::Sqlserver => std::env::var("REYLO_TEST_SQLSERVER").ok(),
+    }
+}
+
+/// A scenario's SQL as SQL Server spells it: `add column` is T-SQL's `add`, a table is renamed with
+/// `sp_rename`, `create table … as select` is `select … into`, a transaction opens with `begin
+/// transaction`, and a view, a function, a procedure or a trigger opens a batch of its own, as does
+/// a statement after a column's `add`, which T-SQL reads as the batch is compiled.
+fn tsql(d: Dialect, sql: &str) -> String {
+    if d != Dialect::Sqlserver {
+        return sql.to_string();
+    }
+    let re = |p: &str| regex::Regex::new(p).unwrap();
+    let sql = re(r"(?i)\badd column\b").replace_all(sql, "add");
+    let sql = re(r"(?i)alter table (\S+) rename to (\S+?);").replace_all(&sql, "exec sp_rename N'$1', N'$2';");
+    let sql = re(r"(?i)create table (\S+) as select (.+?) from ").replace_all(&sql, "select $2 into $1 from ");
+    let sql = re(r"(?i)\bbegin;").replace_all(&sql, "begin transaction;");
+    let sql = re(r"(?i);\s*(create\s+(?:or\s+alter\s+)?(?:view|function|procedure|trigger)\b)").replace_all(&sql, ";\nGO\n$1");
+    re(r"(?i)(alter table \S+ add [^;]+;)\s*(\S)").replace_all(&sql, "$1\nGO\n$2").into_owned()
+}
+
+/// `add column` as the dialect writes it in a plan: T-SQL's is `add`.
+fn add_column(d: Dialect) -> &'static str {
+    if d == Dialect::Sqlserver {
+        "add"
+    } else {
+        "add column"
     }
 }
 
@@ -143,6 +172,13 @@ impl P {
         std::fs::create_dir_all(dir.join("migrations")).unwrap();
         let url = match d {
             Dialect::Sqlite => format!("sqlite:{}", dir.join("dev.db").display()),
+            Dialect::Sqlserver => {
+                let mut admin = Db::connect(&with_database(&base, "master"), &dir).await.unwrap();
+                admin.exec(&format!("if db_id(N'{name}') is not null begin alter database [{name}] set single_user with rollback immediate; drop database [{name}]; end")).await.unwrap();
+                admin.exec(&format!("create database [{name}] {create}")).await.unwrap();
+                admin.close().await;
+                with_database(&base, &name)
+            }
             _ => {
                 let admin_url = if d == Dialect::Postgres { base.clone() } else { with_database(&base, "") };
                 let mut admin = Db::connect(&admin_url, &dir).await.unwrap();
@@ -168,6 +204,7 @@ impl P {
             Dialect::Postgres => Types { id: "bigint generated always as identity primary key", text: "text", int: "bigint" },
             Dialect::Mysql => Types { id: "bigint auto_increment primary key", text: "varchar(200)", int: "bigint" },
             Dialect::Sqlite => Types { id: "integer primary key", text: "text", int: "integer" },
+            Dialect::Sqlserver => Types { id: "bigint identity(1, 1) primary key", text: "nvarchar(200)", int: "bigint" },
         };
         Some(P { d, dir, url, name, lines: vec![], t, strict: false, server: None, exclude: Default::default(), holds: None })
     }
@@ -366,11 +403,11 @@ impl P {
     }
 
     fn file(&self, name: &str, sql: &str) {
-        std::fs::write(self.dir.join("migrations").join(name), sql).unwrap();
+        std::fs::write(self.dir.join("migrations").join(name), tsql(self.d, sql)).unwrap();
     }
 
     fn schema(&self, sql: &str) {
-        std::fs::write(self.dir.join("schema.sql"), sql).unwrap();
+        std::fs::write(self.dir.join("schema.sql"), tsql(self.d, sql)).unwrap();
     }
 
     fn files(&self) -> Vec<String> {
@@ -389,6 +426,7 @@ impl P {
     }
 
     async fn exec(&self, sql: &str) {
+        let sql = &tsql(self.d, sql);
         let mut db = Db::open(&self.opts()).await.unwrap();
         db.script(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
         db.close().await;
@@ -408,7 +446,11 @@ impl P {
     /// The applied migrations, in the order Reylo reads them: by time, and on SQLite, whose clock has
     /// milliseconds, a tie by the order the rows were written.
     async fn history(&self) -> Vec<String> {
-        let tie = if self.d == Dialect::Sqlite { "rowid, " } else { "" };
+        let tie = match self.d {
+            Dialect::Sqlite => "rowid, ",
+            Dialect::Sqlserver => "id, ",
+            _ => "",
+        };
         self.try_rows(&format!("select name from __reylo_migrations where applied_at is not null order by applied_at, {tie}case when name = 'init.sql' then '' else name end"))
             .await
             .unwrap_or_default()
@@ -483,7 +525,26 @@ where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()>,
 {
-    let mut thread = std::thread::Builder::new().stack_size(8 << 20);
+    on_a_stack(8 << 20, scenario)
+}
+
+/// [`on_a_main_threads_stack`] with 32 MiB, for SQL Server's: in a debug build the futures of its
+/// client and its Entra ID sign-in, held across the planner's, pass 8 MiB, which a release build's
+/// frames come nowhere near.
+fn on_a_sqlserver_stack<F, Fut>(scenario: F)
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()>,
+{
+    on_a_stack(32 << 20, scenario)
+}
+
+fn on_a_stack<F, Fut>(size: usize, scenario: F)
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()>,
+{
+    let mut thread = std::thread::Builder::new().stack_size(size);
     if let Some(name) = std::thread::current().name() {
         thread = thread.name(name.to_string());
     }
@@ -508,6 +569,10 @@ macro_rules! for_each_dialect {
             #[test]
             fn sqlite() {
                 super::on_a_main_threads_stack(|| async { if let Some(p) = super::P::new(super::Dialect::Sqlite).await { super::$scenario(p).await } });
+            }
+            #[test]
+            fn sqlserver() {
+                super::on_a_sqlserver_stack(|| async { if let Some(p) = super::P::new(super::Dialect::Sqlserver).await { let url = p.url.clone(); super::$scenario(p).await; super::forget(&url).await } });
             }
             #[test]
             fn turso() {
@@ -1138,7 +1203,7 @@ async fn a_database_ahead_of_its_migrations_runs_nothing_and_says_so(mut p: P) {
     let (id, text) = (p.t.id, p.t.text);
     p.linear();
     p.file("20261201100000_users.sql", &format!("create table users (id {id}, name {text});"));
-    p.file("20261201110000_display_name.sql", "alter table users rename column name to display_name;");
+    p.file("20261201110000_display_name.sql", if p.d == Dialect::Sqlserver { "exec sp_rename N'users.name', N'display_name', N'COLUMN';" } else { "alter table users rename column name to display_name;" });
     p.lock(&["20261201100000_users.sql", "20261201110000_display_name.sql"]);
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
     // The code before display_name, as a rollback deploys it.
@@ -1170,7 +1235,7 @@ async fn a_database_ahead_of_its_migrations_runs_nothing_and_says_so(mut p: P) {
     p.exec("alter table users drop column hotfix").await;
     p.output();
     // Rolled forward, with a migration after display_name: it runs.
-    p.file("20261201110000_display_name.sql", "alter table users rename column name to display_name;");
+    p.file("20261201110000_display_name.sql", if p.d == Dialect::Sqlserver { "exec sp_rename N'users.name', N'display_name', N'COLUMN';" } else { "alter table users rename column name to display_name;" });
     p.file("20261201120000_age.sql", &format!("alter table users add column age {text};"));
     p.lock(&["20261201100000_users.sql", "20261201110000_display_name.sql", "20261201120000_age.sql"]);
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
@@ -1244,7 +1309,7 @@ async fn refuses_migrations_that_do_not_add_up(mut p: P) {
     p.file("20261027100000_users.sql", &format!("create table users (id {}, email {} not null);", p.t.id, p.t.text));
     // check holds the migrations against schema.sql, and runs nothing.
     assert_eq!(p.dry_run().await, 1);
-    assert_has!(p.output(), r"The schema is ahead of the migrations\n    alter table users add column name [^\n]+;\n  Write the changes to a migration:\n    reylo migrate new <name>");
+    assert_has!(p.output(), &format!(r"The schema is ahead of the migrations\n    alter table users {} name [^\n]+;\n  Write the changes to a migration:\n    reylo migrate new <name>", add_column(p.d)));
     assert!(p.try_rows("select 1 from users").await.is_err(), "nothing was applied");
     // apply moves the migrations into the database and never reads schema.sql.
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
@@ -1276,7 +1341,7 @@ async fn refuses_drift(mut p: P) {
     assert_has!(p.output(), r"✗ This database was changed outside its migrations\n  \+ column users\.hotfix [^\n]+\n[\s\S]*reylo migrate deploy --dry-run\n\nNothing was changed\.$");
     assert_eq!(p.dry_run().await, 1);
     let out = p.output();
-    assert_has!(&out, r"✗ This database was changed outside its migrations\n    alter table users add column hotfix [^\n]+;\n");
+    assert_has!(&out, &format!(r"✗ This database was changed outside its migrations\n    alter table users {} hotfix [^\n]+;\n", add_column(p.d)));
     assert_has!(&out, r"To keep it, add it to \S*schema\.sql and write its migration in development:\n    reylo migrate new <name>\n    reylo migrate dev\n  Then record it here without running it:\n    reylo migrate history push");
     // A column is its table's, which no list leaves out alone.
     assert!(!has(&out, "migrate.exclude"), "{out}");
@@ -1368,11 +1433,13 @@ async fn a_carriage_return_ends_a_comment_only_where_the_database_ends_it(mut p:
     p.file("20261027110000_rows.sql", &rows("\r"));
     assert_eq!(p.dev().await, 0, "{}", p.peek());
     p.output();
-    let ran = if d == Dialect::Postgres { vec!["zero", "one"] } else { vec!["zero"] };
+    // Postgres and SQL Server end a `--` comment at a carriage return; MySQL and SQLite read on to the line feed.
+    let ends_at_cr = matches!(d, Dialect::Postgres | Dialect::Sqlserver);
+    let ran = if ends_at_cr { vec!["zero", "one"] } else { vec!["zero"] };
     assert_eq!(p.rows("select a from t order by a desc").await.iter().map(|r| r.text("a").to_string()).collect::<Vec<_>>(), ran);
     p.file("20261027110000_rows.sql", &rows("\n"));
     assert_eq!(p.status().await, 1, "{}", p.peek());
-    if d == Dialect::Postgres {
+    if ends_at_cr {
         assert_has!(p.output(), r"Migration 20261027110000_rows\.sql changed after it was locked");
     } else {
         assert_has!(p.output(), r"20261027110000_rows\.sql  applied [^\n]+, and edited since");
@@ -1498,15 +1565,23 @@ fn other_tools_history(p: &P) -> String {
         Dialect::Postgres => "serial primary key",
         Dialect::Mysql => "bigint auto_increment primary key",
         Dialect::Sqlite => "integer primary key autoincrement",
+        Dialect::Sqlserver => "int identity(1, 1) primary key",
+    };
+    // SQL Server takes a value for an identity only with identity_insert on, and has no boolean.
+    let (knex_insert, boolean, no) = match p.d {
+        Dialect::Sqlserver => ("set identity_insert knex_migrations on; insert into knex_migrations (id, name) values (100, 'one.js'); set identity_insert knex_migrations off;", "bit", "0"),
+        _ => ("insert into knex_migrations (id, name) values (100, 'one.js');", "boolean", "false"),
     };
     let mut sql = format!(
         "create table _prisma_migrations (id {text} primary key, migration_name {text} not null check (migration_name <> '')); insert into _prisma_migrations values ('a', '0_init');
-         create table knex_migrations (id {knex_id}, name {text}); insert into knex_migrations (id, name) values (100, 'one.js');
-         create table DATABASECHANGELOGLOCK (ID integer primary key, LOCKED boolean not null); insert into DATABASECHANGELOGLOCK values (1, false);"
+         create table knex_migrations (id {knex_id}, name {text}); {knex_insert}
+         create table DATABASECHANGELOGLOCK (ID integer primary key, LOCKED {boolean} not null); insert into DATABASECHANGELOGLOCK values (1, {no});"
     );
     match p.d {
         Dialect::Postgres => sql.push_str("create schema drizzle; create table drizzle.__drizzle_migrations (id serial primary key, hash text not null); insert into drizzle.__drizzle_migrations (hash) values ('h'); select setval('knex_migrations_id_seq', 100);"),
         Dialect::Mysql => sql.push_str("create trigger prisma_named before insert on _prisma_migrations for each row set new.migration_name = trim(new.migration_name);"),
+        // Entity Framework Core's, which a .NET project on SQL Server keeps.
+        Dialect::Sqlserver => sql.push_str("create table __EFMigrationsHistory (MigrationId nvarchar(150) not null primary key, ProductVersion nvarchar(32) not null); insert into __EFMigrationsHistory values ('20260101000000_Init', '9.0.0');"),
         Dialect::Sqlite => sql.push_str(
             "CREATE TABLE IF NOT EXISTS \"d1_migrations\"(\n\t\tid         INTEGER PRIMARY KEY AUTOINCREMENT,\n\t\tname       TEXT UNIQUE,\n\t\tapplied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL\n); insert into d1_migrations (name) values ('0001_users.sql');",
         ),
@@ -1908,7 +1983,8 @@ async fn a_hotfix_moves_past_no_table_made_from_a_query_and_is_none(mut p: P) {
     assert_eq!(p.history_push().await, 1);
     let out = p.output();
     assert_has!(&out, r"✗ Migration 20261027140000_copy\.sql makes this change, but runs after 20261027130000_b\.sql, which this database hasn't run\n  Its data statements can't be told to have run here, so it isn't recorded without running\.");
-    assert_has!(&out, r"The undo reverts only the schema: if create table copy… also ran here");
+    let filled = if p.d == Dialect::Sqlserver { "select id into" } else { "create table copy" };
+    assert_has!(&out, &format!(r"The undo reverts only the schema: if {filled}… also ran here"));
     // SQLite's undo drops a table, which reylo run, with foreign keys on, would do otherwise than a
     // migration: it is left to do by hand.
     if p.d == Dialect::Sqlite {
@@ -1980,7 +2056,7 @@ async fn a_hotfix_that_cannot_move_ahead_is_undone_then_deployed(mut p: P) {
     // The migration that makes the change by hand does nothing after the one ahead of it, which fails
     // after it: the order can't move, and the change is undone, for deploy to run both.
     p.file(t, &format!("create table t (id {int});"));
-    p.file(wider, &format!("create table if not exists t (id {int}, x {int});"));
+    p.file(wider, &if p.d == Dialect::Sqlserver { format!("if object_id(N't', N'U') is null create table t (id {int}, x {int});") } else { format!("create table if not exists t (id {int}, x {int});") });
     p.lock(&[a, t, wider]);
     p.output();
     let title = r"✗ Migration 20261027120000_wider\.sql makes this change, but runs after 20261027110000_t\.sql, which this database hasn't run\n  Run ahead of 20261027110000_t\.sql, the migrations end differently, so it can't move there\.\n  It ran the migrations through 20261027100000_a\.sql, and then had this change made outside them:";
@@ -2141,7 +2217,8 @@ fn listed_query(out: &str) -> String {
 /// rows, and says the two ways on; `status` says the database is partway through the change. On
 /// MySQL the change is one statement, which the server undoes whole.
 async fn a_check_the_rows_break_stops_its_change_partway(mut p: P) {
-    if p.d == Dialect::Sqlite {
+    // SQLite's and SQL Server's errors are reported as the database gives them, naming no rows.
+    if matches!(p.d, Dialect::Sqlite | Dialect::Sqlserver) {
         return;
     }
     let (int, text) = (p.t.int, p.t.text);
@@ -2489,7 +2566,8 @@ async fn a_unique_index_built_under_a_new_name_is_named_as_schema_sql_names_it(m
 /// the column is in place when the key fails. Either way the refusal names what of the change is in
 /// place, and lists the rows, leaving out a row whose key is NULL, which a foreign key passes.
 async fn a_foreign_key_the_rows_break_stops_its_change_partway(mut p: P) {
-    if p.d == Dialect::Sqlite {
+    // SQLite's and SQL Server's errors are reported as the database gives them, naming no rows.
+    if matches!(p.d, Dialect::Sqlite | Dialect::Sqlserver) {
         return;
     }
     let int = p.t.int;
@@ -2535,7 +2613,8 @@ async fn a_foreign_key_the_rows_break_stops_its_change_partway(mut p: P) {
 /// applied. The refusal lists the duplicates, read off the index before it is dropped, leaving out
 /// NULLs, which a unique index takes any number of.
 async fn a_unique_index_the_rows_break_lists_the_duplicates(mut p: P) {
-    if p.d == Dialect::Sqlite {
+    // SQLite's and SQL Server's errors are reported as the database gives them, naming no rows.
+    if matches!(p.d, Dialect::Sqlite | Dialect::Sqlserver) {
         return;
     }
     let (int, text) = (p.t.int, p.t.text);
@@ -2899,7 +2978,11 @@ async fn a_shadow_left_by_a_killed_run_is_swept(mut p: P) {
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
     // A run that makes shadows sweeps first, as a dry run does.
     assert_eq!(p.dry_run().await, 0, "{}", p.peek());
-    let list = if p.d == Dialect::Postgres { "select datname as n from pg_database where datname like 'reylo_shadow_%'" } else { r"select schema_name as n from information_schema.schemata where schema_name like 'reylo\_shadow\_%'" };
+    let list = match p.d {
+        Dialect::Postgres => "select datname as n from pg_database where datname like 'reylo_shadow_%'",
+        Dialect::Sqlserver => "select name as n from sys.databases where name like 'reylo[_]shadow[_]%'",
+        _ => r"select schema_name as n from information_schema.schemata where schema_name like 'reylo\_shadow\_%'",
+    };
     // Another test's run may be sweeping at the same moment, which this run's sweep leaves to it:
     // the dead one is gone once that drop ends, or, where that sweep listed the shadows before it
     // was made, once a later run sweeps, as each run does.
@@ -2936,7 +3019,7 @@ async fn a_rebuilt_table_does_not_cascade(mut p: P) {
 
 async fn one_schema_built_two_ways_has_one_catalog(p: P) {
     let (int, text) = (p.t.int, p.t.text);
-    let ways = [format!("create table users (id {int}, email {text});"), format!("create table users (id {int}); alter table users add column email {text};")];
+    let ways = [format!("create table users (id {int}, email {text});"), tsql(p.d, &format!("create table users (id {int}); alter table users add column email {text};"))];
     let mut target = Db::connect(&p.url, &p.dir).await.unwrap();
     let mut server = Server::open(&mut target, &p.url, None).await.unwrap();
     let mut out = Vec::new();
@@ -3022,12 +3105,12 @@ async fn a_cached_prefix_replays_only_what_follows_it(mut p: P) {
     reylo_migrate::cache::take_stats();
     assert_eq!(p.dry_run().await, 0, "{}", p.peek());
     let stats = reylo_migrate::cache::take_stats();
-    // MySQL has no copy of a database: the cache keeps its lines.
-    let keeps_databases = p.d != Dialect::Mysql;
+    // MySQL and SQL Server have no copy of a database: the cache keeps its lines.
+    let keeps_databases = !matches!(p.d, Dialect::Mysql | Dialect::Sqlserver);
     if keeps_databases {
         assert_eq!((stats.replayed, stats.copies), (0, 2), "the databases the last check kept answer: {stats:?}");
     } else {
-        assert_eq!(stats.replayed, 4, "MySQL replays it all: {stats:?}");
+        assert_eq!(stats.replayed, 4, "it replays it all: {stats:?}");
     }
     // Then their lines do, with no shadow at all.
     assert_eq!(p.dry_run().await, 0, "{}", p.peek());
@@ -3092,7 +3175,7 @@ async fn db_push_takes_a_development_database_to_schema_sql(mut p: P) {
     // schema.sql moves first: sync makes the change, unrecorded, and says what to write.
     p.schema(&format!("create table users (id {id}, name {text}, bio {text});"));
     assert_eq!(p.dev_then_push().await, 0, "{}", p.peek());
-    assert_has!(p.output(), r"Pushing \S*schema\.sql to \S+\n  \+ alter table users add column bio [^\n]+;\n✓ This database matches \S*schema\.sql");
+    assert_has!(p.output(), &format!(r"Pushing \S*schema\.sql to \S+\n  \+ alter table users {} bio [^\n]+;\n✓ This database matches \S*schema\.sql", add_column(p.d)));
     assert_eq!(p.history().await, ["20261027100000_users.sql"]);
     p.exec("insert into users (name, bio) values ('ada', 'hi')").await;
     // The migration written for it is +recorded, and the rows stay. sync alone refuses it
@@ -3143,7 +3226,7 @@ async fn db_push_rewinds_what_no_longer_agrees(mut p: P) {
     p.output();
     assert_eq!(p.dev().await, 1, "{}", p.peek());
     let out = p.output();
-    assert_has!(&out, r"✗ This database was changed outside \S*schema\.sql and its migrations\n    alter table users add column hotfix");
+    assert_has!(&out, &format!(r"✗ This database was changed outside \S*schema\.sql and its migrations\n    alter table users {} hotfix", add_column(p.d)));
     assert!(!has(&out, "migrate.exclude"), "{out}");
     p.exec(&undo_in(&out)).await;
     assert_eq!(p.dev_then_push().await, 0, "{}", p.peek());
@@ -3153,7 +3236,11 @@ async fn db_push_rewinds_what_no_longer_agrees(mut p: P) {
     p.output();
     assert_eq!(p.dev().await, 1, "{}", p.peek());
     let out = p.output();
-    assert_has!(&out, r"If another tool made it, exclude it under migrate\.exclude in \.reylo\.yaml:\n    https://reylo\.dev/docs/configuration#migrateexclude\n  To rebuild this database");
+    if p.d == Dialect::Sqlserver {
+        assert!(!out.contains("migrate.exclude") && out.contains("To rebuild this database"), "{out}");
+    } else {
+        assert_has!(&out, r"If another tool made it, exclude it under migrate\.exclude in \.reylo\.yaml:\n    https://reylo\.dev/docs/configuration#migrateexclude\n  To rebuild this database");
+    }
     p.exec(&undo_in(&out)).await;
     assert_eq!(p.dev_then_push().await, 0, "{}", p.peek());
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
@@ -3459,7 +3546,7 @@ async fn create_asks_about_a_column_replaced_by_one_of_another_type(mut p: P) {
     let (why, rename) = match p.d {
         Dialect::Postgres => (r"  As a rename, it rewrites users, copying every row while it blocks reads and writes to it\.\n", r"reylo migrate new label \\\n      --rename users\.score=label \\\n      --blocking"),
         Dialect::Mysql => (r"  As a rename, it rewrites users, copying every row while it blocks writes to it\.\n", r"reylo migrate new label \\\n      --rename users\.score=label \\\n      --blocking"),
-        Dialect::Sqlite => ("", r"reylo migrate new label --rename users\.score=label"),
+        Dialect::Sqlite | Dialect::Sqlserver => ("", r"reylo migrate new label --rename users\.score=label"),
     };
     assert_has!(&out, &format!(r"✗ This migration can't tell a rename from a new column\n    - column users\.score [^\n]+\n    \+ column users\.label [^\n]+\n{why}  To rename the column, keeping its rows:\n    {rename}\n  To drop the column and its data, and add a new one:\n    reylo migrate new label --drop users\.score\n"));
     assert!(p.files().iter().all(|f| !f.contains("_label")), "nothing is written");
@@ -3638,7 +3725,7 @@ async fn a_run_cut_off_goes_on_where_its_schema_is_unchanged(mut p: P) {
         return;
     }
     // Cut off after `last` committed, before the run read its fingerprint: on Postgres its connection
-    // ends in `next`, so the read fails; on SQLite, the row reads as such a run leaves it.
+    // ends in `next`, so the read fails; on SQLite and SQL Server, the row reads as such a run leaves it.
     let migrations = p.dir.join("migrations");
     let cut_off = async |p: &mut P, last: &str, next: &str| {
         if p.d == Dialect::Postgres {
@@ -3734,7 +3821,7 @@ async fn create_renames_a_table_keeping_its_rows(mut p: P) {
     assert_has!(&out, r"✓ Wrote [^\n]+\n  ~ table users → accounts[^\n]*\n(?:  [-+~] [^\n]+\n)*\n  ! Written as a rename, keeping its rows\n    If they're different tables, delete the file and run:");
     assert!(!out.contains("column users.email") && !out.contains("column accounts.email"), "a column that only moves with its table isn't listed: {out}");
     let sql = sql_of(&p, "accounts");
-    assert!(sql.contains("rename to accounts") && !sql.contains("drop table"), "{sql}");
+    assert!((sql.contains("rename to accounts") || sql.contains("exec sp_rename N'users', N'accounts'")) && !sql.contains("drop table"), "{sql}");
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
     assert_eq!(p.rows("select email from accounts").await[0].text("email"), "a");
     p.output();
@@ -3865,7 +3952,7 @@ async fn db_push_renames_a_table_keeping_its_rows(mut p: P) {
     p.output();
     p.schema(&format!("create table accounts (id {id}, email {text});"));
     assert_eq!(p.dev_then_push().await, 0, "{}", p.peek());
-    assert_has!(p.output(), r"Pushing \S*schema\.sql to \S+\n    ! users is renamed accounts, keeping its rows[^\n]*\n  \+ alter table \S*users\S* rename to \S*accounts\S*;");
+    assert_has!(p.output(), if p.d == Dialect::Sqlserver { r"Pushing \S*schema\.sql to \S+\n    ! users is renamed accounts, keeping its rows[^\n]*\n  \+ exec sp_rename N'users', N'accounts';" } else { r"Pushing \S*schema\.sql to \S+\n    ! users is renamed accounts, keeping its rows[^\n]*\n  \+ alter table \S*users\S* rename to \S*accounts\S*;" });
     assert_eq!(p.rows("select email from accounts").await[0].text("email"), "a");
     // The migration written for it is recorded, and the row stays.
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "accounts", &Default::default(), log).await).await, 0, "{}", p.peek());
@@ -4011,6 +4098,7 @@ async fn db_push_force_accepts_every_destructive_change(mut p: P) {
         Dialect::Postgres => ("timestamptz", "date", r"Column users\.stamp changes from timestamp with time zone to date, which keeps only the date"),
         Dialect::Mysql => ("datetime(6)", "datetime", r"Column users\.stamp changes from datetime\(6\) to datetime, which rounds to whole seconds"),
         Dialect::Sqlite => ("text", "integer", r"Column users\.stamp changes from text to integer, which stores text that reads as a number as that number"),
+        Dialect::Sqlserver => ("datetimeoffset(7)", "date", r"Column users\.stamp changes from datetimeoffset\(7\) to date, which keeps only the date"),
     };
     p.file("20261027100000_users.sql", &format!("create table users (id {id}, stamp {before}, bio {text});"));
     p.schema(&format!("create table users (id {id}, stamp {before}, bio {text});"));
@@ -4097,7 +4185,8 @@ async fn deploy_builds_no_shadow_database_and_trusts_the_fingerprint(mut p: P) {
     p.exec(&format!("create table stray (id {int})")).await;
     assert_eq!(p.migrate().await, 1);
     let out = p.output();
-    assert_has!(&out, r"✗ This database was changed outside its migrations\n  \+ table stray[^\n]*\n      id [^\n]+\n  If a migration makes this change, record it here without running it:\n    reylo migrate history push\n  If none does, write one and run it in development, then record it here:\n    reylo migrate new <name>\n    reylo migrate dev\n    reylo migrate history push\n  See which migrations it matches:\n    reylo migrate deploy --dry-run\n  If another tool made it, exclude it under migrate\.exclude in \.reylo\.yaml:\n    https://reylo\.dev/docs/configuration#migrateexclude\n\nNothing was changed\.");
+    let excluded = if p.d == Dialect::Sqlserver { "" } else { r"  If another tool made it, exclude it under migrate\.exclude in \.reylo\.yaml:\n    https://reylo\.dev/docs/configuration#migrateexclude\n" };
+    assert_has!(&out, &format!(r"✗ This database was changed outside its migrations\n  \+ table stray[^\n]*\n      id [^\n]+\n  If a migration makes this change, record it here without running it:\n    reylo migrate history push\n  If none does, write one and run it in development, then record it here:\n    reylo migrate new <name>\n    reylo migrate dev\n    reylo migrate history push\n  See which migrations it matches:\n    reylo migrate deploy --dry-run\n{excluded}\nNothing was changed\."));
     p.schema(&format!("create table users (id {id}); create table tags (id {int});"));
     assert_eq!(p.dry_run().await, 1);
     assert_has!(p.output(), "This database was changed outside its migrations");
@@ -4150,6 +4239,7 @@ async fn create_accepts_several_lossy_changes_with_one_command(mut p: P) {
         Dialect::Postgres => (("timestamptz", "numeric(10,2)"), ("date", "numeric(10,0)")),
         Dialect::Mysql => (("datetime(6)", "decimal(10,2)"), ("datetime", "decimal(10,0)")),
         Dialect::Sqlite => (("text", "text"), ("integer", "integer")),
+        Dialect::Sqlserver => (("datetimeoffset(7)", "decimal(10,2)"), ("date", "decimal(10,0)")),
     };
     p.file("20261027100000_events.sql", &format!("create table events (id {id}, starts {}, price {});", before.0, before.1));
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
@@ -4159,7 +4249,7 @@ async fn create_accepts_several_lossy_changes_with_one_command(mut p: P) {
     let out = p.output();
     // Each names its flag; the last, the command that takes them all, with --blocking where the
     // migration rewrites the table, and says so.
-    let (rewrites, command) = if p.d != Dialect::Sqlite {
+    let (rewrites, command) = if !matches!(p.d, Dialect::Sqlite | Dialect::Sqlserver) {
         (r"  It also rewrites events, [^\n]+\n", r"reylo migrate new narrow \\\n      --drop events\.price,events\.starts \\\n      --blocking")
     } else {
         ("", r"reylo migrate new narrow --drop events\.price,events\.starts")
@@ -4176,6 +4266,7 @@ async fn create_names_a_type_change_that_loses_values_in_drop(mut p: P) {
         Dialect::Postgres => ("timestamptz", "date", r"Column users\.stamp changes from timestamp with time zone to date, which keeps only the date"),
         Dialect::Mysql => ("datetime(6)", "datetime", r"Column users\.stamp changes from datetime\(6\) to datetime, which rounds to whole seconds"),
         Dialect::Sqlite => ("text", "integer", r"Column users\.stamp changes from text to integer, which stores text that reads as a number as that number"),
+        Dialect::Sqlserver => ("datetimeoffset(7)", "date", r"Column users\.stamp changes from datetimeoffset\(7\) to date, which keeps only the date"),
     };
     p.file("20261027100000_users.sql", &format!("create table users (id {id}, stamp {before});"));
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
@@ -4187,7 +4278,7 @@ async fn create_names_a_type_change_that_loses_values_in_drop(mut p: P) {
     let (rewrites, accept) = match p.d {
         Dialect::Postgres => (r"  It also rewrites users, copying every row while it blocks reads and writes to it\.\n", r"reylo migrate new narrow \\\n      --drop users\.stamp \\\n      --blocking\n"),
         Dialect::Mysql => (r"  It also rewrites users, copying every row while it blocks writes to it\.\n", r"reylo migrate new narrow \\\n      --drop users\.stamp \\\n      --blocking\n"),
-        Dialect::Sqlite => ("", r"reylo migrate new narrow --drop users\.stamp\n"),
+        Dialect::Sqlite | Dialect::Sqlserver => ("", r"reylo migrate new narrow --drop users\.stamp\n"),
     };
     assert_has!(&out, &format!(r"✗ {why}[^\n]*\n{rewrites}  Accept this change:\n    {accept}"));
     assert!(p.files().iter().all(|f| !f.contains("_narrow")), "nothing is written");
@@ -4200,6 +4291,7 @@ async fn create_names_a_type_change_that_loses_values_in_drop(mut p: P) {
         Dialect::Postgres => "timestamptz",
         Dialect::Mysql => "datetime(6)",
         Dialect::Sqlite => "text",
+        Dialect::Sqlserver => "datetimeoffset(7)",
     };
     for f in p.files().into_iter().filter(|f| f.contains("_narrow")) {
         std::fs::remove_file(p.dir.join("migrations").join(f)).unwrap();
@@ -4208,6 +4300,7 @@ async fn create_names_a_type_change_that_loses_values_in_drop(mut p: P) {
         Dialect::Postgres => "alter table users alter column stamp type timestamp(3) with time zone",
         Dialect::Mysql => "alter table users modify stamp datetime(3)",
         Dialect::Sqlite => "alter table users add column note text",
+        Dialect::Sqlserver => "alter table users alter column stamp datetimeoffset(3) null",
     }));
     p.schema(&format!("create table users (id {id}, stamp {wider}{});", if p.d == Dialect::Sqlite { ", note text" } else { "" }));
     p.output();
@@ -4334,7 +4427,7 @@ async fn db_push_watch_syncs_again_when_schema_sql_changes(mut p: P) {
     saver.join().unwrap();
     let out = p.output();
     assert_has!(&out, r"Watching \S*schema\.sql and \S*migrations \(pushes on save");
-    assert_has!(&out, r"This database matches \S*schema\.sql and its migrations[\s\S]*\d\d:\d\d:\d\d[\s\S]*Pushing \S*schema\.sql to \S+\n  \+ alter table users add column bio");
+    assert_has!(&out, &format!(r"This database matches \S*schema\.sql and its migrations[\s\S]*\d\d:\d\d:\d\d[\s\S]*Pushing \S*schema\.sql to \S+\n  \+ alter table users {} bio", add_column(p.d)));
     assert!(p.try_rows("select bio from users").await.is_ok());
     assert_eq!(p.run(async |o, log| reylo_migrate::db_push_watch(o, true, &Default::default(), Some(1), log).await).await, 1);
     assert_has!(p.output(), "CI is set, and reylo db push --watch is for development databases");
@@ -4492,7 +4585,7 @@ async fn create_states_what_it_drops_and_renames(mut p: P) {
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "tidy", &choices, log).await).await, 0, "{}", p.peek());
     assert_has!(p.output(), r"  ~ column users\.middle_name → nickname[^\n]*\n(?:  [-+~] [^\n]+\n)*\n(?:  ! [^\n]+\n)*  ! Written as a rename, keeping its rows\n    If they're different columns, delete the file and run:\n      reylo migrate new tidy --drop users\.legacy,users\.middle_name");
     let sql = made(&p).iter().map(|f| std::fs::read_to_string(p.dir.join("migrations").join(f)).unwrap()).collect::<String>();
-    assert!(sql.contains("rename column middle_name to nickname") && sql.contains("drop column legacy"), "{sql}");
+    assert!((sql.contains("rename column middle_name to nickname") || sql.contains("exec sp_rename N'users.[middle_name]', N'nickname', N'COLUMN'")) && sql.contains("drop column legacy"), "{sql}");
     take_back(&p);
     // Both named: both dropped, nickname added.
     let choices = create(&["users.legacy", "users.middle_name"], &[]);
@@ -4749,6 +4842,12 @@ on!(
     deploy_analyzes_a_retyped_column_under_forced_row_security,
 );
 on!(Mysql, a_migration_that_names_a_database_is_refused);
+
+mod on_sqlserver {
+    use super::*;
+    on!(Sqlserver, deploy_waits_out_a_lock_another_session_holds);
+    on!(Sqlserver, a_role_that_cannot_create_databases_is_told_of_shadow_url);
+}
 on!(
     Postgres,
     a_partition_of_a_run_time_partition_is_data,
@@ -4948,47 +5047,93 @@ fn a_project_with_pg_cron_replays_in_shadows() {
     });
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn a_sqlite_numeric_column_made_integer_needs_no_drop() {
-    let mut p = P::new(Dialect::Sqlite).await.unwrap();
-    p.file("20261027100000_t.sql", "create table t (id integer primary key, v real);");
-    assert_eq!(p.migrate().await, 0, "{}", p.peek());
-    // SQLite keeps 1.5 in an INTEGER column, so nothing is lost.
-    p.schema("create table t (id integer primary key, v integer);");
-    assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "ints", &Default::default(), log).await).await, 0, "{}", p.peek());
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn wipe_keeps_full_text_and_rtree_tables_whole() {
-    let mut p = P::new(Dialect::Sqlite).await.unwrap();
-    p.file("20261027100000_docs.sql", "create virtual table docs using fts5(body);");
-    p.file("20261027110000_box.sql", "create virtual table box using rtree(id, x0, x1);");
-    p.file("20261027120000_notes.sql", "create table notes (id integer primary key, body text); create virtual table bare using fts5(body, content=''); create virtual table indexed using fts5(body, content='notes', content_rowid='id');");
-    let schema = "create virtual table docs using fts5(body); create virtual table box using rtree(id, x0, x1); create table notes (id integer primary key, body text); create virtual table bare using fts5(body, content=''); create virtual table indexed using fts5(body, content='notes', content_rowid='id');";
-    p.schema(schema);
-    assert_eq!(p.migrate().await, 0, "{}", p.peek());
-    p.exec("insert into docs values ('hello world'); insert into box values (1, 0, 1); insert into bare values ('hello'); insert into notes values (1, 'hello'); insert into indexed (rowid, body) values (1, 'hello')").await;
-    p.output();
-    assert_eq!(p.run(async |o, log| reylo_migrate::db_wipe(o, false, log).await).await, 0, "{}", p.peek());
-    assert_has!(p.output(), r"Deleted every row of 5 tables");
-    assert!(p.rows("select rowid from bare where bare match 'hello'").await.is_empty(), "a contentless index is emptied");
-    assert!(p.rows("select rowid from indexed where indexed match 'hello'").await.is_empty(), "an external-content index is emptied with its content");
-    assert!(p.rows("select * from docs").await.is_empty() && p.rows("select * from box").await.is_empty());
-    // Each still works: their own tables were emptied by them, not under them.
-    p.exec("insert into docs values ('again'); insert into box values (2, 0, 1)").await;
-    assert_eq!(p.rows("select * from docs where docs match 'again'").await.len(), 1);
-    assert_eq!(p.rows("select id from box where x0 <= 0.5 and x1 >= 0.5").await.len(), 1);
-    assert_eq!(p.migrate().await, 0, "{}", p.peek());
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn a_database_whose_default_collation_differs() {
-    if let Some(mut p) = P::with_create(Dialect::Mysql, "character set utf8mb4 collate utf8mb4_unicode_ci").await {
-        p.schema("create table t (name varchar(10));");
-        p.file("20261027100000_t.sql", "create table t (name varchar(10));");
-        assert_eq!(p.migrate().await, 0, "the shadows must take the target's default collation:\n{}", p.peek());
+#[test]
+fn a_sqlite_numeric_column_made_integer_needs_no_drop() {
+    on_a_main_threads_stack(|| async {
+        let mut p = P::new(Dialect::Sqlite).await.unwrap();
+        p.file("20261027100000_t.sql", "create table t (id integer primary key, v real);");
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
-    }
+        // SQLite keeps 1.5 in an INTEGER column, so nothing is lost.
+        p.schema("create table t (id integer primary key, v integer);");
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "ints", &Default::default(), log).await).await, 0, "{}", p.peek());
+    })
+}
+
+#[test]
+fn wipe_keeps_full_text_and_rtree_tables_whole() {
+    on_a_main_threads_stack(|| async {
+        let mut p = P::new(Dialect::Sqlite).await.unwrap();
+        p.file("20261027100000_docs.sql", "create virtual table docs using fts5(body);");
+        p.file("20261027110000_box.sql", "create virtual table box using rtree(id, x0, x1);");
+        p.file("20261027120000_notes.sql", "create table notes (id integer primary key, body text); create virtual table bare using fts5(body, content=''); create virtual table indexed using fts5(body, content='notes', content_rowid='id');");
+        let schema = "create virtual table docs using fts5(body); create virtual table box using rtree(id, x0, x1); create table notes (id integer primary key, body text); create virtual table bare using fts5(body, content=''); create virtual table indexed using fts5(body, content='notes', content_rowid='id');";
+        p.schema(schema);
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.exec("insert into docs values ('hello world'); insert into box values (1, 0, 1); insert into bare values ('hello'); insert into notes values (1, 'hello'); insert into indexed (rowid, body) values (1, 'hello')").await;
+        p.output();
+        assert_eq!(p.run(async |o, log| reylo_migrate::db_wipe(o, false, log).await).await, 0, "{}", p.peek());
+        assert_has!(p.output(), r"Deleted every row of 5 tables");
+        assert!(p.rows("select rowid from bare where bare match 'hello'").await.is_empty(), "a contentless index is emptied");
+        assert!(p.rows("select rowid from indexed where indexed match 'hello'").await.is_empty(), "an external-content index is emptied with its content");
+        assert!(p.rows("select * from docs").await.is_empty() && p.rows("select * from box").await.is_empty());
+        // Each still works: their own tables were emptied by them, not under them.
+        p.exec("insert into docs values ('again'); insert into box values (2, 0, 1)").await;
+        assert_eq!(p.rows("select * from docs where docs match 'again'").await.len(), 1);
+        assert_eq!(p.rows("select id from box where x0 <= 0.5 and x1 >= 0.5").await.len(), 1);
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    })
+}
+
+#[test]
+fn a_database_whose_default_collation_differs() {
+    on_a_main_threads_stack(|| async {
+        if let Some(mut p) = P::with_create(Dialect::Mysql, "character set utf8mb4 collate utf8mb4_unicode_ci").await {
+            p.schema("create table t (name varchar(10));");
+            p.file("20261027100000_t.sql", "create table t (name varchar(10));");
+            assert_eq!(p.migrate().await, 0, "the shadows must take the target's default collation:\n{}", p.peek());
+            assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        }
+    })
+}
+
+/// A SQL Server migration that ends the run's transaction itself, as a `begin catch` block's
+/// `rollback` does, is reported, never recorded as applied by a row that commits alone.
+#[test]
+fn a_sqlserver_migration_that_ends_the_runs_transaction_is_reported() {
+    on_a_sqlserver_stack(|| async {
+        let Some(mut p) = P::new(Dialect::Sqlserver).await else { return };
+        p.schema("create table t (id int);");
+        p.file("20261203100000_t.sql", "create table t (id int);\nbegin try insert into t values (1 / 0); end try begin catch if @@trancount > 0 rollback; end catch");
+        assert_eq!(p.migrate().await, 1, "{}", p.peek());
+        assert_has!(p.output(), r"20261203100000_t\.sql ended the run's transaction with a commit or rollback of its own");
+        assert!(p.history().await.is_empty());
+        let url = p.url.clone();
+        forget(&url).await;
+    })
+}
+
+/// A SQL Server wipe deletes past a table's triggers, an `instead of delete` that would keep every
+/// row among them, and turns on again only the triggers and constraints that were on, each
+/// constraint as trusted as it was.
+#[test]
+fn a_sqlserver_wipe_deletes_past_triggers_and_keeps_what_was_off() {
+    on_a_sqlserver_stack(|| async {
+        let Some(mut p) = P::new(Dialect::Sqlserver).await else { return };
+        p.file(
+            "20261203110000_users.sql",
+            "create table users (id int identity primary key, name nvarchar(10), deleted bit not null default 0);\nGO\ncreate trigger users_soft on users instead of delete as update users set deleted = 1 where id in (select id from deleted);\nGO\ncreate trigger users_audit on users after insert as select 1;\nGO\ndisable trigger users_audit on users;\nalter table users with nocheck add constraint users_name check (name <> N'x');",
+        );
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.exec("insert into users (name) values (N'a'), (N'b')").await;
+        p.output();
+        assert_eq!(p.run(async |o, log| reylo_migrate::db_wipe(o, false, log).await).await, 0, "{}", p.peek());
+        assert!(p.rows("select * from users").await.is_empty(), "the soft delete kept the rows");
+        let triggers: Vec<String> = p.rows("select concat(name, ' ', is_disabled) as t from sys.triggers order by name").await.iter().map(|r| r.text("t").to_string()).collect();
+        assert_eq!(triggers, ["users_audit 1", "users_soft 0"]);
+        assert_eq!(p.rows("select concat(is_disabled, ' ', is_not_trusted) as c from sys.check_constraints where name = 'users_name'").await[0].text("c"), "0 1");
+        let url = p.url.clone();
+        forget(&url).await;
+    })
 }
 
 /// A lock that is there and can't be read is refused by every command, never read as no lock, which
@@ -7026,9 +7171,14 @@ mod adversarial {
                 p.exec(&format!("do $$ begin create role {role} login nocreatedb; exception when duplicate_object or unique_violation then null; end $$")).await;
                 p.exec(&format!("alter database {} owner to {role}", p.name)).await;
             }
+            // A login of its own, which owns this database and is in no server role, so it may not create one.
+            Dialect::Sqlserver => {
+                p.exec(&format!("if suser_id(N'{role}') is null create login {role} with password = N'Madv-nocreate-1', check_policy = off")).await;
+                p.exec(&format!("create user {role} for login {role}; alter role db_owner add member {role}")).await;
+            }
             _ => p.exec(&format!("create user if not exists '{role}'@'%'; grant all on `{}`.* to '{role}'@'%'", p.name)).await,
         }
-        p.url = as_role(&p.url, role);
+        p.url = as_role(&p.url, if p.d == Dialect::Sqlserver { "madv_nocreate:Madv-nocreate-1" } else { role });
         p.exec("create table users (id int primary key)").await;
         let opts = p.opts();
         let e = reylo_migrate::init(&opts, &[], &mut |_: &str| {}).await.expect_err("no shadow database can be made");
@@ -9395,14 +9545,15 @@ mod adversarial {
     }
 
     pub async fn deploy_waits_out_a_lock_another_session_holds(mut p: P) {
+        let sqlserver = p.d == Dialect::Sqlserver;
         p.file("20261027100000_users.sql", "create table users (id int primary key);");
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
-        p.file("20261027110000_bio.sql", "alter table users add column bio text;");
+        p.file("20261027110000_bio.sql", if sqlserver { "alter table users add bio nvarchar(max);" } else { "alter table users add column bio text;" });
         // Another session reads the table for two seconds: the migration's statement gives up
         // waiting after half a second each time, so the app's queries never queue behind it, and
         // the file runs again until the reader is done.
         let mut reader = Db::connect(&p.url, &p.dir).await.unwrap();
-        reader.exec("begin; lock table users in access share mode").await.unwrap();
+        reader.exec(if sqlserver { "begin transaction; select count(*) as n from users with (tablock, holdlock)" } else { "begin; lock table users in access share mode" }).await.unwrap();
         let release = tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             reader.exec("commit").await.unwrap();
@@ -11837,15 +11988,17 @@ async fn a_cf_table_outside_cloudflare_is_the_projects() {
 
 // reylo run on a SQLite file that isn't there refuses, as the migrations' commands do, rather than
 // make an empty database at a mistyped path.
-#[tokio::test(flavor = "current_thread")]
-async fn reylo_run_refuses_a_file_that_is_not_there() {
-    let Some(mut p) = P::new(Dialect::Sqlite).await else { return };
-    let url = format!("sqlite:{}", p.dir.join("prod.sqlitee").display());
-    let items = [("create".to_string(), "create table audit (seen timestamp)".to_string())];
-    let code = p.run(async |o, log| reylo_migrate::run_sql(&reylo_migrate::Options { url: url.clone(), ..o.clone() }, &items, log).await).await;
-    assert_eq!(code, 1, "{}", p.peek());
-    assert_has!(p.output(), r"✗ There's no SQLite database at [^\n]*\n\nNothing was changed\.");
-    assert!(!p.dir.join("prod.sqlitee").exists(), "a file was made");
+#[test]
+fn reylo_run_refuses_a_file_that_is_not_there() {
+    on_a_main_threads_stack(|| async {
+        let Some(mut p) = P::new(Dialect::Sqlite).await else { return };
+        let url = format!("sqlite:{}", p.dir.join("prod.sqlitee").display());
+        let items = [("create".to_string(), "create table audit (seen timestamp)".to_string())];
+        let code = p.run(async |o, log| reylo_migrate::run_sql(&reylo_migrate::Options { url: url.clone(), ..o.clone() }, &items, log).await).await;
+        assert_eq!(code, 1, "{}", p.peek());
+        assert_has!(p.output(), r"✗ There's no SQLite database at [^\n]*\n\nNothing was changed\.");
+        assert!(!p.dir.join("prod.sqlitee").exists(), "a file was made");
+    })
 }
 
 /// A libSQL server ends a stream left idle: one outside a transaction is opened again, with the

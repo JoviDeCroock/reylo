@@ -4,7 +4,7 @@ title: "Inference"
 
 Reylo prepares each statement on your live dev database without running it. It reads back the database's type descriptors and infers TypeScript types from them.
 
-To inspect the raw analysis, run [`reylo analyze`](/docs/reylo/cli#reylo-analyze). On [ClickHouse](/docs/clickhouse), parameters and nullability come from the types you declare, so the rules below focus on Postgres, MySQL and SQLite.
+To inspect the raw analysis, run [`reylo analyze`](/docs/reylo/cli#reylo-analyze). On [ClickHouse](/docs/clickhouse), parameters and nullability come from the types you declare, so the rules below focus on Postgres, MySQL, SQLite, and SQL Server.
 
 <Rust>
 Each card shows the types in TypeScript or in Rust: pick one at the top of any card.
@@ -202,17 +202,47 @@ The Rust crate has no ClickHouse support yet: sqlx has no ClickHouse driver.
 </LanguagePanels>
 
 </Dialect>
+<Dialect value="SQL Server">
+
+<LanguagePanels>
+<LanguagePanel value="TypeScript">
+
+| SQL type | TypeScript |
+| --- | --- |
+| `tinyint`, `smallint`, `int`, `count(*)` | `number` |
+| `bigint`, `count_big(*)` | `bigint` |
+| `bit` | `boolean` |
+| `decimal`, `numeric`, `money`, `smallmoney` | `string` |
+| `float`, `real` | `number` |
+| `char`, `varchar`, `nchar`, `nvarchar`, `text`, `ntext`, `xml` | `string` |
+| `binary`, `varbinary`, `image`, `rowversion` | `Uint8Array` |
+| `uniqueidentifier` | `string`, in capitals |
+| `date` | `string`, as `2026-10-20` |
+| `time` | `string` |
+| `datetime2`, `datetime`, `smalldatetime` | `string`, as `2026-10-20T10:00:00.123` |
+| `datetimeoffset` | `string`, with the offset it was written with, as `2026-10-20T10:00:00.123+05:30` |
+| A `for json` subquery, `json_object(…)`, `json_array(…)` | [the object or array it builds](#json) |
+
+</LanguagePanel>
+<LanguagePanel value="Rust">
+
+The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver.
+
+</LanguagePanel>
+</LanguagePanels>
+
+</Dialect>
 </DialectTabs>
 
-Each database's page has every rule and edge case: [Postgres](/docs/postgres#data-types), [MySQL](/docs/mysql#data-types), [SQLite](/docs/sqlite#data-types) and [ClickHouse](/docs/clickhouse#data-types).
+Each database's page has every rule and edge case: [Postgres](/docs/postgres#data-types), [MySQL](/docs/mysql#data-types), [SQLite](/docs/sqlite#data-types), [ClickHouse](/docs/clickhouse#data-types), and [SQL Server](/docs/sqlserver#data-types).
 
 ## Named parameters [#naming]
 
-Name a parameter with a colon. Reylo infers its type from where it's used, and compiles it to your database's own placeholder:
+Name a parameter with a colon (or `@name` on SQL Server). Reylo infers its type from where it's used, and compiles it to your database's own placeholder:
 
 <InferenceCard>
 
-```sql file="inferred_rename_user.sql" dialect="postgres,mysql,sqlite"
+```sql file="inferred_rename_user.sql" dialect="postgres,mysql,sqlite,sqlserver"
 update users
 set name = :name
 where id = :id
@@ -226,7 +256,7 @@ Where the query doesn't pin down a parameter's type, cast it. Reylo compiles the
 
 <InferenceCard>
 
-```sql file="inferred_search_users.sql" dialect="postgres,mysql,sqlite"
+```sql file="inferred_search_users.sql" dialect="postgres,mysql,sqlite,sqlserver"
 select id, name
 from users
 where name like concat('%', :q::text, '%')
@@ -275,6 +305,15 @@ A function your application registers fails the type check. Reylo prepares the s
 ClickHouse infers no parameter types. Declare each one as `{x:String}` or `:x::String`; a bare `:x` is an error.
 
 </Dialect>
+<Dialect value="SQL Server">
+
+SQL Server types a parameter from its context, and a bare `select @x` is an error until a cast types it:
+
+```sql
+select len(@text::text) as n
+```
+
+</Dialect>
 </DialectTabs>
 
 </Details>
@@ -285,7 +324,7 @@ Each selected column takes its type and nullability from the schema:
 
 <InferenceCard>
 
-```sql file="inferred_users.sql" dialect="postgres,mysql,sqlite"
+```sql file="inferred_users.sql" dialect="postgres,mysql,sqlite,sqlserver"
 select id, name
 from users
 where role = :role
@@ -320,6 +359,16 @@ left join (
 ```
 
 ```sql file="post_counts.sql" dialect="sqlite"
+select u.name, s.post_count
+from users u
+left join (
+  select user_id, count(*) as post_count
+  from posts
+  group by user_id
+) s on s.user_id = u.id
+```
+
+```sql file="post_counts.sql" dialect="sqlserver"
 select u.name, s.post_count
 from users u
 left join (
@@ -368,6 +417,17 @@ left join (
 where s.post_count >= :min::int
 ```
 
+```sql file="active_authors.sql" dialect="sqlserver"
+select u.name, s.post_count
+from users u
+left join (
+  select user_id, count(*) as post_count
+  from posts
+  group by user_id
+) s on s.user_id = u.id
+where s.post_count >= @min
+```
+
 </InferenceCard>
 
 ## Computed columns
@@ -384,6 +444,14 @@ from users u
 where u.role = :role
 ```
 
+```sql file="inferred_user_flags.sql" dialect="sqlserver"
+select u.name,
+  coalesce(u.email, '') as email,
+  cast(iif(exists (select 1 from posts p where p.user_id = u.id), 1, 0) as bit) as has_posts
+from users u
+where u.role = @role
+```
+
 </InferenceCard>
 
 ## Nullable parameters
@@ -392,7 +460,7 @@ To accept null or make a parameter optional, cast it to `nullable(…)`. Leaving
 
 <InferenceCard>
 
-```sql file="inferred_posts_by_user.sql" dialect="postgres,mysql,sqlite"
+```sql file="inferred_posts_by_user.sql" dialect="postgres,mysql,sqlite,sqlserver"
 select id, title
 from posts
 where user_id = coalesce(:user_id::nullable(int), user_id)
@@ -404,7 +472,7 @@ A parameter written directly into a nullable column without a cast is also nulla
 
 <InferenceCard>
 
-```sql file="create_user.sql" dialect="postgres,mysql,sqlite"
+```sql file="create_user.sql" dialect="postgres,mysql,sqlite,sqlserver"
 insert into users (name, email) values (:name, :email)
 ```
 
@@ -428,7 +496,7 @@ To pick the sort order at run time, order by a `case` on a parameter:
 
 <InferenceCard>
 
-```sql file="sort_users.sql" dialect="postgres,mysql,sqlite"
+```sql file="sort_users.sql" dialect="postgres,mysql,sqlite,sqlserver"
 -- a parameter appears once, so one read twice comes from a with
 with input as (select :sort::text as sort)
 select u.id, u.name
@@ -537,6 +605,35 @@ order by
   p.id desc
 ```
 
+```sql file="search_posts.sql" dialect="sqlserver"
+with input as (
+  select json_value(f, '$.q') as q, cast(json_value(f, '$.author_id') as int) as author_id, json_value(f, '$.status') as status, json_value(f, '$.sort') as sort
+  from (select @filters::json('{
+    "type": "object",
+    "properties": {
+      "q": { "type": "string", "maxLength": 100, "default": "" },
+      "author_id": { "type": "integer" },
+      "status": { "enum": ["published", "draft", "all"], "default": "all" },
+      "sort": { "enum": ["newest", "oldest", "title"], "default": "newest" }
+    },
+    "additionalProperties": false
+  }') as f) as f
+)
+select p.id, p.title, u.name as author
+from posts p
+join users u on u.id = p.user_id
+cross join input
+where p.title like concat('%', input.q, '%')
+  and (input.author_id is null or p.user_id = input.author_id)
+  and (input.status = 'all'
+    or (input.status = 'published' and p.published_at is not null)
+    or (input.status = 'draft' and p.published_at is null))
+order by
+  case when input.sort = 'title' then p.title end,
+  case when input.sort = 'oldest' then p.id end,
+  p.id desc
+```
+
 </InferenceCard>
 
 A filter left out takes its default. One with no default, like the author, is null, which turns it off:
@@ -554,7 +651,7 @@ Each filter read with `->>` is a value the database can plan with. On Postgres a
 
 <Callout type="warning" title="Indexes">
 
-A given filter can use an index on Postgres only when each run is planned with its values. Every Postgres driver plans each run, except postgres.js and Bun.sql, and Drizzle over them. Create those clients with `connection: { plan_cache_mode: "force_custom_plan" }` ([postgres.js](/docs/postgres#postgresjs)). Without it, Postgres can switch to a full-table scan after five runs. MySQL plans each run. SQLite reads every row for this query. To keep one filter's index there, write a `select` for each case and join them with `union all`.
+A given filter can use an index on Postgres only when each run is planned with its values. Every Postgres driver plans each run, except postgres.js and Bun.sql, and Drizzle over them. Create those clients with `connection: { plan_cache_mode: "force_custom_plan" }` ([postgres.js](/docs/postgres#postgresjs)). Without it, Postgres can switch to a full-table scan after five runs. MySQL plans each run. SQLite reads every row for this query. To keep one filter's index there, write a `select` for each case and join them with `union all`. SQL Server keeps one plan whatever the values, so it reads every row too, unless the statement ends with `option (recompile)`, which plans each run with its values.
 
 </Callout>
 
@@ -588,7 +685,15 @@ create table users (
 ) strict;
 ```
 
-```sql file="inferred_user_by_email.sql" dialect="postgres,mysql,sqlite"
+```sql schema dialect="sqlserver"
+create table users (
+  id int identity(1, 1) primary key,
+  name nvarchar(100) not null,
+  email nvarchar(255) unique
+);
+```
+
+```sql file="inferred_user_by_email.sql" dialect="postgres,mysql,sqlite,sqlserver"
 select id, name
 from users
 where email = :email::text
@@ -641,6 +746,16 @@ A unique index on an expression or with a `where` gives `many`.
 No match is a key: ClickHouse enforces no unique key, and a table's primary key is the order its rows are stored in. Only a `LIMIT 1` or an aggregate with no `GROUP BY` bounds a result ([Cardinality](/docs/clickhouse#cardinality)).
 
 </Dialect>
+<Dialect value="SQL Server">
+
+Also a key match:
+
+- a `top 1`, `top (1)`, or `fetch next 1 rows only`
+- a subquery or a `with` query that keeps a key
+
+A key column SQL Server converts to compare it, such as a `varchar` key compared with a number, gives `many`, and so does a filtered unique index or one SQL Server has disabled.
+
+</Dialect>
 </DialectTabs>
 
 </Details>
@@ -671,6 +786,13 @@ from posts
 where user_id = :user_id::int
 ```
 
+
+```sql file="inferred_post_count.sql" dialect="sqlserver"
+select count(*) as posts
+from posts
+where user_id = @user_id::int
+```
+
 </InferenceCard>
 
 A rollup adds a row for the total, whose grouped column is null:
@@ -688,6 +810,14 @@ order by user_id
 select user_id, count(*) as posts
 from posts
 group by user_id with rollup
+order by user_id
+```
+
+
+```sql file="rollups.sql" dialect="sqlserver"
+select user_id, count(*) as posts
+from posts
+group by rollup (user_id)
 order by user_id
 ```
 
@@ -717,6 +847,13 @@ from posts
 where user_id = :user_id::int
 ```
 
+
+```sql file="post_total.sql" dialect="sqlserver"
+select count(*)
+from posts
+where user_id = @user_id::int
+```
+
 </InferenceCard>
 
 An expression with no `as` has no name of its own. Your database makes one up, and it can differ by driver. Add an `as` to get rows back, as in the [query above](#aggregates). A column read as it is, like `select id`, already has a name and keeps its rows.
@@ -730,7 +867,7 @@ Reylo types each window function:
 
 <InferenceCard>
 
-```sql file="window_functions.sql" dialect="postgres,mysql,sqlite"
+```sql file="window_functions.sql" dialect="postgres,mysql,sqlite,sqlserver"
 select id, title,
   row_number() over w as n,
   lag(title) over w as prev_title
@@ -767,6 +904,16 @@ from users u
 ```
 
 ```sql file="user_stats.sql" dialect="sqlite"
+select
+  u.name,
+  (select count(*) from posts
+    where user_id = u.id) as post_count,
+  (select max(published_at) from posts
+    where user_id = u.id) as last_posted_at
+from users u
+```
+
+```sql file="user_stats.sql" dialect="sqlserver"
 select
   u.name,
   (select count(*) from posts
@@ -827,6 +974,19 @@ select
   ) as recent_posts
 ```
 
+```sql file="dashboard.sql" dialect="sqlserver"
+-- the latest posts
+with recent as (select top (@limit::int) id, title from posts order by id desc)
+select
+  (select count(*) from users) as user_count,
+  (select count(*) from posts) as post_count,
+  isnull((
+    select r.id, r.title
+    from recent r
+    for json path
+  ), '[]') as recent_posts
+```
+
 </InferenceCard>
 
 ## Returning rows [#returning-inserts]
@@ -845,6 +1005,12 @@ returning id, name, created_at
 insert into users (name)
 values (:name)
 returning id, name, created_at
+```
+
+```sql file="inferred_create_user.sql" dialect="sqlserver"
+insert into users (name)
+output inserted.id, inserted.name, inserted.created_at
+values (@name)
 ```
 
 </InferenceCard>
@@ -974,11 +1140,23 @@ where p.published_at > :since
 group by u.id
 ```
 
+```sql file="inferred_user_posts.sql" dialect="sqlserver"
+declare @from datetimeoffset(3) = @since;
+select u.name,
+  isnull((
+    select p.id, p.title from posts p
+    where p.user_id = u.id and p.published_at > @from
+    for json path
+  ), '[]') as posts
+from users u
+where exists (select 1 from posts p where p.user_id = u.id and p.published_at > @from)
+```
+
 </InferenceCard>
 
 ## Nested fetching
 
-Fetch each row's related rows with a subquery. Postgres collects them into an array of rows, MySQL and SQLite into JSON, and Reylo types every field:
+Fetch each row's related rows with a subquery. Postgres collects them into an array of rows, MySQL and SQLite into JSON, SQL Server with `for json path`, and Reylo types every field:
 
 <InferenceCard>
 
@@ -1047,6 +1225,28 @@ select u.id, u.name,
   ) as latest_post
 from users u
 where u.id = :id::int
+```
+
+```sql file="users_with_posts.sql" dialect="sqlserver"
+select u.id, u.name,
+  -- every post, as an array
+  isnull((
+    select p.id, p.title
+    from posts p
+    where p.user_id = u.id
+    order by p.id
+    for json path
+  ), '[]') as posts,
+  -- the latest post, or null
+  (
+    select top 1 p.id, p.title
+    from posts p
+    where p.user_id = u.id
+    order by p.published_at desc
+    for json path, without_array_wrapper
+  ) as latest_post
+from users u
+where u.id = @id
 ```
 
 </InferenceCard>
@@ -1126,7 +1326,7 @@ A JSON parameter declares its schema in its cast. Reylo infers the parameter's t
 
 <InferenceCard>
 
-```sql file="record_click.sql" dialect="postgres,mysql,sqlite"
+```sql file="record_click.sql" dialect="postgres,mysql,sqlite,sqlserver"
 insert into events (kind, payload)
 values ('click', :payload::json('{
   "type": "object",
@@ -1186,7 +1386,14 @@ create table orders (
 ) strict;
 ```
 
-```sql file="record_order.sql" dialect="postgres,mysql,sqlite"
+```sql schema dialect="sqlserver"
+create table orders (
+  id int identity(1, 1) primary key,
+  details nvarchar(max) not null check (isjson(details) = 1)
+);
+```
+
+```sql file="record_order.sql" dialect="postgres,mysql,sqlite,sqlserver"
 insert into orders (details)
 values (:order::json('{
   "type": "object",
@@ -1278,6 +1485,21 @@ select id, name from users
 where id in (select j.value from input, json_each(input.ids) as j)
 ```
 
+
+```sql file="users_by_ids.sql" dialect="sqlserver"
+-- SQL Server has no array type, so the list is a JSON parameter
+with input as (
+  select @ids::json('{
+    "type": "array",
+    "items": { "type": "integer" }
+  }') as ids
+)
+select id, name from users
+where id in (
+  select j.id from input cross apply openjson(input.ids) with (id int '$') as j
+)
+```
+
 </InferenceCard>
 
 ## Bulk inserts
@@ -1351,13 +1573,38 @@ from input, json_each(input.users) as u
 returning id
 ```
 
+
+```sql file="create_users.sql" dialect="sqlserver"
+with input as (
+  select @users::json('{
+    "type": "array",
+    "maxItems": 1000,
+    "items": {
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "email": { "type": ["string", "null"], "format": "email" }
+      },
+      "required": ["name"]
+    }
+  }') as users
+)
+insert into users (name, email)
+output inserted.id
+select u.name, u.email
+from input cross apply openjson(input.users) with (
+  name nvarchar(100) '$.name',
+  email nvarchar(255) '$.email'
+) as u
+```
+
 </InferenceCard>
 
 ## Nested inserts
 
 Users with their posts, in one parameter.
 
-<DialectTabs dialects="Postgres,MySQL,SQLite">
+<DialectTabs dialects="Postgres,MySQL,SQLite,SQL Server">
 <Dialect value="Postgres">
 
 Postgres writes both tables in one statement:
@@ -1564,6 +1811,91 @@ join json_each(u.value -> 'posts') as p
 ```
 
 </Dialect>
+<Dialect value="SQL Server">
+
+On SQL Server, a `with` only reads, so the users and the posts are two statements, run in one transaction:
+
+```ts twoslash tab="main.ts"
+import sql from "mssql";
+import insertUsers, { type Params } from "./insert_users.sql";
+//                         ^?
+import insertPosts from "./insert_posts.sql";
+
+const users = [
+  {
+    name: "Ada",
+    email: "ada@example.com",
+    posts: [{ title: "Notes" }],
+  },
+];
+
+const tx = new sql.Transaction(db);
+await tx.begin();
+try {
+  await insertUsers.run(tx, { users });
+  await insertPosts.run(tx, { users });
+  await tx.commit();
+} catch (error) {
+  await tx.rollback();
+  throw error;
+}
+```
+
+```sql tab="insert_users.sql"
+with input as (
+  select @users::json('{
+    "type": "array",
+    "items": {
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "email": { "type": "string", "format": "email" }
+      },
+      "required": ["name", "email"]
+    }
+  }') as users
+)
+insert into users (name, email)
+select u.name, u.email
+from input cross apply openjson(input.users) with (
+  name nvarchar(100) '$.name',
+  email nvarchar(255) '$.email'
+) as u
+```
+
+```sql tab="insert_posts.sql"
+with input as (
+  select @users::json('{
+    "type": "array",
+    "items": {
+      "type": "object",
+      "properties": {
+        "email": { "type": "string" },
+        "posts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": { "title": { "type": "string" } },
+            "required": ["title"]
+          }
+        }
+      },
+      "required": ["email", "posts"]
+    }
+  }') as users
+)
+insert into posts (user_id, title)
+select owner.id, p.title
+from input
+cross apply openjson(input.users) with (
+  email nvarchar(255) '$.email',
+  posts nvarchar(max) '$.posts' as json
+) as u
+cross apply openjson(u.posts) with (title nvarchar(200) '$.title') as p
+join users as owner on owner.email = u.email
+```
+
+</Dialect>
 </DialectTabs>
 
 ## Discriminated unions [#oneof]
@@ -1742,6 +2074,42 @@ with input as (
 insert into events (kind, payload)
 select e.value ->> 'kind', e.value
 from input, json_each(input.events) as e
+```
+
+
+```sql file="record_events.sql" dialect="sqlserver"
+with input as (
+  select @events::json('{
+    "type": "array",
+    "items": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": { "type": "string", "const": "click" },
+            "x": { "type": "integer" },
+            "y": { "type": "integer" }
+          },
+          "required": ["kind", "x", "y"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": { "type": "string", "const": "key" },
+            "code": { "type": "string" }
+          },
+          "required": ["kind", "code"]
+        }
+      ]
+    }
+  }') as events
+)
+insert into events (kind, payload)
+select e.kind, e.payload
+from input cross apply openjson(input.events) with (
+  kind varchar(10) '$.kind',
+  payload nvarchar(max) '$' as json
+) as e
 ```
 
 </InferenceCard>

@@ -58,6 +58,10 @@ async fn lint_all(target: &Target) -> i32 {
         eprintln!("reylo lint: ClickHouse isn't checked: its only index is the sort key, and reading a whole table is normal there");
         return 0;
     }
+    if target.dialect == "sqlserver" {
+        eprintln!("reylo lint: SQL Server isn't checked yet: its query plans aren't read");
+        return 0;
+    }
     let mut session = match target.open().await {
         Ok(session) => session,
         Err(message) => return fail(&message),

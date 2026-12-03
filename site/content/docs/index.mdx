@@ -140,6 +140,36 @@ CREATE TABLE events (
 ) ENGINE = MergeTree ORDER BY id;
 ```
 
+```sql file="schema.sql" tab="SQL Server" tab-group="dialect"
+create table users (
+  id int identity(1, 1) primary key,          -- at most one row per id
+  name nvarchar(100) not null,                -- name: string
+  email nvarchar(255) unique,                 -- email: string | null
+  role varchar(10) not null default 'member'  -- role: string
+    check (role in ('admin', 'member')),
+  tags nvarchar(max) not null default '[]'    -- tags: string, JSON text
+    check (isjson(tags) = 1),
+  created_at datetimeoffset(3)                -- created_at: string
+    not null default sysdatetimeoffset()
+);
+
+create table posts (
+  id int identity(1, 1) primary key,
+  user_id int not null references users (id),
+  title nvarchar(200) not null,
+  body nvarchar(max),
+  published_at datetimeoffset(3)
+);
+
+create table events (
+  id int identity(1, 1) primary key,
+  kind varchar(10) not null
+    check (kind in ('click', 'key')),
+  payload nvarchar(max) not null
+    check (isjson(payload) = 1)
+);
+```
+
 </PageSchema>
 
 If you have a query like this:
@@ -182,6 +212,10 @@ SELECT id, name, email FROM users WHERE id = {id:UInt32} LIMIT 1
 select id, name, email from users where id = :id::int
 ```
 
+```sql file="get_user.sql" dialect="sqlserver"
+select id, name, email from users where id = @id
+```
+
 </InferenceCard>
 
 Reylo gets type information about a query by sending it to a *live dev database* and getting back the database's own type descriptors. It then maps these to TypeScript types.
@@ -196,8 +230,8 @@ Reylo is the perfect option for the agent era:
 - 🌵 **DRY** — no redundant hand-written types
 - 🎯 **Checked against your database** — a misspelled column is a compile error
 - 🤖 **Agent-friendly** — DRY code is more maintainable for agents
-- 🧩 **Postgres, MySQL, SQLite and ClickHouse** — Neon, PlanetScale, Cloudflare D1, Turso and more
-- 🔌 **Your own driver** — `pg`, postgres.js, `mysql2`, `better-sqlite3`, `@clickhouse/client` and [more](/docs/typescript#run) in TypeScript<Rust>, sqlx in Rust</Rust>
+- 🧩 **Postgres, MySQL, SQLite, ClickHouse (preview), and SQL Server (preview)** — Neon, PlanetScale, Cloudflare D1, Turso, and more
+- 🔌 **Your own driver** — `pg`, postgres.js, `mysql2`, `better-sqlite3`, `@clickhouse/client`, `mssql`, and [more](/docs/typescript#run) in TypeScript<Rust>, sqlx in Rust</Rust>
 
 </div>
 

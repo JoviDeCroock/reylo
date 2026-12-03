@@ -348,7 +348,7 @@ impl Cache {
                 touch(&file);
                 Some(Shadow { db: Db::Sqlite(to), name: ":memory:".into() })
             }
-            Dialect::Mysql => None,
+            Dialect::Mysql | Dialect::Sqlserver => None,
         }
     }
 
@@ -380,7 +380,7 @@ impl Cache {
                 self.save_sqlite(&shadow, key);
                 Ok(shadow)
             }
-            Dialect::Mysql => Ok(shadow),
+            Dialect::Mysql | Dialect::Sqlserver => Ok(shadow),
         }
     }
 
@@ -417,7 +417,7 @@ impl Cache {
                 self.save_sqlite(&shadow, key);
                 Some(shadow)
             }
-            Dialect::Mysql => Some(shadow),
+            Dialect::Mysql | Dialect::Sqlserver => Some(shadow),
         }
     }
 
@@ -494,6 +494,10 @@ async fn server_state(server: &mut Server) -> Result<String, Error> {
             let users: Vec<String> = users.into_iter().map(|(u, h)| format!("{u}@{h}")).collect();
             Ok(format!("{v}\n\x1f{u}\n\x1f{who}\n\x1f{}\n\x1f{}\n\x1f{defaults:?}", globals.join("\n"), users.join("\n")))
         }
+        Server::Sqlserver { admin, collation, level, .. } => {
+            let rows = crate::db::sqlserver_state(admin).await?;
+            Ok(format!("{rows}\n\x1f{collation:?}\n\x1f{level:?}"))
+        }
         Server::Sqlite { libsql: true, .. } => {
             let mut db = crate::libsql_local::Local::memory()?;
             let options: Vec<String> = db.rows("pragma compile_options")?.iter().map(|r| r.first().unwrap_or_default().to_string()).collect();
@@ -554,6 +558,13 @@ pub(crate) async fn snapshot(db: &mut Db) -> Result<String, Error> {
             };
             out.push(format!("{users} {} {}", r.text("who"), r.text("db")));
             Ok(out.join("\n"))
+        }
+        Dialect::Sqlserver => {
+            // The session's SET options, its user and database, and the temporary tables it holds.
+            let rows = db
+                .rows("select concat_ws(' ', @@options, user_name(), db_name(), @@lock_timeout, @@textsize, (select count(*) from tempdb.sys.objects where name like N'#%' and object_id = object_id(N'tempdb..' + name))) as s")
+                .await?;
+            Ok(rows.first().map(|r| r.text("s").to_string()).unwrap_or_default())
         }
         Dialect::Sqlite => {
             // `foreign_keys` is set by every migration's run itself, before it and after it.
@@ -879,7 +890,7 @@ mod tests {
     }
 
     /// The digest of the catalog reader's code when `READER` was last set.
-    const READER_CODE: &str = "4b413d5a6801";
+    const READER_CODE: &str = "d8521bcd49fc";
 
     #[test]
     fn the_catalog_reader_keeps_its_version() {

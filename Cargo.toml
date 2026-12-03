@@ -1,5 +1,5 @@
 # One Cargo workspace over the engine (`engine/`: `reylo-engine-core`, what every database shares;
-# `reylo-engine-postgres`, `reylo-engine-sqlite`, `reylo-engine-mysql` and `reylo-engine-clickhouse`, one per
+# `reylo-engine-postgres`, `reylo-engine-sqlite`, `reylo-engine-mysql`, `reylo-engine-clickhouse` and `reylo-engine-sqlserver`, one per
 # database; `reylo-engine-build`, their build scripts' source hash; `reylo-engine`, what a Rust host
 # links, each database's engine with its client, and the program that connects it to its database
 # (`engine/native`); and `reylo-cli`, the `reylo` binary that serves them all, `engine/cli`), the Rust
@@ -8,7 +8,9 @@
 #
 # Every crate a Rust project builds from crates.io carries what it compiles, so none needs a step of
 # this repository's: `reylo-sql`, the parsers generated from Postgres's, SQLite's and TiDB's grammars
-# (`engine/syntax`, whose generated files are committed); and the SQLite amalgamation the prepare step patches into `engine/sqlite/.sqlite/`, which
+# (`engine/syntax`, whose generated files are committed); `reylo-tiberius`, SQL Server's client (tiberius
+# 0.13.0 with `engine/native/tiberius-0.13.0.patch`, which makes ring its TLS fallback, fetched and
+# patched into `engine/native/.patched/tiberius`); and the SQLite amalgamation the prepare step patches into `engine/sqlite/.sqlite/`, which
 # `reylo-engine-sqlite` packages. Run the prepare step once before any cargo command here.
 [workspace]
 resolver = "2"
@@ -23,6 +25,7 @@ members = [
   "engine/postgres",
   "engine/sqlite",
   "engine/mysql",
+  "engine/sqlserver",
   "engine/clickhouse",
   "oracle",
   "rust/reylo",
@@ -48,7 +51,7 @@ license = "MIT"
 repository = "https://github.com/reylosql/reylo"
 homepage = "https://reylo.dev"
 
-# The crates of this workspace, each by path and by the version crates.io knows it at. The two copies
+# The crates of this workspace, each by path and by the version crates.io knows it at. The three copies
 # of upstream crates keep their own versions, which change only with what they copy.
 [workspace.dependencies]
 reylo-engine-build = { path = "engine/build-support", version = "=0.10.0" }
@@ -57,12 +60,14 @@ reylo-engine-postgres = { path = "engine/postgres", version = "=0.10.0" }
 reylo-engine-sqlite = { path = "engine/sqlite", version = "=0.10.0" }
 reylo-engine-mysql = { path = "engine/mysql", version = "=0.10.0" }
 reylo-engine-clickhouse = { path = "engine/clickhouse", version = "=0.10.0" }
+reylo-engine-sqlserver = { path = "engine/sqlserver", version = "=0.10.0" }
 reylo-engine = { path = "engine/native", version = "=0.10.0", default-features = false }
 reylo-migrate = { path = "engine/migrate", version = "=0.10.0", default-features = false }
 reylo-macros = { path = "rust/reylo-macros", version = "=0.10.0" }
 reylo = { path = "rust/reylo", version = "=0.10.0", default-features = false }
 reylo-build = { path = "rust/reylo-build", version = "=0.10.0", default-features = false }
 syntax = { package = "reylo-sql", path = "engine/syntax", version = "=0.10.0" }
+tiberius = { package = "reylo-tiberius", path = "engine/native/.patched/tiberius", version = "=0.13.0", default-features = false }
 
 [profile.release]
 # 3 rather than "s": 7 µs less CPU on a 50-row read (71 against 78 with the other fixes), for a

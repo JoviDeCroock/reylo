@@ -46,6 +46,7 @@
 /docs/reylo/cli
 /docs/rust
 /docs/sqlite
+/docs/sqlserver
 /docs/supabase
 /docs/turso
 /docs/typedefs

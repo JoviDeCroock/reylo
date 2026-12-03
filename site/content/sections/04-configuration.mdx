@@ -45,6 +45,11 @@ DATABASE_URL=sqlite:./app.db
 DATABASE_URL=clickhouse+http://default@localhost:8123/app
 ```
 
+```sh title=".env" tab="SQL Server" tab-group="dialect"
+# or mssql://
+DATABASE_URL=sqlserver://sa:secret@localhost:1433/app?trustServerCertificate=true
+```
+
 Point it at a direct connection, not a pooler. A pooler in transaction mode, such as PgBouncer, can fail to describe a query.
 
 Reylo reads the connection from this URL alone, never from `PGHOST`, `PGPASSWORD` or the other PG variables. Interpolate variables from your environment to build it:
@@ -97,9 +102,10 @@ DATABASE_URL=mysql://…/app?ssl-mode=VERIFY_IDENTITY
 
 The defaults, and the other settings each reads:
 
-- With no setting, a Postgres connection is encrypted where the server offers it, and a MySQL connection isn't.
-- Postgres also reads libpq's `sslrootcert`, `sslcert`, `sslkey` and `channel_binding`, and node-postgres's `ssl=true`.
+- With no setting, a Postgres connection is encrypted where the server offers it, a SQL Server connection is encrypted, and a MySQL connection isn't.
+- Postgres also reads libpq's `sslrootcert`, `sslcert`, `sslkey`, and `channel_binding`, and node-postgres's `ssl=true`.
 - MySQL also reads mysql2's `ssl` JSON setting and Prisma's `sslaccept=strict`.
+- SQL Server reads `encrypt=false` (login encrypted only), `trustServerCertificate=true`, and [`authentication=`](/docs/sqlserver#entra-id) for Microsoft Entra ID.
 - A certificate is also checked against the certificates `NODE_EXTRA_CA_CERTS` names, as Node checks it.
 
 ## `env`
@@ -233,6 +239,8 @@ On Postgres, a table's, a trigger's or a routine's name starts with its schema, 
 | `publications` | ✓ | | |
 | `event_triggers` | ✓ | | |
 | `events` | | ✓ | |
+
+Setting `migrate.exclude` on SQL Server isn't supported while SQL Server is in preview.
 
 ## `migrate.strict_checks`
 

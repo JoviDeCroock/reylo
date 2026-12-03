@@ -5,10 +5,10 @@
 //! opens a connection. It replays an analysis, naming the statements it needs described and the
 //! catalog queries it needs run, and a host answers them ([`replay`]).
 //!
-//! Each database is behind a feature (`postgres`, `sqlite`, `mysql`, `clickhouse`), which brings
-//! its engine, the answers to its needs over its client (tokio-postgres, rusqlite, mysql_async, or
-//! ureq for ClickHouse's HTTP interface) with an `analyze` that runs a statement's whole replay on
-//! it ([`clients`]), and its program. A host that answers the
+//! Each database is behind a feature (`postgres`, `sqlite`, `mysql`, `clickhouse`, `sqlserver`),
+//! which brings its engine, the answers to its needs over its client (tokio-postgres, rusqlite,
+//! mysql_async, ureq for ClickHouse's HTTP interface, or tiberius) with an `analyze` that runs a
+//! statement's whole replay on it ([`clients`]), and its program. A host that answers the
 //! engine its own way implements [`Answerer`] or [`AsyncAnswerer`] and calls [`replay::run`] or
 //! [`replay::run_async`] (or, for a client that takes several requests at once,
 //! [`ConcurrentAnswerer`] and [`replay::run_concurrent`]) with its database's engine, from [`engines`]
@@ -55,12 +55,15 @@ pub mod engines {
     /// The MySQL engine: the server's prepare metadata, read with a parse of the statement.
     #[cfg(feature = "mysql")]
     pub use reylo_engine_mysql as mysql;
+    /// The SQL Server engine: the server's own describe, read with a parse of the statement.
+    #[cfg(feature = "sqlserver")]
+    pub use reylo_engine_sqlserver as sqlserver;
     /// The ClickHouse engine: the server's own describe of a statement, and its query tree.
     #[cfg(feature = "clickhouse")]
     pub use reylo_engine_clickhouse as clickhouse;
 }
 
-#[cfg(any(feature = "postgres", feature = "sqlite", feature = "mysql", feature = "clickhouse"))]
+#[cfg(any(feature = "postgres", feature = "sqlite", feature = "mysql", feature = "clickhouse", feature = "sqlserver"))]
 pub mod clients;
 
 pub mod server_errors;
@@ -130,7 +133,7 @@ use serde_json::{json, Value};
 use std::future::Future;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-/// The hash of the sources that connect to Postgres and MySQL and read their answers (`build.rs`),
+/// The hash of the sources that connect to Postgres, MySQL and SQL Server and read their answers (`build.rs`),
 /// which the migrations' cache keys its replays by.
 #[doc(hidden)]
 pub const SOURCE_HASH: &str = env!("REYLO_ENGINE_HASH");
@@ -143,7 +146,7 @@ const OWN_HASH: u64 = reylo_engine_core::fingerprint::parse_hex(env!("REYLO_ENGI
 /// What names a database's analyses in `reylo/.cache/`, beside the statement and the schema: its
 /// engine's fingerprint, this crate's sources, and `more` (on SQLite, the functions of the SQLite
 /// the host reads the file with), as 16 hex digits.
-#[cfg_attr(not(any(feature = "postgres", feature = "sqlite", feature = "mysql", feature = "clickhouse")), allow(dead_code))]
+#[cfg_attr(not(any(feature = "postgres", feature = "sqlite", feature = "mysql", feature = "clickhouse", feature = "sqlserver")), allow(dead_code))]
 fn cache_fingerprint(engine: &str, more: &[u64]) -> String {
     let mut parts = vec![reylo_engine_core::fingerprint::parse_hex(engine), OWN_HASH];
     parts.extend_from_slice(more);
@@ -165,20 +168,20 @@ pub struct Schema {
 
 impl Schema {
     /// The schema of a fingerprint query's rows, as 16 hex digits of FNV-1a over their JSON.
-    #[cfg_attr(not(any(feature = "postgres", feature = "sqlite", feature = "mysql", feature = "clickhouse")), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "postgres", feature = "sqlite", feature = "mysql", feature = "clickhouse", feature = "sqlserver")), allow(dead_code))]
     fn of(rows: &[Vec<Value>], stamp: Option<i64>) -> Schema {
         Schema { fingerprint: format!("{:016x}", fnv(serde_json::to_string(rows).unwrap_or_default().as_bytes())), stamp }
     }
 
     /// A program's answer to `schema`.
-    #[cfg_attr(not(any(feature = "postgres", feature = "sqlite", feature = "mysql", feature = "clickhouse")), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "postgres", feature = "sqlite", feature = "mysql", feature = "clickhouse", feature = "sqlserver")), allow(dead_code))]
     fn answer(&self) -> Value {
         json!({ "status": "schema", "fingerprint": self.fingerprint, "stamp": self.stamp })
     }
 }
 
 /// FNV-1a, 64-bit.
-#[cfg_attr(not(any(feature = "postgres", feature = "sqlite", feature = "mysql", feature = "clickhouse")), allow(dead_code))]
+#[cfg_attr(not(any(feature = "postgres", feature = "sqlite", feature = "mysql", feature = "clickhouse", feature = "sqlserver")), allow(dead_code))]
 fn fnv(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf29ce484222325, |hash, b| (hash ^ u64::from(*b)).wrapping_mul(0x100000001b3))
 }
@@ -205,6 +208,10 @@ pub mod postgres;
 pub mod dsql;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
+#[cfg(feature = "sqlserver")]
+pub mod entra;
+#[cfg(feature = "sqlserver")]
+pub mod sqlserver;
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 mod tls;
 
@@ -227,7 +234,7 @@ pub enum Failure {
 
 impl Failure {
     /// The failure a program's answer reports.
-    #[cfg_attr(not(any(feature = "postgres", feature = "mysql", feature = "clickhouse")), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "postgres", feature = "mysql", feature = "clickhouse", feature = "sqlserver")), allow(dead_code))]
     fn of(answer: &Value) -> Failure {
         let message = answer["message"].as_str().unwrap_or_default().to_string();
         match answer["status"].as_str() {
@@ -324,7 +331,7 @@ fn core_answer<P: Program>(program: &P, request: &Value, line: &str) -> String {
 }
 
 /// A URL parameter's value, percent-decoded.
-#[cfg(any(feature = "postgres", feature = "mysql"))]
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlserver"))]
 pub(crate) fn decode(value: &str) -> String {
     let bytes = value.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());

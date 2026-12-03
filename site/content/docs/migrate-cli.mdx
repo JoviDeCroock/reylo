@@ -223,7 +223,7 @@ When nothing changed since its last run, it skips the shadow databases.
 
 ### `deploy`
 
-Runs the lock's pending migrations, each in one transaction with its history row. On MySQL, a schema change commits on its own, so each migration holds one change. A statement in MySQL's executable comments, such as `/*!50001 … */`, runs as written. It's checked both with and without each comment's text.
+Runs the lock's pending migrations, each in one transaction with its history row (including `GO`-separated batches on SQL Server). On MySQL, a schema change commits on its own, so each migration holds one change. A statement in MySQL's executable comments, such as `/*!50001 … */`, runs as written. It's checked both with and without each comment's text.
 
 ```terminal
 $ reylo migrate deploy
@@ -685,6 +685,7 @@ Each database makes them its own way:
 - **Aurora DSQL:** each a cluster of its own, made in your cluster's region and deleted when the command ends ([Aurora DSQL](/docs/aurora-dsql#shadow-clusters)).
 - **MySQL:** on your database's server, with `create database`, so your user needs the `CREATE` privilege on every database. PlanetScale refuses `create database`, so point `shadow_url` at a plain MySQL 8.4 server.
 - **SQLite:** in memory, with nothing to grant. [Turso Cloud](/docs/turso#migrations) and projects using libSQL-only SQL run shadows on libSQL's engine. Local files using Turso's own engine SQL (such as a `using fts` index) run shadows through the project's `@tursodatabase/database`.
+- **SQL Server (preview):** on your database's server, with `create database`, so your login needs the `CREATE ANY DATABASE` permission, which the `dbcreator` role holds.
 
 Every command refuses a migration that would reach past its shadow, `deploy` and `status` included. A `schema.sql` that would is refused by `status` and by every command that loads it into a shadow. That's one with a statement that:
 

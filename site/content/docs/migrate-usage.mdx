@@ -81,7 +81,7 @@ $ reylo migrate deploy
 $ reylo migrate status
 ```
 
-Run the deploy before your new code goes live. On Postgres and MySQL, two deploys at once take turns. So each instance of your app can instead run [`migrate()`](#api) as it starts. On a rollback, an older release warns and runs nothing instead of failing to start. Queries that read what newer migrations changed fail when they run.
+Run the deploy before your new code goes live. On Postgres, MySQL, and SQL Server, two deploys at once take turns. So each instance of your app can instead run [`migrate()`](#api) as it starts. On a rollback, an older release warns and runs nothing instead of failing to start. Queries that read what newer migrations changed fail when they run.
 
 Your old code keeps serving while the deploy runs, and after one that fails. So drop a column only once no running code reads it.
 
@@ -162,15 +162,15 @@ drop schema if exists drizzle;
 
 Declare your schema in plain SQL, as you would on the database. Reylo Migrate compares and migrates:
 
-- Tables, columns, constraints and indexes
-- Generated columns, and identity columns (Postgres)
-- Enums (Postgres and MySQL), domains, composite and range types (Postgres)
+- Tables, columns, constraints, and indexes
+- Generated or computed columns, and identity columns (Postgres and SQL Server)
+- Enums (Postgres and MySQL), domains, composite, and range types (Postgres)
 - Views, and materialized views (Postgres)
-- Triggers, functions and procedures (Postgres and MySQL), and events (MySQL)
+- Triggers, functions, and procedures (Postgres, MySQL, and SQL Server), and events (MySQL)
 - Partitions (Postgres and MySQL)
-- Row level security policies, sequences, extensions and schemas (Postgres)
+- Row level security policies, sequences, extensions, and schemas (Postgres; schemas and sequences on SQL Server)
 - Grants and comments (Postgres and MySQL), and default privileges (Postgres)
-- `STRICT` and `WITHOUT ROWID` tables (SQLite)
+- `STRICT` and `WITHOUT ROWID` tables (SQLite), and system-versioned tables (SQL Server)
 
 #### Enums and domains
 
@@ -875,9 +875,9 @@ const db = await connect("app.db");
 await migrate(db);
 ```
 
-It's the same deploy the command line runs, built to WebAssembly for Node, Bun and Deno. On Postgres and MySQL a run holds a session, so connect directly, never through a transaction pooler. On Postgres, Neon's `-pooler` hosts and Supabase's port 6543 are refused.
+It's the same deploy the command line runs, built to WebAssembly for Node, Bun, and Deno, supporting Postgres, MySQL, and SQLite clients. On Postgres and MySQL a run holds a session, so connect directly, never through a transaction pooler. On Postgres, Neon's `-pooler` hosts and Supabase's port 6543 are refused.
 
-Reylo's Vite, Rollup, Rolldown and esbuild plugins bundle your migrations when you pass a connection to `migrate`. Next.js's `withReylo` does too, along with `rule()` from `reylo/webpack` on webpack and Rspack. Calling `migrate()` or `migrate({ url })` always reads `reylo/` or [`dir`](/docs/configuration#dir) at run time. So do unbundled setups and configs that keep `reylo` external: ship that directory and start from the project root. This applies to Postgres, MySQL and SQLite alike.
+Reylo's Vite, Rollup, Rolldown, and esbuild plugins bundle your migrations when you pass a connection to `migrate`. Next.js's `withReylo` does too, along with `rule()` from `reylo/webpack` on webpack and Rspack. Calling `migrate()` or `migrate({ url })` always reads `reylo/` or [`dir`](/docs/configuration#dir) at run time. So do unbundled setups and configs that keep `reylo` external: ship that directory and start from the project root. This applies to Postgres, MySQL, SQLite, and SQL Server (in preview) alike.
 
 Calling `migrate()` or `migrate({ url })` runs the `reylo` CLI, so keep `reylo` and its `@reylosql/engine-<platform>` package installed beside your bundle. Set `REYLO_CONFIG` or `REYLO_ENGINE_PATH` to locate the project file or `reylo` executable elsewhere:
 

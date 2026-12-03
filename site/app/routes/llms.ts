@@ -41,7 +41,7 @@ export async function loader() {
   const indexLines: string[] = [
     '# Reylo',
     '',
-    '> Reylo is a type inference engine for SQL and a SQL-first schema migration tool for Postgres, MySQL, SQLite and ClickHouse. Each page below is also available individually as Markdown (send `Accept: text/markdown` to any page URL, or fetch its `.md` URL directly).',
+    '> Reylo is a type inference engine for SQL and a SQL-first schema migration tool for Postgres, MySQL, SQLite, ClickHouse (preview), and SQL Server (preview). Each page below is also available individually as Markdown (send `Accept: text/markdown` to any page URL, or fetch its `.md` URL directly).',
     '',
   ];
   for (const group of pageGroups) {

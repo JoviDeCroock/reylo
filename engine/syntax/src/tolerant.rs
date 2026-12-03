@@ -130,8 +130,10 @@ fn string(z: &[u8], at: usize, prefix: usize, close: u8, backslash: bool, kind: 
     }
 }
 
-fn line_comment(z: &[u8], at: usize) -> (usize, u16) {
-    (z[at..].iter().position(|c| *c == b'\n').unwrap_or(z.len() - at), SPACE)
+/// A line comment, to its line's end: a line feed, or on SQL Server a carriage return too, as its
+/// parser ends one (`Rules::line_comment_end` in reylo-engine-core reads it the same way).
+fn line_comment(z: &[u8], at: usize, carriage_return: bool) -> (usize, u16) {
+    (z[at..].iter().position(|c| *c == b'\n' || (carriage_return && *c == b'\r')).unwrap_or(z.len() - at), SPACE)
 }
 
 fn block_comment(z: &[u8], at: usize, nested: bool) -> (usize, u16) {
@@ -324,9 +326,9 @@ fn token<'z>(flavor: Flavor, z: &'z [u8], at: usize, ahead: &mut Ahead<'z>) -> (
     }
     match flavor {
         Flavor::ClickHouse => match c {
-            b'-' if next == b'-' => line_comment(z, at),
-            b'#' if next == b'!' || next == b' ' => line_comment(z, at),
-            b'/' if next == b'/' => line_comment(z, at),
+            b'-' if next == b'-' => line_comment(z, at, false),
+            b'#' if next == b'!' || next == b' ' => line_comment(z, at, false),
+            b'/' if next == b'/' => line_comment(z, at, false),
             // A ClickHouse block comment nests, as its lexer reads one.
             b'/' if next == b'*' => block_comment(z, at, true),
             0xe2 if typographic(z, at).is_some() => typographic(z, at).unwrap_or((1, ILLEGAL)),
@@ -342,7 +344,7 @@ fn token<'z>(flavor: Flavor, z: &'z [u8], at: usize, ahead: &mut Ahead<'z>) -> (
             _ => operator(z, at, flavor),
         },
         Flavor::SqlServer => match c {
-            b'-' if next == b'-' => line_comment(z, at),
+            b'-' if next == b'-' => line_comment(z, at, true),
             b'/' if next == b'*' => block_comment(z, at, true),
             b'\'' => string(z, at, 0, b'\'', false, STRING),
             b'"' => string(z, at, 0, b'"', false, QUOTED),
@@ -648,6 +650,8 @@ mod tests {
         assert_eq!(statements(Flavor::SqlServer, "begin tran; select 1; commit"), 3);
         assert_eq!(statements(Flavor::SqlServer, "select 1\nGO\nselect 2\ngo 5\nselect 3"), 3);
         assert_eq!(statements(Flavor::SqlServer, "select 1\nGO -- next batch\nselect 2"), 2);
+        // A carriage return ends a comment on SQL Server, which runs what follows it.
+        assert_eq!(statements(Flavor::SqlServer, "select 1 -- one\r; select 2"), 2);
         assert_eq!(statements(Flavor::ClickHouse, "select $x$;$x$; select {a:Array(UInt8)}"), 2);
     }
 

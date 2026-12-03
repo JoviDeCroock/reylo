@@ -74,6 +74,10 @@ pub enum Db {
     Mysql(mysql_async::Conn),
     #[cfg(feature = "cli")]
     Sqlite(rusqlite::Connection),
+    #[cfg(feature = "cli")]
+    // Boxed, as tiberius's client is larger than every other connection, and every future of a run
+    // holds a `Db`.
+    Sqlserver(Box<reylo_engine::sqlserver::Conn>),
     /// A libSQL server's database, Turso Cloud's among them, over HTTP.
     #[cfg(feature = "cli")]
     Libsql(crate::libsql::Remote),
@@ -84,6 +88,63 @@ pub enum Db {
     /// A database the host holds the connection to, as a Rust app's own pool through
     /// `reylo::migrate!()`.
     Host(Box<dyn Session>),
+}
+
+#[cfg(feature = "cli")]
+pub(crate) fn sqlserver_error(e: tiberius::error::Error) -> Error {
+    match e {
+        tiberius::error::Error::Server(t) => Error { message: t.message().to_string(), code: Some(t.code().to_string()), fields: None },
+        other => Error::new(other.to_string()),
+    }
+}
+
+/// A SQL Server value as text: a `bit` as `1` or `0`, a number in its decimal digits, binary data in
+/// hexadecimal, and a date or a time as tiberius prints it.
+#[cfg(feature = "cli")]
+fn sqlserver_text(value: &tiberius::ColumnData<'_>) -> Option<String> {
+    use tiberius::ColumnData::*;
+    match value {
+        U8(v) => v.map(|v| v.to_string()),
+        I16(v) => v.map(|v| v.to_string()),
+        I32(v) => v.map(|v| v.to_string()),
+        I64(v) => v.map(|v| v.to_string()),
+        F32(v) => v.map(|v| v.to_string()),
+        F64(v) => v.map(|v| v.to_string()),
+        Bit(v) => v.map(|v| if v { "1".into() } else { "0".into() }),
+        String(v) => v.as_deref().map(str::to_string),
+        Guid(v) => v.map(|v| v.to_string()),
+        Binary(v) => v.as_deref().map(|b| b.iter().map(|byte| format!("{byte:02x}")).collect()),
+        Numeric(v) => v.map(|v| v.to_string()),
+        Xml(v) => v.as_deref().map(|x| x.to_string()),
+        other => Some(format!("{other:?}")),
+    }
+}
+
+/// The rows of every result set of a SQL Server batch, every value as text.
+#[cfg(feature = "cli")]
+async fn sqlserver_rows(client: &mut reylo_engine::sqlserver::Conn, sql: &str) -> Result<Vec<Row>, Error> {
+    let results = client.simple_query(sql).await.map_err(sqlserver_error)?.into_results().await.map_err(sqlserver_error)?;
+    Ok(results
+        .into_iter()
+        .flatten()
+        .map(|row| {
+            let columns = row.columns().iter().map(|c| c.name().to_string()).collect();
+            let values = row.into_iter().map(|v| sqlserver_text(&v)).collect();
+            Row { columns, values }
+        })
+        .collect())
+}
+
+/// A connection to the SQL Server database a URL names, as the engine opens one.
+#[cfg(feature = "cli")]
+pub(crate) async fn open_sqlserver(url: &str) -> Result<reylo_engine::sqlserver::Conn, Error> {
+    reylo_engine::sqlserver::open(url).await.map(|(client, _)| client).map_err(|failure| Error::new(failure.to_string()))
+}
+
+/// A SQL Server name in brackets, `]` doubled.
+#[cfg(feature = "cli")]
+pub(crate) fn bracket(name: &str) -> String {
+    format!("[{}]", name.replace(']', "]]"))
 }
 
 /// What a hosted run changes on the host's connection that the app's queries on it after the run must
@@ -99,7 +160,8 @@ pub enum Kept {
 
 pub async fn keep_session(db: &mut Db) -> Result<Kept, Error> {
     match db.dialect() {
-        Dialect::Postgres => Ok(Kept::Nothing),
+        // A SQL Server run's session is its own: no host's connection is one.
+        Dialect::Postgres | Dialect::Sqlserver => Ok(Kept::Nothing),
         Dialect::Mysql => {
             // The lock wait too, which the run limits for each migration and sets back to the server's.
             let rows = db.rows("select @@session.sql_mode as mode, @@session.time_zone as zone, if(@@session.sql_quote_show_create, 'ON', 'OFF') as quote, @@session.lock_wait_timeout as wait").await?;
@@ -235,7 +297,7 @@ pub(crate) fn breach(e: &Error, d: Dialect) -> Option<Breach> {
             Some(Breach { kind, name, table, column: f.column.clone(), rows: None })
         }
         Dialect::Mysql => mysql_breach(e.code.as_deref()?.parse().ok()?, &e.message),
-        Dialect::Sqlite => None,
+        Dialect::Sqlite | Dialect::Sqlserver => None,
     }
 }
 
@@ -659,6 +721,7 @@ impl Db {
                 }
                 Ok(Db::Sqlite(rusqlite::Connection::open(path).map_err(sqlite_error)?))
             }
+            Dialect::Sqlserver => Ok(Db::Sqlserver(Box::new(open_sqlserver(url).await?))),
         }
     }
 
@@ -747,6 +810,8 @@ impl Db {
             Db::Mysql(_) => Dialect::Mysql,
             #[cfg(feature = "cli")]
             Db::Sqlite(_) | Db::Libsql(_) | Db::LibsqlLocal(_) => Dialect::Sqlite,
+            #[cfg(feature = "cli")]
+            Db::Sqlserver(_) => Dialect::Sqlserver,
             Db::Host(session) => session.dialect(),
         }
     }
@@ -792,6 +857,8 @@ impl Db {
                 Ok(rows.into_iter().map(|values| Row { columns: columns.clone(), values }).collect())
             }
             #[cfg(feature = "cli")]
+            Db::Sqlserver(client) => sqlserver_rows(client, sql).await,
+            #[cfg(feature = "cli")]
             Db::Libsql(remote) => remote.rows(sql),
             #[cfg(feature = "cli")]
             Db::LibsqlLocal(local) => local.rows(sql),
@@ -832,6 +899,8 @@ impl Db {
             #[cfg(feature = "cli")]
             Db::Sqlite(conn) => conn.execute_batch(sql).map_err(sqlite_error),
             #[cfg(feature = "cli")]
+            Db::Sqlserver(client) => sqlserver_rows(client, sql).await.map(|_| ()),
+            #[cfg(feature = "cli")]
             Db::Libsql(remote) => remote.exec(sql),
             #[cfg(feature = "cli")]
             Db::LibsqlLocal(local) => local.exec(sql),
@@ -839,8 +908,17 @@ impl Db {
     }
 
     /// Runs a script of statements: on MySQL one at a time, since a server that takes several in
-    /// one query reads them as one batch; elsewhere as written.
+    /// one query reads them as one batch; on SQL Server one batch at a time, as its `GO` lines part
+    /// them, and as many times as a `GO` line's count says; elsewhere as written.
     pub async fn script(&mut self, sql: &str) -> Result<(), Error> {
+        if self.dialect() == Dialect::Sqlserver {
+            for (batch, count) in crate::sql::batch_runs(sql) {
+                for _ in 0..count {
+                    self.exec(&batch).await?;
+                }
+            }
+            return Ok(());
+        }
         // Aurora DSQL runs no two DDL statements in one transaction, which a script sent whole is.
         #[cfg(feature = "cli")]
         if self.is_dsql() {
@@ -1005,6 +1083,23 @@ impl Db {
                     tables.push(local.query(&statement, keep)?);
                 }
             }
+            // Batch by batch, as its `GO` lines part them, each batch's result sets in order; a set
+            // with no row says nothing of its columns, and is left out.
+            Db::Sqlserver(client) => {
+                for (batch, count) in crate::sql::batch_runs(sql) {
+                    for _ in 0..count {
+                        let sets = client.simple_query(batch.as_str()).await.map_err(sqlserver_error)?.into_results().await.map_err(sqlserver_error)?;
+                        for set in sets {
+                            let Some(first) = set.first() else { continue };
+                            let mut table = Table::new(first.columns().iter().map(|c| c.name().to_string()).collect());
+                            for row in set {
+                                table.add(keep, || row.into_iter().map(|v| sqlserver_text(&v)).collect());
+                            }
+                            tables.push(table);
+                        }
+                    }
+                }
+            }
             Db::Host(_) => {}
         }
         tables.retain(|t| !t.columns.is_empty());
@@ -1012,8 +1107,8 @@ impl Db {
     }
 
     /// Runs a script as [`Db::script`] does, telling a statement that gave up waiting for a lock
-    /// (Postgres's `lock_timeout`, MySQL's `lock_wait_timeout`) from any other failure: it changed
-    /// nothing, so the file can run again ([`failed`]).
+    /// (Postgres's `lock_timeout`, MySQL's `lock_wait_timeout`, SQL Server's `lock_timeout`) from any
+    /// other failure: it changed nothing, so the file can run again ([`failed`]).
     pub(crate) async fn script_or_wait(&mut self, sql: &str) -> Result<(), Ran> {
         match self {
             #[cfg(feature = "cli")]
@@ -1070,6 +1165,21 @@ impl Db {
                 }
                 Ok(())
             }
+            #[cfg(feature = "cli")]
+            Db::Sqlserver(client) => {
+                for (batch, count) in crate::sql::batch_runs(sql) {
+                    for _ in 0..count {
+                        let ran = async { client.simple_query(batch.as_str()).await?.into_results().await };
+                        if let Err(e) = ran.await {
+                            // 1222: a lock waited past `lock_timeout`.
+                            let waited = matches!(&e, tiberius::error::Error::Server(t) if t.code() == 1222);
+                            let e = sqlserver_error(e);
+                            return Err(if waited { Ran::Waited(e) } else { Ran::Failed(e) });
+                        }
+                    }
+                }
+                Ok(())
+            }
             // The host gives its error's code and fields as the command line's clients do.
             Db::Host(_) => {
                 let d = self.dialect();
@@ -1123,6 +1233,11 @@ impl Db {
             #[cfg(feature = "cli")]
             Db::Sqlite(conn) => conn.execute(sql, rusqlite::params_from_iter(params.iter())).map(|_| ()).map_err(sqlite_error),
             #[cfg(feature = "cli")]
+            Db::Sqlserver(client) => {
+                let params: Vec<&dyn tiberius::ToSql> = params.iter().map(|p| p as &dyn tiberius::ToSql).collect();
+                client.execute(sql, &params).await.map(|_| ()).map_err(sqlserver_error)
+            }
+            #[cfg(feature = "cli")]
             Db::Libsql(remote) => remote.exec_with(sql, params),
             #[cfg(feature = "cli")]
             Db::LibsqlLocal(local) => local.exec_with(sql, params),
@@ -1135,6 +1250,9 @@ impl Db {
             Db::Mysql(conn) => {
                 let _ = conn.disconnect().await;
             }
+            Db::Sqlserver(client) => {
+                let _ = client.close().await;
+            }
             Db::Libsql(remote) => remote.close(),
             _ => {}
         }
@@ -1144,6 +1262,7 @@ impl Db {
     pub fn param(&self, n: usize) -> String {
         match self.dialect() {
             Dialect::Postgres => format!("${n}"),
+            Dialect::Sqlserver => format!("@P{n}"),
             _ => "?".into(),
         }
     }
@@ -1259,11 +1378,13 @@ pub fn with_database(url: &str, name: &str) -> String {
         Some(at) => &tail[at..],
         None => "",
     };
-    // A `dbname` setting names the database over the path, as libpq and tokio-postgres read it: it
-    // would send a shadow's session to the target's own database. They read a Postgres URL's query
-    // to its end, a `#` included, so a `dbname` after one counts too.
+    // A setting that names the database over the path would send a shadow's session to the target's
+    // own database: libpq's and tokio-postgres's `dbname`, and SQL Server's `database`, in any case.
+    // libpq reads a Postgres URL's query to its end, a `#` included, so a `dbname` after one counts too.
     let (query, fragment) = if crate::postgres_scheme(url) { (query, "") } else { query.split_at(query.find('#').unwrap_or(query.len())) };
-    let kept: Vec<&str> = query.strip_prefix('?').unwrap_or(query).split('&').filter(|pair| !pair.is_empty() && crate::percent_decode(pair.split('=').next().unwrap_or_default()) != "dbname").collect();
+    let sqlserver = matches!(crate::Dialect::of_url(url), Ok(crate::Dialect::Sqlserver));
+    let names_the_database = |key: &str| key == "dbname" || (sqlserver && key.eq_ignore_ascii_case("database"));
+    let kept: Vec<&str> = query.strip_prefix('?').unwrap_or(query).split('&').filter(|pair| !pair.is_empty() && !names_the_database(&crate::percent_decode(pair.split('=').next().unwrap_or_default()))).collect();
     let query = if kept.is_empty() { String::new() } else { format!("?{}", kept.join("&")) };
     format!("{}://{authority}/{name}{query}{fragment}", &url[..scheme_end])
 }
@@ -1914,6 +2035,57 @@ pub enum Server {
     /// target's region and deleted once it ends, since a DSQL cluster holds one database and makes
     /// no other. `user` is the role each connects as, signed for as the target's is.
     Dsql { plane: crate::dsql::ControlPlane, user: String },
+    Sqlserver {
+        /// A connection to `master`, which creates and drops the shadows and holds each one's lock.
+        admin: Box<reylo_engine::sqlserver::Conn>,
+        url: String,
+        /// The target database's collation, which every column created without its own takes.
+        collation: Option<String>,
+        /// The target database's compatibility level, which decides which functions and syntax a
+        /// migration may use, and how some of it behaves.
+        level: Option<String>,
+    },
+}
+
+/// Everything about a SQL Server a replay's outcome turns on, beside its steps: its version and
+/// collation, the login the shadows are made as, and the server's principals a grant may name.
+#[cfg(feature = "cli")]
+pub(crate) async fn sqlserver_state(admin: &mut reylo_engine::sqlserver::Conn) -> Result<String, Error> {
+    let rows = sqlserver_rows(
+        admin,
+        "select concat_ws(char(10), @@version, cast(serverproperty('Collation') as nvarchar(128)), suser_sname(),
+          (select string_agg(cast(name as nvarchar(max)), N',') within group (order by name) from sys.server_principals where type in ('S', 'U', 'G', 'R'))) as s",
+    )
+    .await?;
+    Ok(rows.first().map(|r| r.text("s").to_string()).unwrap_or_default())
+}
+
+/// Takes the application lock `name` for the session, at once: whether it was granted.
+#[cfg(feature = "cli")]
+async fn sqlserver_lock(admin: &mut reylo_engine::sqlserver::Conn, name: &str) -> Result<bool, Error> {
+    let rows = sqlserver_rows(admin, &format!("declare @r int; exec @r = sp_getapplock @Resource = N'{name}', @LockMode = 'Exclusive', @LockOwner = 'Session', @LockTimeout = 0; select @r as r")).await?;
+    Ok(rows.first().and_then(|r| r.text("r").parse::<i64>().ok()).is_some_and(|r| r >= 0))
+}
+
+#[cfg(feature = "cli")]
+async fn sqlserver_unlock(admin: &mut reylo_engine::sqlserver::Conn, name: &str) {
+    let _ = sqlserver_rows(admin, &format!("exec sp_releaseapplock @Resource = N'{name}', @LockOwner = 'Session'")).await;
+}
+
+/// Drops a SQL Server database where it stands, its other sessions ended first in the same batch, so
+/// that none takes its one session between the two. Azure SQL Database (edition 5) has no single-user
+/// mode, and runs a `drop database` only as a batch of its own.
+#[cfg(feature = "cli")]
+async fn sqlserver_drop(admin: &mut reylo_engine::sqlserver::Conn, name: &str) -> Result<(), Error> {
+    let db = bracket(name);
+    let literal = name.replace('\'', "''");
+    let rows = sqlserver_rows(admin, &format!("select count(*) as n, cast(serverproperty('EngineEdition') as int) as e from sys.databases where name = N'{literal}'")).await?;
+    let (stands, azure) = rows.first().map_or((false, false), |r| (r.text("n") == "1", r.text("e") == "5"));
+    if !stands {
+        return Ok(());
+    }
+    let sql = if azure { format!("drop database {db}") } else { format!("alter database {db} set single_user with rollback immediate; drop database {db};") };
+    sqlserver_rows(admin, &sql).await.map(|_| ())
 }
 
 #[cfg(feature = "cli")]
@@ -2090,6 +2262,12 @@ impl Server {
                 Ok(Server::Mysql { admin, url: server_url.to_string(), defaults })
             }
             Dialect::Sqlite => Ok(Server::Sqlite { libsql: target.is_libsql(), turso: target.turso() }),
+            Dialect::Sqlserver => {
+                let admin = Box::new(open_sqlserver(&with_database(server_url, "master")).await?);
+                let row = target.rows("select cast(collation_name as nvarchar(128)) as c, cast(compatibility_level as nvarchar(8)) as l from sys.databases where name = db_name()").await?.into_iter().next();
+                let read = |key: &str| row.as_ref().and_then(|r| r.get(key).map(String::from));
+                Ok(Server::Sqlserver { admin, url: server_url.to_string(), collation: read("c"), level: read("l") })
+            }
         }
     }
 
@@ -2098,6 +2276,7 @@ impl Server {
             Server::Postgres { .. } | Server::Dsql { .. } => Dialect::Postgres,
             Server::Mysql { .. } => Dialect::Mysql,
             Server::Sqlite { .. } => Dialect::Sqlite,
+            Server::Sqlserver { .. } => Dialect::Sqlserver,
         }
     }
 
@@ -2145,6 +2324,49 @@ impl Server {
             }
             Server::Sqlite { libsql: true, .. } => Ok(Shadow { db: Db::LibsqlLocal(crate::libsql_local::Local::memory()?), name: ":memory:".into() }),
             Server::Sqlite { libsql: false, .. } => Ok(Shadow { db: Db::Sqlite(rusqlite::Connection::open_in_memory().map_err(sqlite_error)?), name: ":memory:".into() }),
+            Server::Sqlserver { admin, url, collation, level } => {
+                let name = random_name();
+                if !sqlserver_lock(admin, &name).await? {
+                    return Err(Error::new(format!("cannot lock the shadow {name}")));
+                }
+                // A collation's name is a word, which the server reads unquoted alone.
+                let collate = collation.as_deref().filter(|c| c.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_')).map(|c| format!(" collate {c}")).unwrap_or_default();
+                // Azure SQL Database runs a `create database` only as a batch of its own.
+                let made = match admin.simple_query(format!("create database {}{collate}", bracket(&name))).await {
+                    Ok(stream) => stream.into_results().await.map(drop),
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = made {
+                    sqlserver_unlock(admin, &name).await;
+                    // 262, CREATE DATABASE permission denied: the login lacks CREATE ANY DATABASE, which `dbcreator` holds.
+                    let refused = matches!(&e, tiberius::error::Error::Server(t) if t.code() == 262);
+                    return Err(if refused { cannot_create(sqlserver_error(e), false) } else { sqlserver_error(e) });
+                }
+                // The shadow's own session, in the database it made (one the URL sent elsewhere would
+                // run the replay there), at the target's compatibility level, a number, which every
+                // server takes for the database a session is in.
+                let level = level.as_deref().filter(|l| !l.is_empty() && l.chars().all(|ch| ch.is_ascii_digit()));
+                let opened = async {
+                    let mut db = Db::Sqlserver(Box::new(open_sqlserver(&with_database(url, &name)).await?));
+                    let opened = db.rows("select db_name() as d").await?.first().and_then(|r| r.get("d").map(String::from));
+                    if opened.as_deref() != Some(name.as_str()) {
+                        return Err(Error::new(format!("the shadow {name} opened in the database {}: the database URL names another database than its path does", opened.unwrap_or_default())));
+                    }
+                    if let Some(level) = level {
+                        db.exec(&format!("alter database current set compatibility_level = {level}")).await?;
+                    }
+                    Ok(db)
+                }
+                .await;
+                match opened {
+                    Ok(db) => Ok(Shadow { db, name }),
+                    Err(e) => {
+                        let _ = sqlserver_drop(admin, &name).await;
+                        sqlserver_unlock(admin, &name).await;
+                        Err(e)
+                    }
+                }
+            }
             Server::Dsql { plane, user } => {
                 let (id, endpoint) = plane.create().await?;
                 match crate::db::open_postgres(&format!("postgres://{}@{endpoint}/postgres", literal_user(user))).await {
@@ -2298,7 +2520,7 @@ impl Server {
     /// server, and on SQLite, whose shadows are in memory, a copy written to `file`.
     pub(crate) async fn url_of(&self, shadow: &mut Shadow, file: &Path) -> Result<String, Error> {
         match self {
-            Server::Postgres { url, .. } | Server::Mysql { url, .. } => Ok(with_database(url, &shadow.name)),
+            Server::Postgres { url, .. } | Server::Mysql { url, .. } | Server::Sqlserver { url, .. } => Ok(with_database(url, &shadow.name)),
             Server::Dsql { plane, user, .. } => Ok(format!("postgres://{}@{}.dsql.{}.on.aws/postgres", literal_user(user), shadow.name, plane.region())),
             // Copied as the replay cache copies a SQLite shadow, page by page.
             Server::Sqlite { .. } => {
@@ -2327,6 +2549,9 @@ impl Server {
             Server::Mysql { admin, .. } => {
                 let _ = admin.query_drop("select 1").await;
             }
+            Server::Sqlserver { admin, .. } => {
+                let _ = sqlserver_rows(admin, "select 1").await;
+            }
             Server::Sqlite { .. } | Server::Dsql { .. } => {}
         }
     }
@@ -2351,6 +2576,11 @@ impl Server {
                 remove_turso_shadow(&name);
             }
             Server::Sqlite { .. } => {}
+            Server::Sqlserver { admin, .. } => {
+                db.close().await;
+                let _ = sqlserver_drop(admin, &name).await;
+                sqlserver_unlock(admin, &name).await;
+            }
             Server::Dsql { plane, .. } => {
                 db.close().await;
                 plane.delete(&name).await;
@@ -2602,6 +2832,17 @@ impl Server {
                     }
                 }
             }
+            Server::Sqlserver { admin, .. } => {
+                let names: Vec<String> = sqlserver_rows(admin, &format!("select name from sys.databases where name like N'{}%'", SHADOW_PREFIX.replace('_', "[_]"))).await?.iter().map(|r| r.text("name").to_string()).collect();
+                for name in names {
+                    if !sqlserver_lock(admin, &name).await? {
+                        continue;
+                    }
+                    sqlserver_drop(admin, &name).await?;
+                    sqlserver_unlock(admin, &name).await;
+                    dropped += 1;
+                }
+            }
             // A cluster a run cut off before deleting it carries the shadow tag, for a person to delete.
             Server::Sqlite { .. } | Server::Dsql { .. } => {}
         }
@@ -2623,8 +2864,14 @@ impl Server {
     }
 
     pub async fn close(self) {
-        if let Server::Mysql { admin, .. } = self {
-            let _ = admin.disconnect().await;
+        match self {
+            Server::Mysql { admin, .. } => {
+                let _ = admin.disconnect().await;
+            }
+            Server::Sqlserver { admin, .. } => {
+                let _ = admin.close().await;
+            }
+            _ => {}
         }
     }
 }
@@ -2932,6 +3179,8 @@ mod tests {
         assert_eq!(with_database("postgres://u:p@h/app?dbname=app", "postgres"), "postgres://u:p@h/postgres");
         assert_eq!(with_database("postgres://u:p@h/app?%64bname=app", "postgres"), "postgres://u:p@h/postgres");
         assert_eq!(with_database("mysql://root@h:3306", "reylo_shadow_1"), "mysql://root@h:3306/reylo_shadow_1");
+        // SQL Server's `database` setting, in any case, names the database over the path.
+        assert_eq!(with_database("sqlserver://sa:p@h:1433?Database=app&encrypt=true", "reylo_shadow_1"), "sqlserver://sa:p@h:1433/reylo_shadow_1?encrypt=true");
         // A `#` in a Postgres query is part of a value, so a `dbname` after one is still dropped.
         assert_eq!(with_database("postgres://u@h/app?application_name=a#b&dbname=app", "reylo_shadow_1"), "postgres://u@h/reylo_shadow_1?application_name=a#b");
     }

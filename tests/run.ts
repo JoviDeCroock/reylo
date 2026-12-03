@@ -8,6 +8,7 @@ import { installPostgresCatalog, postgres, postgresCatalog, postgresDrivers } fr
 import { mysql, mysqlDrivers } from "../src/decode-mysql.ts";
 import { sqlite, sqliteDrivers } from "../src/decode-sqlite.ts";
 import { clickhouse } from "../src/decode-clickhouse.ts";
+import { sqlserver } from "../src/decode-sqlserver.ts";
 import { codecRuntime } from "../src/codecs.ts";
 import { postgresTypes } from "../src/postgres-types.ts";
 import { allReaders, installPostgresTypes, installReaders, numbersInJson, withinDimensions, withKinds, writeJson } from "../src/values.ts";
@@ -18,8 +19,8 @@ import { handWritten } from "./helpers.ts";
 /** A query module as a test writes it: its dialect, and no runtime. */
 export type QueryModule<D extends Dialect = Dialect> = Omit<run.QueryModule<D>, "runtime" | "codecRuntime">;
 
-const RUNTIMES: { readonly [D in Dialect]: run.Runtime<D> } = { postgres, mysql, sqlite, clickhouse };
-const DRIVERS: { readonly [D in Dialect]: readonly run.DriverClient<D, any>[] | undefined } = { postgres: postgresDrivers, mysql: mysqlDrivers, sqlite: sqliteDrivers, clickhouse: undefined };
+const RUNTIMES: { readonly [D in Dialect]: run.Runtime<D> } = { postgres, mysql, sqlite, clickhouse, sqlserver };
+const DRIVERS: { readonly [D in Dialect]: readonly run.DriverClient<D, any>[] | undefined } = { postgres: postgresDrivers, mysql: mysqlDrivers, sqlite: sqliteDrivers, clickhouse: undefined, sqlserver: undefined };
 
 // Postgres's rarer types and every reader, as `defineQuery` installs them.
 installPostgresTypes(postgresTypes);

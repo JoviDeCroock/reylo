@@ -165,8 +165,13 @@ pub fn check(exclude: &Exclude, dialect: Dialect) -> Result<(), String> {
         Dialect::Postgres => &["schemas", "tables", "triggers", "functions", "procedures", "publications", "event_triggers"],
         Dialect::Mysql => &["tables", "triggers", "functions", "procedures", "events"],
         Dialect::Sqlite => &["tables"],
+        // SQL Server's reader leaves nothing out by name yet, so every list is refused there.
+        Dialect::Sqlserver => &[],
     };
     for (key, list) in exclude.lists() {
+        if dialect == Dialect::Sqlserver && !list.is_empty() {
+            return Err(format!("migrate.exclude.{key} isn't read on SQL Server, which is in preview: list nothing under migrate.exclude for a SQL Server database"));
+        }
         if dialect == Dialect::Sqlite && key == "triggers" && !list.is_empty() {
             // A migration that changes a SQLite table's columns makes it again, and the old table's
             // triggers go with it: one left out would be gone after it, unmade.
@@ -177,6 +182,7 @@ pub fn check(exclude: &Exclude, dialect: Dialect) -> Result<(), String> {
                 Dialect::Postgres => "Postgres",
                 Dialect::Mysql => "MySQL",
                 Dialect::Sqlite => "SQLite",
+                Dialect::Sqlserver => "SQL Server",
             };
             return Err(format!("migrate.exclude.{key} names {}, which {name} has none of", key.replace('_', " ")));
         }

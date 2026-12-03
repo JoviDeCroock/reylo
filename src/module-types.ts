@@ -39,7 +39,7 @@ export type ModuleTypes = {
  */
 export function queryErrorType(dialect: Dialect, errors: Analysis["errors"]): string {
   if (!errors) return `import("reylo").QueryError<${JSON.stringify(dialect)}>`;
-  const name = { postgres: "PostgresQueryError", mysql: "MysqlQueryError", sqlite: "SqliteQueryError", clickhouse: "ClickhouseQueryError" }[dialect];
+  const name = { postgres: "PostgresQueryError", mysql: "MysqlQueryError", sqlite: "SqliteQueryError", clickhouse: "ClickhouseQueryError", sqlserver: "SqlserverQueryError" }[dialect];
   const names = (field: string, list: string[]) => list.map((n) => (field === "columns" ? `readonly [${n.split(", ").map((c) => JSON.stringify(c)).join(", ")}]` : JSON.stringify(n))).join(" | ");
   // MySQL's error is keyed by its number, which the engine names by its name.
   const key = (code: string) => (dialect === "mysql" ? String(mysqlErrno(code) ?? unknownMysqlName(code)) : JSON.stringify(code));

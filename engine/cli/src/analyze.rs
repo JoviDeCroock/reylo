@@ -79,6 +79,7 @@ pub(crate) enum Session {
     Postgres(reylo_engine::postgres::Session),
     Mysql(reylo_engine::mysql::Session),
     Sqlite(reylo_engine::sqlite::Session),
+    Sqlserver(reylo_engine::sqlserver::Session),
     Clickhouse(reylo_engine::clickhouse::Session),
 }
 
@@ -89,6 +90,7 @@ impl Session {
             "postgres" => Session::Postgres(reylo_engine::postgres::Session::open(url).await?),
             "mysql" => Session::Mysql(reylo_engine::mysql::Session::open(url).await?),
             "clickhouse" => Session::Clickhouse(reylo_engine::clickhouse::Session::open(url)?),
+            "sqlserver" => Session::Sqlserver(reylo_engine::sqlserver::Session::open(url).await?),
             _ => Session::Sqlite(reylo_engine::sqlite::Session::open(&project::sqlite_path(url, base).map_err(|why| Failure::Error(format!("Cannot read the SQLite URL {url}: {why}.")))?, base)?),
         })
     }
@@ -98,6 +100,7 @@ impl Session {
             Session::Postgres(s) => &s.version,
             Session::Mysql(s) => &s.version,
             Session::Sqlite(s) => &s.version,
+            Session::Sqlserver(s) => &s.version,
             Session::Clickhouse(s) => &s.version,
         }
     }
@@ -109,6 +112,7 @@ impl Session {
             Session::Mysql(s) => s.forget(),
             Session::Sqlite(s) => s.forget(),
             Session::Clickhouse(s) => s.forget(),
+            Session::Sqlserver(s) => s.forget(),
         }
     }
 
@@ -119,6 +123,7 @@ impl Session {
             Session::Postgres(s) => s.for_an_editor(seconds).await,
             Session::Mysql(s) => s.for_an_editor(seconds).await,
             Session::Sqlite(_) | Session::Clickhouse(_) => Ok(()),
+            Session::Sqlserver(s) => s.for_an_editor(seconds).await,
         }
     }
 
@@ -127,6 +132,7 @@ impl Session {
             Session::Postgres(s) => s.analyze(sql).await,
             Session::Mysql(s) => s.analyze(sql).await,
             Session::Sqlite(s) => s.analyze(sql),
+            Session::Sqlserver(s) => s.analyze(sql).await,
             Session::Clickhouse(s) => s.analyze(sql),
         }
     }
@@ -134,13 +140,14 @@ impl Session {
     /// The tables the statement `sql`, analyzed as `analysis`, reads every row of where an index
     /// could narrow the read ([`reylo_engine::scans`]). ClickHouse reports none: its one index is
     /// the sort key a table's parts are stored in, and reading every part is the ordinary plan of an
-    /// analytic query there, not a missing index.
+    /// analytic query there, not a missing index. SQL Server's plans aren't read yet ([`crate::lint`]
+    /// says so).
     pub(crate) async fn scans(&mut self, sql: &str, analysis: &Analysis) -> Result<reylo_engine::scans::Planned, Failure> {
         match self {
             Session::Postgres(s) => s.scans(sql, analysis).await,
             Session::Mysql(s) => s.scans(analysis).await,
             Session::Sqlite(s) => s.scans(analysis),
-            Session::Clickhouse(_) => Ok(Default::default()),
+            Session::Clickhouse(_) | Session::Sqlserver(_) => Ok(Default::default()),
         }
     }
 }
@@ -241,7 +248,7 @@ impl Target {
             Err(message) => return Err(message),
         };
         let Some(dialect) = project::dialect_of(&url) else {
-            return Err(format!("Cannot tell the database from the URL ({source}): reylo reads postgres://, postgresql://, mysql://, file: and sqlite: URLs, and for ClickHouse clickhouse+http:// or clickhouse+https://, the URL of its HTTP interface."));
+            return Err(format!("Cannot tell the database from the URL ({source}): reylo reads postgres://, postgresql://, mysql://, sqlserver://, file: and sqlite: URLs, and for ClickHouse clickhouse+http:// or clickhouse+https://, the URL of its HTTP interface."));
         };
         // A relative SQLite path in a URL typed on the command line is the shell's, from the working
         // directory; one in the project's URL is from the project's root, as the type check reads it.
@@ -289,6 +296,7 @@ async fn analyze_all(target: &Target, format: Format, settings: &Settings) -> i3
     let engine_dialect = match dialect {
         "postgres" => Dialect::Postgres,
         "mysql" => Dialect::Mysql,
+        "sqlserver" => Dialect::Sqlserver,
         "clickhouse" => Dialect::Clickhouse,
         _ => Dialect::Sqlite,
     };

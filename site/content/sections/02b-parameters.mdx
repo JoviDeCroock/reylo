@@ -8,7 +8,7 @@ Reylo infers parameter types from your SQL and checks every value passed to `.ru
 
 ### Named parameters [#named-parameters]
 
-Write parameters as `:name` and pass an object with those keys to `.run()`. Where the query doesn't pin down a type, add a cast such as `:q::text` ([Inference](/docs/inference#casts)).
+Write parameters as `:name` (or `@name` on SQL Server) and pass an object with those keys to `.run()`. Where the query doesn't pin down a type, add a cast such as `:q::text` ([Inference](/docs/inference#casts)).
 
 ```ts twoslash tab="main.ts" dialect="postgres"
 import searchUsers from "./inferred_search_users.sql";

@@ -11,7 +11,7 @@
 // (wiki/structured-params.md). A schema that says nothing more admits any JSON value, `Json`, as
 // src/render.ts writes it.
 
-export type Dialect = 'postgres' | 'mysql' | 'sqlite' | 'clickhouse';
+export type Dialect = 'postgres' | 'mysql' | 'sqlite' | 'clickhouse' | 'sqlserver';
 type Schema = string | boolean | { [key: string]: unknown };
 
 // An integer takes a BigInt too, which `.run()` writes as its digits (src/render.ts, `schemaType`).

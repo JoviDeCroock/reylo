@@ -326,6 +326,7 @@ async fn unlock(db: &mut Db) -> Result<(), Error> {
     match db.dialect() {
         Dialect::Postgres => db.exec("select pg_advisory_unlock(hashtextextended('reylo_migrate', 0))").await,
         Dialect::Mysql => db.exec("do release_lock(concat('reylo_migrate_', left(sha2(coalesce(database(), ''), 256), 32)))").await,
+        Dialect::Sqlserver => db.exec("exec sp_releaseapplock @Resource = N'reylo_migrate', @LockOwner = 'Session'").await,
         // The file's lock is released with the file, which the run dropped.
         Dialect::Sqlite => Ok(()),
     }
@@ -599,6 +600,19 @@ fn history_ddl(d: Dialect, history: &str) -> String {
         Dialect::Postgres => format!("create table if not exists {history} (name text primary key, sql text not null, applied_at timestamptz, fingerprint text, catalog text)"),
         Dialect::Mysql => format!("create table if not exists {history} (name varchar(255) primary key, `sql` longtext not null, applied_at datetime(6) null, fingerprint text null, catalog longtext null) engine=InnoDB"),
         Dialect::Sqlite => format!("create table if not exists {history} (name text primary key, sql text not null, applied_at text, fingerprint text, catalog text)"),
+        // `id` orders rows written within the clock's step, as SQLite's rowid does.
+        Dialect::Sqlserver => format!(
+            "if object_id(N'{history}', N'U') is null create table {history} (id bigint identity(1, 1) not null, name nvarchar(450) not null primary key, sql nvarchar(max) not null, applied_at datetime2(7) null, fingerprint nvarchar(max) null, catalog nvarchar(max) null)"
+        ),
+    }
+}
+
+/// The statement that opens a migration's transaction.
+fn begin(d: Dialect) -> &'static str {
+    match d {
+        Dialect::Mysql => "start transaction",
+        Dialect::Sqlserver => "begin transaction",
+        _ => "begin",
     }
 }
 
@@ -610,6 +624,9 @@ fn now_sql(d: Dialect, history: &str) -> String {
         Dialect::Postgres => format!("greatest(clock_timestamp(), (select max(applied_at) + interval '1 microsecond' from {history}))"),
         Dialect::Mysql => format!("greatest(now(6), coalesce((select max(h.applied_at) + interval 1 microsecond from (select applied_at from {history}) h), now(6)))"),
         Dialect::Sqlite => "strftime('%Y-%m-%d %H:%M:%f', 'now')".into(),
+        // T-SQL takes no subquery in an insert's values; rows written within the clock's step are
+        // ordered by their `id`, as SQLite's by rowid ([`read_history`]).
+        Dialect::Sqlserver => "sysutcdatetime()".into(),
     }
 }
 
@@ -626,6 +643,7 @@ async fn has_history(db: &mut Db) -> Result<bool, Error> {
         Dialect::Postgres => format!("select exists (select 1 from pg_class c join pg_namespace n on n.oid = c.relnamespace where {}) as ok", history_tables("c", "n")),
         Dialect::Mysql => format!("select count(*) > 0 as ok from information_schema.tables where table_schema = database() and table_name = '{HISTORY_TABLE}'"),
         Dialect::Sqlite => format!("select count(*) > 0 as ok from sqlite_schema where name = '{HISTORY_TABLE}'"),
+        Dialect::Sqlserver => format!("select case when object_id(N'{HISTORY_TABLE}', N'U') is null then 0 else 1 end as ok"),
     };
     Ok(db.rows(&sql).await?.first().is_some_and(|r| r.flag("ok")))
 }
@@ -637,14 +655,26 @@ async fn read_history(db: &mut Db) -> Result<Vec<HistoryRow>, Error> {
     let d = db.dialect();
     // Rows are written each after the last (`now_sql`); on SQLite, whose clock has milliseconds, rows
     // written in one run tie, and are read in the order they were written, by rowid.
-    let applied_at = if d == Dialect::Postgres { "applied_at::text" } else { "applied_at" };
-    let tie = if d == Dialect::Sqlite { "rowid, " } else { "" };
+    let applied_at = match d {
+        Dialect::Postgres => "applied_at::text",
+        Dialect::Sqlserver => "convert(varchar(33), applied_at, 126)",
+        _ => "applied_at",
+    };
+    let tie = match d {
+        Dialect::Sqlite => "rowid, ",
+        Dialect::Sqlserver => "id, ",
+        _ => "",
+    };
+    // T-SQL orders by no truth value, so the rows without a time go last by a case.
+    let unapplied = if d == Dialect::Sqlserver { "case when applied_at is null then 1 else 0 end" } else { "applied_at is null" };
+    // SQL Server orders by the column itself, which the text of the same name would otherwise stand for.
+    let order_at = if d == Dialect::Sqlserver { format!("{HISTORY_TABLE}.applied_at") } else { "applied_at".to_string() };
     // A table an earlier build made has no fingerprint column until the next run adds it.
     let fingerprint = if has_fingerprint(db).await? { "fingerprint" } else { "null as fingerprint" };
     let history = history_table(db).await?;
     let rows = db
         .rows(&format!(
-            "select name, {} as body, {applied_at} as applied_at, {fingerprint} from {history} order by applied_at is null, applied_at, {tie}case when name = '{INIT}' then '' else name end",
+            "select name, {} as body, {applied_at} as applied_at, {fingerprint} from {history} order by {unapplied}, {order_at}, {tie}case when name = '{INIT}' then '' else name end",
             sql_col(d)
         ))
         .await?;
@@ -665,6 +695,7 @@ async fn has_column(db: &mut Db, column: &str) -> Result<bool, Error> {
         Dialect::Postgres => format!("select count(*) > 0 as ok from pg_attribute where attrelid = to_regclass({history}) and attname = '{column}' and not attisdropped"),
         Dialect::Mysql => format!("select count(*) > 0 as ok from information_schema.columns where table_schema = database() and table_name = '{HISTORY_TABLE}' and column_name = '{column}'"),
         Dialect::Sqlite => format!("select count(*) > 0 as ok from pragma_table_info('{HISTORY_TABLE}') where name = '{column}'"),
+        Dialect::Sqlserver => format!("select case when col_length(N'{HISTORY_TABLE}', N'{column}') is null then 0 else 1 end as ok"),
     };
     Ok(db.rows(&sql).await?.first().is_some_and(|r| r.flag("ok")))
 }
@@ -709,11 +740,18 @@ async fn ensure_history(db: &mut Db) -> Result<(), Error> {
         // may print.
         db.exec(&history_ddl(d, &history)).await?;
     }
+    // T-SQL's `alter table … add` takes no `column`.
+    let add = if d == Dialect::Sqlserver { "add" } else { "add column" };
+    let text = match d {
+        Dialect::Mysql => "longtext null",
+        Dialect::Sqlserver => "nvarchar(max) null",
+        _ => "text",
+    };
     if !has_fingerprint(db).await? {
-        db.exec(&format!("alter table {history} add column fingerprint text")).await?;
+        db.exec(&format!("alter table {history} {add} fingerprint {}", if d == Dialect::Sqlserver { text } else { "text" })).await?;
     }
     if !has_column(db, "catalog").await? {
-        db.exec(&format!("alter table {history} add column catalog {}", if d == Dialect::Mysql { "longtext null" } else { "text" })).await?;
+        db.exec(&format!("alter table {history} {add} catalog {text}")).await?;
     }
     Ok(())
 }
@@ -776,6 +814,7 @@ async fn fingerprint_of(db: &mut Db, lines: &[String]) -> Result<String, Error> 
         Dialect::Postgres => "select (current_setting('server_version_num')::int / 10000)::text as v",
         Dialect::Mysql => "select substring_index(version(), '.', 2) as v",
         Dialect::Sqlite => "select sqlite_version() as v",
+        Dialect::Sqlserver => "select cast(serverproperty('ProductMajorVersion') as nvarchar(10)) as v",
     };
     let version = db.rows(version).await?.first().map(|r| r.text("v").to_string()).unwrap_or_default();
     let mut digest = crate::cache::Sha256::new();
@@ -854,6 +893,15 @@ async fn lock(db: &mut Db, opts: &Options) -> Result<Option<std::fs::File>, Erro
             }
             Ok(None)
         }
+        // An application lock of the database's, the session's until its connection closes, waited
+        // for ten minutes.
+        Dialect::Sqlserver => {
+            let rows = db.rows("declare @r int; exec @r = sp_getapplock @Resource = N'reylo_migrate', @LockMode = 'Exclusive', @LockOwner = 'Session', @LockTimeout = 600000; select @r as ok").await?;
+            if !rows.first().and_then(|r| r.text("ok").parse::<i64>().ok()).is_some_and(|r| r >= 0) {
+                return Err(Error::new("another run of reylo migrate held this database for ten minutes; try again once it finishes".into()));
+            }
+            Ok(None)
+        }
         // A WebAssembly build has no file to lock, nor a thread to wait on one: the app's own connection
         // runs it, and two runs at once are held apart by SQLite's write lock and the history, as two
         // on different machines are (above).
@@ -924,7 +972,12 @@ impl SchemaStamp {
     /// once a session has made one; of the tables, their columns that a change to the schema sets,
     /// since a truncate or a refresh gives a table new storage in its row; and the names of the roles
     /// the database's objects name. Any statement that changes the schema writes a row of one of them.
-    /// On SQLite, the schema's statements, which a vacuum leaves as they were.
+    /// On SQLite, the schema's statements, which a vacuum leaves as they were. On SQL Server, every
+    /// object the server did not ship with the date of its last change, which any `create`, `alter`
+    /// or `drop` of it moves, an index's of its table too, and the schemas, user types and the
+    /// database's own triggers, which are no objects; an index rebuilt moves the date with no change to the schema, which costs the
+    /// recovery by hand a stamp that can't be compared costs. The catalog's columns are of several
+    /// collations, each text read in the database's own so that they join.
     async fn of(db: &mut Db) -> Result<SchemaStamp, Error> {
         match db.dialect() {
             Dialect::Postgres => {
@@ -947,6 +1000,13 @@ impl SchemaStamp {
                 Ok(if stamp.mark(db).await.is_ok() { stamp } else { SchemaStamp(None) })
             }
             Dialect::Sqlite => Ok(SchemaStamp(Some("select type || char(1) || name || char(1) || tbl_name || char(1) || coalesce(sql, '') as s from sqlite_schema".into()))),
+            Dialect::Sqlserver => Ok(SchemaStamp(Some(
+                "select concat_ws(char(1), o.object_id, o.type collate database_default, o.name collate database_default, convert(varchar(30), o.modify_date, 126)) as s from sys.objects o where o.is_ms_shipped = 0
+                 union all select concat_ws(char(1), 's', schema_id, name collate database_default) from sys.schemas
+                 union all select concat_ws(char(1), 't', user_type_id, name collate database_default) from sys.types where is_user_defined = 1
+                 union all select concat_ws(char(1), 'd', object_id, name collate database_default, convert(varchar(30), modify_date, 126)) from sys.triggers where parent_class = 0"
+                    .into(),
+            ))),
             Dialect::Mysql => Ok(SchemaStamp(None)),
         }
     }
@@ -1175,6 +1235,16 @@ async fn holders(db: &mut Db) -> String {
             from pg_stat_activity where datname = current_database() and pid <> pg_backend_pid() and xact_start is not null order by xact_start limit 3"
         }
         Dialect::Mysql => "select trx_mysql_thread_id as id, timestampdiff(second, trx_started, now()) as secs, trx_state as state, left(coalesce(trx_query, ''), 80) as q from information_schema.innodb_trx order by trx_started limit 3",
+        // Reading other sessions takes VIEW SERVER STATE (VIEW DATABASE STATE on Azure SQL); without
+        // it the query fails and the message names no transaction.
+        Dialect::Sqlserver => {
+            "select top 3 cast(s.session_id as varchar(10)) as id, cast(datediff(second, t.transaction_begin_time, sysdatetime()) as varchar(20)) as secs, s.status as state,
+            left(replace(replace(coalesce(q.text, ''), char(13), ' '), char(10), ' '), 80) as q
+            from sys.dm_tran_session_transactions st join sys.dm_tran_active_transactions t on t.transaction_id = st.transaction_id
+            join sys.dm_exec_sessions s on s.session_id = st.session_id left join sys.dm_exec_connections c on c.session_id = s.session_id
+            outer apply sys.dm_exec_sql_text(c.most_recent_sql_handle) q
+            where st.session_id <> @@spid and s.database_id = db_id() order by t.transaction_begin_time"
+        }
         Dialect::Sqlite => return String::new(),
     };
     let Ok(rows) = db.rows(sql).await else { return String::new() };
@@ -1186,13 +1256,15 @@ async fn holders(db: &mut Db) -> String {
 }
 
 /// Sets how long the session's statements wait for a lock: a transaction's own on Postgres
-/// (`set local`, which its commit or rollback ends), the session's on MySQL until `reset_lock_wait`.
+/// (`set local`, which its commit or rollback ends), the session's on MySQL and SQL Server until
+/// `reset_lock_wait`.
 async fn limit_lock_wait(db: &mut Db) -> Result<(), Error> {
     match db.dialect() {
         Dialect::Postgres => db.exec(&format!("set local lock_timeout = '{LOCK_TIMEOUT_MS}ms'")).await,
         // MySQL counts whole seconds, at least one.
         Dialect::Mysql => db.exec("set session lock_wait_timeout = 1").await,
         Dialect::Sqlite => Ok(()),
+        Dialect::Sqlserver => db.exec(&format!("set lock_timeout {LOCK_TIMEOUT_MS}")).await,
     }
 }
 
@@ -1205,6 +1277,7 @@ async fn reset_lock_wait(db: &mut Db) -> Result<(), Error> {
             let seconds = rows.first().and_then(|r| r.first()).and_then(|v| v.parse::<u64>().ok()).ok_or_else(|| Error::new("cannot read the server's lock_wait_timeout".into()))?;
             db.exec(&format!("set session lock_wait_timeout = {seconds}")).await
         }
+        Dialect::Sqlserver => db.exec("set lock_timeout -1").await,
         _ => Ok(()),
     }
 }
@@ -1238,12 +1311,14 @@ async fn run_once(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, appl
         };
         let before = invalid(db).await?;
         // On Postgres such a statement is built concurrently, whose waits block no one, so it waits
-        // as long as it must; MySQL's DDL waits for its lock as the app's queries queue behind it.
-        if d == Dialect::Mysql {
+        // as long as it must; MySQL's and SQL Server's DDL wait for their lock as the app's queries
+        // queue behind them.
+        let limited = matches!(d, Dialect::Mysql | Dialect::Sqlserver);
+        if limited {
             limit_lock_wait(db).await?;
         }
         let result = db.script_or_wait(&m.sql).await;
-        let reset = if d == Dialect::Mysql { reset_lock_wait(db).await } else { Ok(()) };
+        let reset = if limited { reset_lock_wait(db).await } else { Ok(()) };
         if let Err(mut e) = result {
             // Duplicates that failed a unique index's build are listed by its definition, read before
             // the invalid index it left is dropped.
@@ -1300,7 +1375,7 @@ async fn run_once(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, appl
     // is the one the migration's row joins. A database another connection is writing to answers busy,
     // which is a wait like a lock's.
     let begun = match d {
-        Dialect::Mysql => db.exec("start transaction").await,
+        Dialect::Mysql | Dialect::Sqlserver => db.exec(begin(d)).await,
         Dialect::Sqlite => sqlite_wait(db, "begin immediate").await,
         Dialect::Postgres => db.exec("begin").await,
     };
@@ -1311,9 +1386,14 @@ async fn run_once(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, appl
         return Err(e.into());
     }
     let result = async {
-        if d == Dialect::Postgres {
+        if matches!(d, Dialect::Postgres | Dialect::Sqlserver) {
             limit_lock_wait(db).await?;
         }
+        // The run's transaction on SQL Server, which the migration must leave as it found it.
+        let begun = match d {
+            Dialect::Sqlserver => db.rows("select current_transaction_id() as t").await?.first().map(|r| r.text("t").to_string()),
+            _ => None,
+        };
         // A SQLite database holds no lock of a run's for its whole length where no file of this
         // machine's can stand for it (an app's own connection, a libSQL server another machine
         // deploys to too): a history another run added to since this one read it is read again.
@@ -1325,6 +1405,20 @@ async fn run_once(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, appl
             }
         }
         db.script_or_wait(&m.sql).await?;
+        // On SQL Server a migration's own `commit` or `rollback`, as a `begin catch` block writes
+        // one, ends the run's transaction, after which its row would commit alone, or in another
+        // the migration began; and an error it caught itself can leave the transaction unable to
+        // commit.
+        if d == Dialect::Sqlserver {
+            let rows = db.rows("select @@trancount as n, xact_state() as s, current_transaction_id() as t").await?;
+            let (open, state, now) = rows.first().map_or(("", "", ""), |r| (r.text("n"), r.text("s"), r.text("t")));
+            if open == "0" || begun.as_deref() != Some(now) {
+                return Err(Ran::Partly(Error::new(format!("{} ended the run's transaction with a commit or rollback of its own, so what of it is in place isn't known", m.name))));
+            }
+            if open != "1" || state == "-1" {
+                return Err(Ran::Failed(Error::new(format!("{} left the run's transaction {}, so it was rolled back", m.name, if open != "1" { "inside a transaction of its own" } else { "unable to commit after an error it caught" }))));
+            }
+        }
         if d == Dialect::Sqlite {
             // Turso's engine takes the pragma inside a transaction, where a rebuilt table's drop
             // then cascades: a migration that turned them on in a way the check before the run didn't
@@ -1359,6 +1453,11 @@ async fn run_once(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, appl
         let _ = db.exec("rollback").await;
     }
     let on = if d == Dialect::Sqlite { db.exec("pragma foreign_keys = on").await } else { Ok(()) };
+    // SQL Server's lock wait is the session's, which the migration set.
+    let on = match on {
+        Ok(()) if d == Dialect::Sqlserver => reset_lock_wait(db).await,
+        on => on,
+    };
     result?;
     on.map_err(Ran::Partly)
 }
@@ -1575,7 +1674,9 @@ fn readable(line: &str) -> String {
     if let Some(c) = SQLITE_CONSTRAINT.captures(&line).filter(|_| named.is_none()) {
         // One whose definition names it reads by its name, as Postgres's does.
         if let Some((name, def)) = c[2].strip_prefix("constraint ").map(first_name) {
-            return format!("constraint {name} on {}: {}", &c[1], def.trim_start());
+            // SQL Server's line names the constraint as its table's, `products.products_price_check`.
+            let table = c[1].strip_suffix(&format!(".{name}")).unwrap_or(&c[1]);
+            return format!("constraint {name} on {table}: {}", def.trim_start());
         }
         return format!("constraint on {}: {}", &c[1], &c[2]);
     }
@@ -2162,6 +2263,7 @@ fn excludable(added: &[String], removed: &[String], d: Dialect) -> bool {
         Dialect::Postgres => &["schema", "table", "view", "materialized view", "foreign table", "sequence", "function", "trigger", "publication", "event trigger"],
         Dialect::Mysql => &["table", "view", "function", "procedure", "trigger", "event"],
         Dialect::Sqlite => &["table", "view"],
+        Dialect::Sqlserver => &[],
     };
     // A line's object: its kind and its name, past the words a routine's definition opens with.
     let object = |line: &str| -> Option<(String, String)> {
@@ -2603,7 +2705,7 @@ fn runs_as_a_migration(sql: &str, d: Dialect) -> bool {
     let word = |s: &crate::sql::Statement, k: usize| s.tokens.get(k).map(crate::sql::Token::upper).unwrap_or_default();
     match d {
         Dialect::Postgres => !statements.iter().any(|s| word(s, 0) == "COMMIT"),
-        Dialect::Mysql => statements.len() == 1,
+        Dialect::Mysql | Dialect::Sqlserver => statements.len() == 1,
         Dialect::Sqlite => statements.len() == 1 && statements.iter().all(|s| word(s, 0) == "CREATE" || (word(s, 0) == "DROP" && matches!(word(s, 1).as_str(), "INDEX" | "VIEW" | "TRIGGER"))),
     }
 }
@@ -4337,7 +4439,7 @@ async fn uses_left_out(db: &mut Db) -> Result<Vec<Problem>, Error> {
             .map(|r| (r.text("what").to_string(), r.text("uses").to_string()))
             .collect()
         }
-        Dialect::Sqlite => vec![],
+        Dialect::Sqlite | Dialect::Sqlserver => vec![],
     };
     if uses.is_empty() {
         return Ok(vec![]);
@@ -5096,20 +5198,26 @@ fn dropped_and_made(sql: &str, d: Dialect) -> (Vec<Dropped>, Vec<String>) {
             Some(sql[t.get(k)?.start..t[end].end].to_string())
         };
         // A name as the server keeps it, near enough to say it: a quoted one as written, an unquoted
-        // one with its ASCII letters lowered. The catalog, not this, says whether one is there.
+        // one with its ASCII letters lowered, but on SQL Server, whose catalog compares names by its
+        // collation, as written. The catalog, not this, says whether one is there.
         let kept = |k: usize| {
             t.get(k).map(|x| match x.kind {
                 crate::sql::TokenKind::Quoted if d == Dialect::Postgres => x.text.trim_matches('"').replace("\"\"", "\""),
+                crate::sql::TokenKind::Quoted if d == Dialect::Sqlserver => match x.text.strip_prefix('[').and_then(|n| n.strip_suffix(']')) {
+                    Some(n) => n.replace("]]", "]"),
+                    None => x.text.trim_matches('"').replace("\"\"", "\""),
+                },
+                _ if d == Dialect::Sqlserver => x.text.clone(),
                 _ => x.text.trim_matches(['"', '`']).to_ascii_lowercase(),
             })
         };
-        // Where a drop is looked for after: an `alter table`'s table; for a `drop index`, MySQL's
-        // table after `on`, and on Postgres and SQLite none, the index's name being enough. A drop
-        // in any other statement (`alter domain`) isn't read.
+        // Where a drop is looked for after: an `alter table`'s table; for a `drop index`, MySQL's and
+        // SQL Server's table after `on`, and on Postgres and SQLite none, the index's name being
+        // enough. A drop in any other statement (`alter domain`) isn't read.
         let head = (up.first().map(String::as_str), up.get(1).map(String::as_str));
         let (reads, table) = match head {
             (Some("ALTER"), Some("TABLE")) => (true, written(skip(2))),
-            (Some("DROP"), Some("INDEX")) if d == Dialect::Mysql => (true, up.iter().position(|w| w == "ON").and_then(|k| written(k + 1))),
+            (Some("DROP"), Some("INDEX")) if matches!(d, Dialect::Mysql | Dialect::Sqlserver) => (true, up.iter().position(|w| w == "ON").and_then(|k| written(k + 1))),
             (Some("DROP"), Some("INDEX")) => (true, None),
             _ => (false, None),
         };
@@ -5338,8 +5446,16 @@ async fn absent(db: &mut Db, dropped: Vec<Dropped>) -> Vec<String> {
                 }
             }
             (Dialect::Sqlite, _) => format!("select not exists (select 1 from sqlite_schema where name = {name}) as gone"),
-            // A drop read with no table to look in isn't said.
-            (Dialect::Mysql, None) => continue,
+            (Dialect::Sqlserver, Some(table)) => {
+                let table = crate::db::literal(table);
+                if x.index {
+                    format!("select case when exists (select 1 from sys.indexes where object_id = object_id({table}) and name = {name}) then 0 else 1 end as gone")
+                } else {
+                    format!("select case when exists (select 1 from sys.objects where parent_object_id = object_id({table}) and name = {name}) then 0 else 1 end as gone")
+                }
+            }
+            // A drop read with no table to look in isn't said: an index's name finds no object alone.
+            (Dialect::Mysql | Dialect::Sqlserver, None) => continue,
         };
         if db.rows(&sql).await.ok().and_then(|rows| rows.first().map(|r| r.flag("gone"))) == Some(true) {
             out.push(x.name);
@@ -5448,7 +5564,7 @@ async fn rows_failure(db: &mut Db, opts: &Options, m: &Migration, f: &Failure, r
             ),
         },
         Dialect::Mysql => (mysql_rows_query(&m.sql, b), false, None),
-        Dialect::Sqlite => return None,
+        Dialect::Sqlite | Dialect::Sqlserver => return None,
     };
     // The migrations of the same change, by their names and the tables they share with it.
     let files = opts.migrations().map(|(files, _)| files).unwrap_or_default();
@@ -6051,6 +6167,7 @@ async fn server_version(db: &mut Db) -> Result<String, Error> {
             let full = rows.first().map(|r| r.text("v").to_string()).unwrap_or_default();
             Ok(format!("MySQL {}", full.split('.').take(2).collect::<Vec<_>>().join(".")))
         }
+        Dialect::Sqlserver => Ok(db.rows("select cast(serverproperty('ProductMajorVersion') as nvarchar(10)) as v").await?.first().map(|r| format!("SQL Server {}", r.text("v"))).unwrap_or_default()),
         Dialect::Sqlite => Ok(String::new()),
     }
 }
@@ -6820,6 +6937,8 @@ async fn count_lost(target: &mut Db, here: &crate::diff::Schema, id: &str, timed
         Dialect::Postgres => name.to_string(),
         Dialect::Mysql => format!("`{}`", name.replace('`', "``")),
         Dialect::Sqlite => crate::db::pg_quoted(name),
+        // SQL Server's names are written as its reader writes them, brackets and all.
+        Dialect::Sqlserver => name.to_string(),
     };
     let (table, column) = if id.starts_with("column ") {
         let owner = here.objects.get(id)?.owner.clone()?;
@@ -6851,17 +6970,21 @@ async fn read_count(target: &mut Db, query: &str, limit: u64, timed: &mut bool) 
 #[cfg(feature = "cli")]
 async fn try_count(target: &mut Db, query: &str, limit: u64) -> Result<u64, Error> {
     let query = query.trim().trim_end_matches(';');
+    // SQL Server's rows aren't counted yet: the count goes unsaid.
+    if target.dialect() == Dialect::Sqlserver {
+        return Err(Error::new("SQL Server's rows aren't counted".to_string()));
+    }
     let sql = match target.dialect() {
         Dialect::Postgres => format!("select count(*)::text as n from ({query} limit {}) as s", limit + 1),
         Dialect::Mysql => format!("select /*+ MAX_EXECUTION_TIME({READ_MS}) */ count(*) as n from ({query} limit {}) as s", limit + 1),
-        Dialect::Sqlite => format!("select count(*) as n from ({query} limit {}) as s", limit + 1),
+        Dialect::Sqlite | Dialect::Sqlserver => format!("select count(*) as n from ({query} limit {}) as s", limit + 1),
     };
     let opened = match target.dialect() {
         Dialect::Postgres => {
             target.exec("begin transaction read only").await.is_ok() && target.exec(&format!("set local statement_timeout = {READ_MS}; set local lock_timeout = {READ_MS}")).await.is_ok()
         }
         Dialect::Mysql => target.exec(&format!("set session lock_wait_timeout = {}", READ_MS.div_ceil(1000))).await.is_ok() && target.exec("start transaction read only").await.is_ok(),
-        Dialect::Sqlite => true,
+        Dialect::Sqlite | Dialect::Sqlserver => true,
     };
     let read = if opened { target.rows(&sql).await } else { Err(Error::new("no transaction to read in".to_string())) };
     if target.dialect() != Dialect::Sqlite {
@@ -7061,7 +7184,7 @@ async fn row_checks(db: &mut Db) -> BTreeMap<String, RowCheck> {
                 }
             }
         }
-        Dialect::Sqlite => {}
+        Dialect::Sqlite | Dialect::Sqlserver => {}
     }
     out
 }
@@ -7101,7 +7224,7 @@ async fn table_identities(db: &mut Db) -> BTreeMap<String, TableIdentity> {
             // its values again.
             "select table_name as t, lower(column_name) as c, concat(column_type, if(generation_expression <> '', concat(' generated ', md5(generation_expression)), ''), ' ', coalesce(collation_name, '')) as i from information_schema.columns where table_schema = database()".to_string(),
         ),
-        Dialect::Sqlite => return BTreeMap::new(),
+        Dialect::Sqlite | Dialect::Sqlserver => return BTreeMap::new(),
     };
     let mut out: BTreeMap<String, TableIdentity> = db.rows(&tables).await.unwrap_or_default().iter().map(|r| (r.text("t").to_string(), TableIdentity { table: r.text("i").to_string(), columns: BTreeMap::new() })).collect();
     for r in db.rows(&columns).await.unwrap_or_default() {
@@ -7632,7 +7755,7 @@ async fn may_write(db: &mut Db, names: &[String]) -> bool {
             let list: Vec<String> = names.iter().map(|n| mysql_literal(&n.to_lowercase())).collect();
             format!("select exists (select 1 from information_schema.routines where routine_schema = database() and routine_type = 'FUNCTION' and lower(routine_name) in ({})) as hit", list.join(", "))
         }
-        Dialect::Sqlite => return false,
+        Dialect::Sqlite | Dialect::Sqlserver => return false,
     };
     db.rows(&sql).await.ok().and_then(|r| r.first().map(|r| r.flag("hit"))).unwrap_or(true)
 }
@@ -7689,7 +7812,7 @@ async fn reach(db: &mut Db, tables: &[(String, Option<Vec<String>>)], changes_ro
                    from information_schema.tables t where t.table_schema = database() and t.table_name = {}",
                 mysql_literal(&unquoted(&crate::sql::last_written(name), d))
             ),
-            Dialect::Sqlite => return None,
+            Dialect::Sqlite | Dialect::Sqlserver => return None,
         };
         let rows = db.rows(&sql).await.ok()?;
         let fills_volatile = |r: &crate::db::Row| {
@@ -7772,6 +7895,13 @@ async fn wipe_rows_on(db: &mut Db) -> Result<usize, Error> {
             .map(|r| format!("`{}`", r.text("n").replace('`', "``")))
             .collect()
         },
+        Dialect::Sqlserver => db
+            // A system-versioned table's history is its own, and refuses a delete.
+            .rows(&format!("select quotename(schema_name(schema_id)) + '.' + quotename(name) as n from sys.tables where is_ms_shipped = 0 and temporal_type <> 1 and {}", crate::catalog::not_history("name")))
+            .await?
+            .iter()
+            .map(|r| r.text("n").to_string())
+            .collect(),
         // A virtual table's own tables (an FTS5 index's, an R*Tree's) are its to empty, and a libSQL
         // vector index's are libSQL's: deleting from them directly breaks it.
         Dialect::Sqlite => db
@@ -7797,6 +7927,49 @@ async fn wipe_rows_on(db: &mut Db) -> Result<usize, Error> {
             }
             db.exec("set foreign_key_checks = 1").await?;
             result?
+        }
+        // Each table emptied with its constraints and triggers off, its identity started again, and
+        // the constraints and triggers that were on turned on again, each constraint checked as it
+        // was: a delete, since `truncate` refuses a table a foreign key names, whose triggers would
+        // keep rows (an `instead of delete`) or write them.
+        Dialect::Sqlserver => {
+            // An identity a row has taken starts again at its seed: reseeded one step before it,
+            // where a table that never held a row would take the reseed value itself.
+            let used: Vec<(String, String)> = db
+                .rows("select quotename(object_schema_name(object_id)) + '.' + quotename(object_name(object_id)) as n, cast(cast(seed_value as decimal(38, 0)) - cast(increment_value as decimal(38, 0)) as varchar(40)) as reseed from sys.identity_columns where last_value is not null")
+                .await?
+                .iter()
+                .map(|r| (r.text("n").to_string(), r.text("reseed").to_string()))
+                .collect();
+            let qualified = |id: &str| format!("quotename(object_schema_name({id})) + '.' + quotename(object_name({id}))");
+            let on: Vec<(String, String, String)> = db
+                .rows(&format!(
+                    "select {} as t, quotename(name) as c, case when is_not_trusted = 0 then 'with check ' else '' end as w from sys.foreign_keys where is_disabled = 0
+                     union all select {}, quotename(name), case when is_not_trusted = 0 then 'with check ' else '' end from sys.check_constraints where is_disabled = 0
+                     union all select {}, quotename(object_schema_name(object_id)) + '.' + quotename(name), 'trigger' from sys.triggers where parent_class = 1 and is_disabled = 0",
+                    qualified("parent_object_id"),
+                    qualified("parent_object_id"),
+                    qualified("parent_id")
+                ))
+                .await?
+                .iter()
+                .map(|r| (r.text("t").to_string(), r.text("c").to_string(), r.text("w").to_string()))
+                .filter(|(t, _, _)| names.contains(t))
+                .collect();
+            let mut sql = String::new();
+            for n in &names {
+                sql.push_str(&format!("alter table {n} nocheck constraint all;\nalter table {n} disable trigger all;\n"));
+            }
+            for n in &names {
+                sql.push_str(&format!("delete from {n};\n"));
+            }
+            for (n, reseed) in used.iter().filter(|(n, _)| names.contains(n)) {
+                sql.push_str(&format!("dbcc checkident (N'{}', reseed, {reseed}) with no_infomsgs;\n", n.replace('\'', "''")));
+            }
+            for (table, name, how) in &on {
+                sql.push_str(&if how == "trigger" { format!("enable trigger {name} on {table};\n") } else { format!("alter table {table} {how}check constraint {name};\n") });
+            }
+            db.exec(&sql).await?
         }
         Dialect::Sqlite => {
             db.exec("pragma foreign_keys = off").await?;
@@ -8148,7 +8321,7 @@ async fn history_push_on(db: &mut Db, server: &mut Server, opts: &Options, init:
     // agrees with what is recorded, in its order. The rest is written again, in order, after them.
     let kept = before.iter().zip(recorded).take_while(|(r, f)| r.applied && r.name == f.name && same_statements(&r.sql, &f.sql, d)).count();
     let history = history_table(db).await?;
-    db.exec(if d == Dialect::Mysql { "start transaction" } else { "begin" }).await?;
+    db.exec(begin(d)).await?;
     let written = async {
         // Aurora DSQL has no lock to hold a deploy off meanwhile: where the history changed since it
         // was read, as a deploy marking a migration started changes it, nothing is written. A row
@@ -8536,6 +8709,7 @@ async fn applied_times(db: &mut Db) -> Result<std::collections::HashMap<String, 
         Dialect::Postgres => "cast(floor(extract(epoch from applied_at)) as bigint)",
         Dialect::Mysql => "floor(unix_timestamp(applied_at))",
         Dialect::Sqlite => "cast(strftime('%s', applied_at) as integer)",
+        Dialect::Sqlserver => "datediff_big(second, '1970-01-01', applied_at)",
     };
     let history = history_table(db).await?;
     let rows = db.rows(&format!("select name, {at} as at from {history} where applied_at is not null")).await?;
@@ -9158,6 +9332,7 @@ fn split_name(name: &str) -> Vec<String> {
             Some(q) if ch == q => quote = None,
             Some(_) => part.push(ch),
             None if ch == '"' || ch == '`' => quote = Some(ch),
+            None if ch == '[' => quote = Some(']'),
             None if ch == '.' => out.push(std::mem::take(&mut part)),
             None => part.push(ch),
         }
@@ -9313,7 +9488,12 @@ fn table_rename_statements(d: Dialect, current: &crate::diff::Schema, target: &c
         if let Some(view) = new_id.strip_prefix("table ").and_then(|n| current.objects.get(&format!("view {n}"))) {
             out.extend(view.drop.iter().map(|drop| if d == Dialect::Postgres { format!("{drop} cascade") } else { drop.clone() }));
         }
-        out.push(format!("alter {}table {from_w} rename to {new_name}", if foreign { "foreign " } else { "" }));
+        if d == Dialect::Sqlserver {
+            // sp_rename takes the new name as it is, never quoted.
+            out.push(crate::diff::sqlserver::rename_object(&from_w, &new));
+        } else {
+            out.push(format!("alter {}table {from_w} rename to {new_name}", if foreign { "foreign " } else { "" }));
+        }
         names.push((old, new, old_id.clone(), new_id.clone()));
     }
     if d == Dialect::Postgres {
@@ -10656,7 +10836,7 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
             match split {
                 Some(files) => crate::locks::file_texts(plan, files),
                 None if d == Dialect::Mysql || dsql => plan.runnable().cloned().collect(),
-                None => vec![plan.runnable().map(|s| format!("{};", s.trim_end())).collect::<Vec<_>>().join("\n")],
+                None => vec![plan.runnable().map(|s| crate::diff::ended(s)).collect::<Vec<_>>().join("\n")],
             }
         };
         let run_pieces = async |db: &mut Db, sqls: Vec<String>| -> Result<(Option<String>, crate::locks::Watched), Error> {
@@ -11260,6 +11440,9 @@ async fn checked_against_dump(db: &mut Db, opts: &Options, schemas: &[String], s
         // the plan's own stays as written.
         let sql = if planned.lines().any(|l| l.trim_start().starts_with("--")) {
             planned
+        } else if db.dialect() == Dialect::Sqlserver {
+            // Batch by batch, with the `GO` lines that part them.
+            crate::sql::batches(&planned).iter().map(|b| crate::sql::split_statements(b, Dialect::Sqlserver).iter().map(|st| format!("{};", st.text.trim())).collect::<Vec<_>>().join("\n\n")).collect::<Vec<_>>().join("\nGO\n\n")
         } else {
             crate::sql::split_statements(&planned, db.dialect()).iter().map(|st| format!("{};", st.text.trim())).collect::<Vec<_>>().join("\n\n")
         };
@@ -11287,6 +11470,23 @@ async fn checked_against_dump(db: &mut Db, opts: &Options, schemas: &[String], s
         Ok(Err(NotOwn::Short(lines))) => lines,
     };
     Ok(Ok(dumped))
+}
+
+/// SQL Server's schema as the statements that make it, having no dump tool: the diff engine's plan
+/// from an empty database to this one.
+#[cfg(feature = "cli")]
+async fn sqlserver_dump(db: &mut Db) -> Result<String, Error> {
+    let target = crate::diff::read(db).await?;
+    let alterer = crate::diff::alterer(db).await?;
+    let plan = crate::diff::plan(&crate::diff::Schema::default(), &target, alterer.as_ref());
+    Ok(crate::diff::sqlserver::written(&plan.statements))
+}
+
+/// Without the command line's diff engine nothing writes SQL Server's schema; an app's connection is
+/// never SQL Server's, since sqlx has no driver for it.
+#[cfg(not(feature = "cli"))]
+async fn sqlserver_dump(_: &mut Db) -> Result<String, Error> {
+    Err(Error::new("SQL Server's schema is written by the reylo command".into()))
 }
 
 /// A statement of pg_dump's without the column options a platform stamps on every column it makes,
@@ -11516,6 +11716,7 @@ impl Api {
 
 async fn dump_from(db: &mut Db, opts: &Options, schemas: &[String]) -> Result<String, Error> {
     match db.dialect() {
+        Dialect::Sqlserver => sqlserver_dump(db).await,
         Dialect::Postgres => {
             let version: i64 = db.rows("select current_setting('server_version_num') as v").await?.first().and_then(|r| r.first()?.parse().ok()).unwrap_or(0);
             let mut args: Vec<String> = ["--schema-only", "--no-publications", "--no-subscriptions", "--no-security-labels", "--no-tablespaces"].map(String::from).to_vec();
@@ -12143,7 +12344,7 @@ async fn run_to(db: &mut Db, plan: &[String], then: &[String], expect: &[String]
     let d = db.dialect();
     let expect = crate::catalog::without_comments(expect);
     let expect = &expect[..];
-    let statements: Vec<String> = plan.iter().filter(|s| !s.starts_with("--")).map(|s| format!("{};", s.trim_end().trim_end_matches(';'))).chain(then.iter().cloned()).collect();
+    let statements: Vec<String> = plan.iter().filter(|s| !s.starts_with("--")).map(|s| crate::sql::ended(s)).chain(then.iter().cloned()).collect();
     let differs = |now: &[String]| describe_diff("this database", now, "the target", expect);
     if commits_each_statement(db) || statements.iter().any(|s| runs_alone(s, d)) {
         for s in &statements {
@@ -12155,7 +12356,7 @@ async fn run_to(db: &mut Db, plan: &[String], then: &[String], expect: &[String]
     if d == Dialect::Sqlite {
         db.exec("pragma foreign_keys = off").await?;
     }
-    db.exec("begin").await?;
+    db.exec(begin(d)).await?;
     let result = async {
         db.script(&statements.join("\n")).await?;
         if d == Dialect::Sqlite && db.broken_keys().await? > 0 {
@@ -12209,7 +12410,7 @@ async fn take_to(db: &mut Db, target: &Target, then: &[String], expect: &[String
         db.exec("pragma foreign_keys = off").await?;
     }
     if transactional {
-        db.exec("begin").await?;
+        db.exec(begin(d)).await?;
     }
     let result = async {
         let (renames, plan) = match plan_asked(db, target, true, asking).await? {
@@ -12230,7 +12431,7 @@ async fn take_to(db: &mut Db, target: &Target, then: &[String], expect: &[String
         }
         let mut committed = false;
         for s in statements.iter().chain(then) {
-            if let Err(e) = db.script(&format!("{};", s.trim_end().trim_end_matches(';'))).await {
+            if let Err(e) = db.script(&crate::diff::ended(s)).await {
                 return Err(if committed { Error::new(format!("{}\n{COMMITTED}", e.message)) } else { e });
             }
             committed |= s == crate::diff::COMMIT;
@@ -12977,7 +13178,7 @@ async fn scoped_change(db: &mut Db, history: &mut Db, explaining: &[crate::diff:
     style(db, &mut undo, &target).await.ok()?;
     let mut change = crate::diff::plan(&target, &current, alterer.as_ref());
     style(db, &mut change, &current).await.ok()?;
-    let statements: Vec<String> = undo.runnable().map(|s| format!("{};", s.trim_end().trim_end_matches(';'))).collect();
+    let statements: Vec<String> = undo.runnable().map(|s| crate::diff::ended(s)).collect();
     let lost: Vec<String> = undo.losses.iter().chain(undo.narrowings.iter().map(|(column, _)| column)).map(|l| shown_id(l)).collect();
     (!statements.is_empty() && !change.statements.is_empty()).then(|| (change.sql(), statements, lost))
 }

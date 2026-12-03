@@ -8,7 +8,7 @@ import type { EngineType } from "./engine-type.ts";
 import { statementError } from "./server-errors.ts";
 
 export type { EngineType } from "./engine-type.ts";
-export type Dialect = "postgres" | "sqlite" | "mysql" | "clickhouse";
+export type Dialect = "postgres" | "sqlite" | "mysql" | "clickhouse" | "sqlserver";
 
 /** A diagnostic as Reylo's own tools read it: its place in UTF-8 bytes, Reylo's code, and the database's own code where the database raised it (`server_code`). */
 export type Diagnostic = { message: string; start: number; length: number; code: number; server_code?: string };
@@ -205,7 +205,7 @@ export class EngineCore {
 }
 
 /** The shape of each database's own error code: Postgres's SQLSTATE (whose class never opens with E, as a socket's EPIPE does), MySQL's and ClickHouse's number, SQLite's result code's name. */
-const SERVER_CODE: Record<Dialect, RegExp> = { postgres: /^[0-9A-DF-Z][0-9A-Z]{4}$/, mysql: /^\d+$/, clickhouse: /^\d+$/, sqlite: /^SQLITE_\w+$/ };
+const SERVER_CODE: Record<Dialect, RegExp> = { postgres: /^[0-9A-DF-Z][0-9A-Z]{4}$/, mysql: /^\d+$/, clickhouse: /^\d+$/, sqlserver: /^\d+$/, sqlite: /^SQLITE_\w+$/ };
 
 /**
  * A need's answer. A database's error is one only where it is the statement's (src/server-errors.ts):

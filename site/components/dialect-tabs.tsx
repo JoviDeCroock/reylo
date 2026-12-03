@@ -12,7 +12,7 @@ import { Check, Chevron, DatabaseLogo, useDatabaseMenu } from './database-menu';
  */
 
 /**
- * `<DialectTabs>` shows a strip Postgres | MySQL | SQLite | ClickHouse above the panel of the chosen dialect.
+ * `<DialectTabs>` shows a strip Postgres | MySQL | SQLite | ClickHouse | SQL Server above the panel of the chosen dialect.
  * `<DialectTabs follow>` shows no strip, only the chosen dialect's panel: it follows the choice
  * made elsewhere on the page, as the TypeScript under an example's SQL does (lib/remark-mapper.ts
  * writes those).

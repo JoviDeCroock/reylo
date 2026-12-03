@@ -22,7 +22,7 @@ import type { Members, Structured } from "./rows.ts";
 import type { RowBuilder } from "./row.ts";
 import type { CodecRuntime, Libraries, Plan } from "./codecs.ts";
 
-export type Dialect = "postgres" | "mysql" | "sqlite" | "clickhouse";
+export type Dialect = "postgres" | "mysql" | "sqlite" | "clickhouse" | "sqlserver";
 
 /**
  * pg's Pool, Client and PoolClient; PGlite and its transactions; Neon's Pool and Client;
@@ -186,12 +186,19 @@ export type MysqlClient = MysqlDriverClient | DrizzleDatabase<MysqlDriverClient>
  * back the response's bytes, which Reylo reads itself.
  */
 export type ClickhouseClient = { exec(params: any): PromiseLike<unknown>; query(params: any): PromiseLike<unknown>; insert(params: any): PromiseLike<unknown>; command(params: any): PromiseLike<unknown> };
+/**
+ * mssql's ConnectionPool and Transaction, which make a request for each statement (`request()`),
+ * and a Request of either: input(name, type, value) and query(text) → { recordset }.
+ */
+export type MssqlClient = { request(): unknown; begin?(...args: any[]): unknown; connect?(...args: any[]): unknown } | { input(name: string, ...args: any[]): unknown; query(text: string): PromiseLike<unknown>; batch(text: string): PromiseLike<unknown> };
+/** Every SQL Server client `run` takes, or a transaction or a request taken from one. */
+export type SqlserverClient = MssqlClient;
 /** Every SQLite client `run` takes, or a transaction taken from one. */
 export type SqliteClient = SqliteDriverClient | DrizzleDatabase<SqliteDriverClient | DurableObjectStorage> | DrizzleSqliteTransaction | KnexClient;
 
 // Each dialect's clients are one named union, so a hover over `run` reads
 // `run(client: PostgresClient, …)` rather than listing every client's shape.
-export type ClientFor<D extends Dialect> = D extends "postgres" ? PostgresClient : D extends "mysql" ? MysqlClient : D extends "clickhouse" ? ClickhouseClient : SqliteClient;
+export type ClientFor<D extends Dialect> = D extends "postgres" ? PostgresClient : D extends "mysql" ? MysqlClient : D extends "clickhouse" ? ClickhouseClient : D extends "sqlserver" ? SqlserverClient : SqliteClient;
 
 /** The clients `runSync` takes: the synchronous SQLite drivers, and none for Postgres or MySQL. */
 export type SyncClientFor<D extends Dialect> = D extends "sqlite" ? SyncSqliteDriverClient | DrizzleDatabase<SyncSqliteDriverClient | DurableObjectStorage> | DrizzleSyncSqliteTransaction : never;
@@ -1033,7 +1040,8 @@ function dateText(d: Date): string {
  * placeholder's place in it: the engine's compiled text where a build step wrote one into the
  * module. A query defined by hand without it is taken as written: its `sql` is the statement the
  * database receives, in the database's own placeholders (`$1` on Postgres, `?` on MySQL and
- * SQLite), and its `params` the binding order, one name per value. Nothing in the run time reads
+ * SQLite, `@p_1` on SQL Server, whose driver binds by name), and its `params` the binding order,
+ * one name per value. Nothing in the run time reads
  * a placeholder off the text: only the engine's lexer knows every string and comment of each dialect.
  */
 export function compile(query: QueryModule): { text: string; order: readonly string[]; marks: Marks | undefined } {

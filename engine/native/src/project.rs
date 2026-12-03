@@ -114,6 +114,7 @@ pub fn dialect_of(url: &str) -> Option<&'static str> {
         "postgres" | "postgresql" => Some("postgres"),
         "mysql" | "mariadb" => Some("mysql"),
         "file" | "sqlite" => Some("sqlite"),
+        "sqlserver" | "mssql" => Some("sqlserver"),
         // ClickHouse is named by the URL of its HTTP interface, as an app gives it to
         // @clickhouse/client, after `clickhouse+`: a bare http:// or https:// names no one database.
         "clickhouse+http" | "clickhouse+https" => Some("clickhouse"),

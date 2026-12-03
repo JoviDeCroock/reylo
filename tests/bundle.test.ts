@@ -17,6 +17,7 @@ const OWN: Record<Dialect, string[]> = {
   postgres: ["src/decode.ts"],
   mysql: ["src/decode-mysql.ts"],
   sqlite: ["src/decode-sqlite.ts", "src/error-codes-sqlite.ts"],
+  sqlserver: ["src/decode-sqlserver.ts"],
   clickhouse: ["src/decode-clickhouse.ts"],
 };
 
@@ -48,6 +49,7 @@ const HELD: Record<Dialect, string[]> = {
   mysql: [],
   sqlite: [],
   clickhouse: [],
+  sqlserver: [],
 };
 
 /** "reylo/module", which a module a build step writes imports, from the sources. */
@@ -58,7 +60,7 @@ const MODULE: Record<Dialect, string> = {
   postgres: `import { definePostgresQuery, readNumber, pgDriver } from "reylo/module";\nconst q = definePostgresQuery({ sql: "select 1 as n", params: [], cardinality: "one", columns: [["n", "int"]], readers: { int: readNumber }, drivers: [pgDriver] });`,
   mysql: `import { defineMysqlQuery, mysql2Driver } from "reylo/module";\nconst q = defineMysqlQuery({ sql: "select 1 as n", params: [], cardinality: "one", columns: [["n", "int"]], drivers: [mysql2Driver] });`,
   sqlite: `import { defineSqliteQuery, syncSqliteDriver } from "reylo/module";\nconst q = defineSqliteQuery({ sql: "select 1 as n", params: [], cardinality: "one", columns: [["n", "int"]], drivers: [syncSqliteDriver] });`,
-  clickhouse: `import { defineClickhouseQuery } from "reylo/module";\nconst q = defineClickhouseQuery({ sql: "select 1 as n", params: [], cardinality: "one", columns: [["n", "int"]] });`,
+  clickhouse: `import { defineClickhouseQuery } from "reylo/module";\nconst q = defineClickhouseQuery({ sql: "select 1 as n", params: [], cardinality: "one", columns: [["n", "int"]] });`,  sqlserver: `import { defineSqlserverQuery } from "reylo/module";\nconst q = defineSqlserverQuery({ sql: "select 1 as n", params: [], cardinality: "one", columns: [["n", "int"]] });`,
 };
 
 /** A bundle of `module`, the text a build step writes, which runs its query with `.run()`: the files it holds and its text. */

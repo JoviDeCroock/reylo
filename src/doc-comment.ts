@@ -8,7 +8,7 @@ export type Leading = { prose: string; end: number };
 
 /**
  * The whitespace before a statement's first token, as each dialect reads it (`engine/core/src/lexical.rs`):
- * ASCII's, with the vertical tab (on SQLite only inside a run another space starts), a byte-order mark on SQLite, and on ClickHouse Unicode's spaces too. A no-break
+ * ASCII's, with the vertical tab (on SQLite only inside a run another space starts), a byte-order mark on SQLite, every control character on SQL Server, and on ClickHouse Unicode's spaces too. A no-break
  * space is a character of a name elsewhere, so JavaScript's `\s`, which takes it, reads a comment
  * after one as the statement's leading comment where the database reads a name first.
  */
@@ -17,6 +17,7 @@ const SPACES: Record<Dialect | "none", RegExp> = {
   mysql: /^[ \t\n\r\f\v]*/,
   sqlite: /^(?:[ \t\n\r\f][ \t\n\r\f\v]*|\ufeff)*/,
   clickhouse: /^[ \t\n\r\f\v\u0085\u00a0\u180e\u2000-\u200d\u2028\u2029\u202f\u205f\u2060\u3000\ufeff]*/,
+  sqlserver: /^[\x00-\x20]*/,
   none: /^[ \t\n\r\f\v]*/,
 };
 
@@ -39,12 +40,13 @@ export function leadingComment(sql: string, dialect?: Dialect): Leading {
     const at = i + ws.length;
     const ch = sql[at];
     const next = sql[at + 1];
-    // Postgres ends a line at a bare carriage return too, and `\r\n` is one line end.
-    const blankBefore = (ws.match(dialect === "postgres" ? /\r\n?|\n/g : /\n/g)?.length ?? 0) > 1;
+    // Postgres and SQL Server end a line at a bare carriage return too, and `\r\n` is one line end.
+    const crEnds = dialect === "postgres" || dialect === "sqlserver";
+    const blankBefore = (ws.match(crEnds ? /\r\n?|\n/g : /\n/g)?.length ?? 0) > 1;
     const lineComment = (ch === "-" && next === "-" && !(dialect === "mysql" && at + 2 < sql.length && sql.charCodeAt(at + 2) > 32 && sql.charCodeAt(at + 2) !== 127)) || (ch === "#" && (dialect === "mysql" || (dialect === "clickhouse" && (next === " " || next === "!")))) || (ch === "/" && next === "/" && dialect === "clickhouse");
     if (lineComment) {
-      // Postgres ends a `--` comment at a carriage return as at a line feed.
-      const lineEnd = (dialect === "postgres" ? /[\r\n]/g : /\n/g);
+      // Postgres and SQL Server end a `--` comment at a carriage return as at a line feed.
+      const lineEnd = (crEnds ? /[\r\n]/g : /\n/g);
       lineEnd.lastIndex = at;
       const stop = lineEnd.exec(sql)?.index ?? -1;
       const text = sql.slice(at + (ch === "#" ? 1 : 2), stop === -1 ? sql.length : stop);
@@ -59,7 +61,7 @@ export function leadingComment(sql: string, dialect?: Dialect): Leading {
       let j = at + 2;
       while (j < sql.length && depth > 0) {
         if (sql.startsWith("*/", j)) { depth--; j += 2; }
-        else if ((dialect === "postgres" || dialect === "clickhouse") && sql.startsWith("/*", j)) { depth++; j += 2; }
+        else if ((dialect === "postgres" || dialect === "clickhouse" || dialect === "sqlserver") && sql.startsWith("/*", j)) { depth++; j += 2; }
         else j++;
       }
       const text = sql.slice(at + 2, depth === 0 ? j - 2 : sql.length);

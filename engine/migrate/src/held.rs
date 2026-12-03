@@ -385,7 +385,7 @@ pub(crate) fn written(text: &str, d: Dialect) -> Result<(), Error> {
     let grammar = match d {
         Dialect::Postgres => syntax::Dialect::Postgres,
         Dialect::Sqlite => syntax::Dialect::Sqlite,
-        Dialect::Mysql => return Ok(()),
+        Dialect::Mysql | Dialect::Sqlserver => return Ok(()),
     };
     let tree = syntax::parse(grammar, text);
     let tokens = tokens(&tree);

@@ -68,13 +68,15 @@ const BUILD_IDLE = 250;
  * host and path, as each dialect's engine reads them (engine/native/src/): libpq's, among them
  * `user`, which names the role as the URL's user part does, and `options`, which may set the
  * search path a name is read through; mysql2's socket; and ClickHouse's database, the header that
- * names it, and the path in front of its interface. They name a session's entries with its server
- * (`#server`), as `server` in rust/reylo-build/src/analysis.rs names them.
+ * names it, and the path in front of its interface; and SQL Server's database, a name the engine reads
+ * in any case. They name a session's entries with its server (`#server`), as `server` in
+ * rust/reylo-build/src/analysis.rs names them.
  */
 const CHOOSING: Record<Dialect, readonly string[]> = {
   postgres: ["dbname", "host", "hostaddr", "options", "port", "user"],
   mysql: ["socket", "socketPath"],
   clickhouse: ["ch_database", "clickhouse_setting_database", "http_header_x-clickhouse-database", "pathname"],
+  sqlserver: ["database"],
   sqlite: [],
 };
 
@@ -704,7 +706,7 @@ function serverName(url: string, dialect: Dialect): string {
   const [authority, path] = p < 0 ? [rest, ""] : [rest.slice(0, p), rest.slice(p)];
   const a = authority.lastIndexOf("@");
   const [user, host] = a < 0 ? ["", authority] : [authority.slice(0, a).split(":")[0]!, authority.slice(a + 1)];
-  const chosen = query ? query.split("&").filter((pair) => CHOOSING[dialect].includes(listed(pair))) : [];
+  const chosen = query ? query.split("&").filter((pair) => CHOOSING[dialect].includes(dialect === "sqlserver" ? listed(pair).toLowerCase() : listed(pair))) : [];
   return `${scheme}://${user}@${host}${path}${chosen.length ? `?${chosen.join("&")}` : ""}`;
 }
 

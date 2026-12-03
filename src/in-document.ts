@@ -3,7 +3,7 @@
 // only where the type says a non-finite float or decimal stands (src/values.ts, `numbersInJson`).
 import { bareName, isMysqlSet, type EngineType } from "./engine-type.ts";
 
-type Dialect = "postgres" | "mysql" | "sqlite" | "clickhouse";
+type Dialect = "postgres" | "mysql" | "sqlite" | "clickhouse" | "sqlserver";
 
 /** Any JSON value, as a module names it: the type `reylo` exports. */
 export const JSON_TYPE = "Json";
@@ -110,7 +110,8 @@ export function inDocument(t: EngineType, dialect: Dialect, inUnion = false): st
       const text = [...(t.nan ? ["NaN"] : []), ...(t.infinity ? ["Infinity", "-Infinity"] : [])];
       return ["number", ...text.map((x) => JSON.stringify(x))].join(" | ");
     }
-    case "text": case "uuid": case "bytes": case "date": case "instant": case "datetime": case "time": case "duration": case "range": case "multirange": case "xml": return "string";
+    // A date-time with its offset is its ISO 8601 text, as SQL Server's `for json` writes a `datetimeoffset`.
+    case "text": case "uuid": case "bytes": case "date": case "instant": case "datetime": case "zoned_datetime": case "time": case "duration": case "range": case "multirange": case "xml": return "string";
     case "array": case "struct": case "union": case "enum": case "tuple": case "json": case "table": case "intersection": case "tagged_union": case "null": case "unknown": return undefined;
     default: return JSON_TYPE;
   }

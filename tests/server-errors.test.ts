@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { CLICKHOUSE_CODES } from "../src/error-codes-clickhouse.ts";
 import { MYSQL_CODES } from "../src/error-codes-mysql.ts";
-import { CLICKHOUSE_INFERRED, CLICKHOUSE_PRIVILEGE, CLICKHOUSE_SERVER, keptError, MYSQL_PRIVILEGE, MYSQL_SERVER, statementError } from "../src/server-errors.ts";
+import { CLICKHOUSE_INFERRED, CLICKHOUSE_PRIVILEGE, CLICKHOUSE_SERVER, keptError, MYSQL_PRIVILEGE, MYSQL_SERVER, SQLSERVER_PRIVILEGE, SQLSERVER_STATEMENT, statementError } from "../src/server-errors.ts";
 
 const rust = readFileSync(new URL("../engine/native/src/server_errors.rs", import.meta.url), "utf8");
 
@@ -15,6 +15,11 @@ function list(name: string): string {
 }
 const named = (name: string) => [...list(name).matchAll(/\((\d+), "(\w+)"\)/g)].map(([, n, s]) => [Number(n), s!] as const);
 const runs = (name: string) => [...list(name).matchAll(/\((\d+), (\d+)\)/g)].map(([, a, b]) => [Number(a), Number(b)] as const);
+
+test("SQL Server's numbers for the statement's own errors and for a privilege are the engine's", () => {
+  assert.deepEqual(SQLSERVER_STATEMENT, runs("SQLSERVER_STATEMENT"));
+  assert.deepEqual([...SQLSERVER_PRIVILEGE], [...list("SQLSERVER_PRIVILEGE").matchAll(/\d+/g)].map(([n]) => Number(n)));
+});
 
 test("the TypeScript lists of errors about the server's state and about privileges are the engine's, each name at its number", () => {
   for (const [rustName, codes, ours] of [["MYSQL_SERVER", MYSQL_CODES, MYSQL_SERVER], ["CLICKHOUSE_SERVER", CLICKHOUSE_CODES, CLICKHOUSE_SERVER], ["MYSQL_PRIVILEGE", MYSQL_CODES, MYSQL_PRIVILEGE], ["CLICKHOUSE_PRIVILEGE", CLICKHOUSE_CODES, CLICKHOUSE_PRIVILEGE], ["CLICKHOUSE_INFERRED", CLICKHOUSE_CODES, CLICKHOUSE_INFERRED]] as const) {
@@ -62,6 +67,10 @@ test("an error is the statement's by its database's code, and one no list knows 
     [["clickhouse", "241"], false],
     [["clickhouse", "1000000"], false],
     [["sqlite", "SQLITE_ERROR"], true],
+    // SQL Server: `row_number()` without `over` is the statement's; a Windows account the server could not look up, and a deadlock, are not.
+    [["sqlserver", "10753"], true],
+    [["sqlserver", "8198"], false],
+    [["sqlserver", "1205"], false],
     [["sqlite", "SQLITE_AUTH"], true],
     [["sqlite", "SQLITE_BUSY"], false],
     [["sqlite", "SQLITE_IOERR_READ"], false],
@@ -71,7 +80,7 @@ test("an error is the statement's by its database's code, and one no list knows 
 });
 
 test("an analysis refused for a privilege is not kept, nor one the server refused for its own reason", () => {
-  for (const [dialect, code, kept] of [["postgres", "42703", true], ["postgres", "42501", false], ["postgres", "40P01", false], ["mysql", "1054", true], ["mysql", "1142", false], ["mysql", "1045", false], ["mysql", "1213", false], ["clickhouse", "47", true], ["clickhouse", "497", false], ["clickhouse", "394", false], ["clickhouse", "636", false], ["sqlite", "SQLITE_ERROR", true]] as const) {
+  for (const [dialect, code, kept] of [["postgres", "42703", true], ["postgres", "42501", false], ["postgres", "40P01", false], ["mysql", "1054", true], ["mysql", "1142", false], ["mysql", "1045", false], ["mysql", "1213", false], ["clickhouse", "47", true], ["clickhouse", "497", false], ["clickhouse", "394", false], ["clickhouse", "636", false], ["sqlite", "SQLITE_ERROR", true], ["sqlserver", "207", true], ["sqlserver", "229", false], ["sqlserver", "916", false]] as const) {
     assert.equal(keptError(dialect, code), kept, `${dialect} ${code}`);
   }
 });
