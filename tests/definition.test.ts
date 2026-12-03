@@ -111,5 +111,8 @@ test("a project that emits declarations writes the type of a value that holds a 
   writeFileSync(join(root, "tsconfig.emit.json"), JSON.stringify({ ...tsconfig, compilerOptions, include: ["emit.ts"] }));
   const run = spawnSync(process.execPath, [join(ROOT, "node_modules", "typescript", "bin", "tsc"), "--runExternalCode", "-p", "tsconfig.emit.json"], { cwd: root, encoding: "utf8" });
   assert.equal(run.status, 0, run.stdout + run.stderr);
-  assert.match(readFileSync(join(root, "out", "emit.d.ts"), "utf8"), /export declare const handle: import\("reylo"\)\.Query<\{\s+after: number;/);
+  const emitted = readFileSync(join(root, "out", "emit.d.ts"), "utf8");
+  assert.match(emitted, /export declare const handle: import\("reylo"\)\.Query<\{\s+after: number;/);
+  // The Standard Query member is named by the module's exported type, not written out.
+  assert.match(emitted, /\n\s+readonly "~standard": import\("[^"]*posts\.sql"\)\.StandardQuery;\n/);
 });

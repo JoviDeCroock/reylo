@@ -417,10 +417,11 @@ test("postgres: a built import's columns decode the types the database created a
     // statement's total order (`order by id`) as the literal `true`.
     await closeSessions();
     const declared = (await declarations(root, { "notes.sql": sql }))["notes.sql"]!;
-    const line = declared.split("\n").find((l) => l.includes(`readonly "~standard"`));
+    assert.ok(declared.includes(`\n  readonly "~standard": StandardQuery;\n`), declared);
+    const line = declared.split("\n").find((l) => l.startsWith("export interface StandardQuery "));
     assert.equal(
       line,
-      `  readonly "~standard": { readonly query: { readonly columns: readonly [{ readonly name: "id"; decode(value: string): number }, { readonly name: "mood"; decode(value: string): "happy" | "sad" }, { readonly name: "moods"; decode(value: string): ("happy" | "sad" | null)[] }, { readonly name: "prefs"; decode(value: string): Record<string, string | null> }, { readonly name: "history"; decode(value: string): (Record<string, string | null> | null)[] }, { readonly name: "at"; decode(value: string): string }, { readonly name: "big"; decode(value: string): bigint }]; readonly ordered: true } };`,
+      `export interface StandardQuery { readonly query: { readonly columns: readonly [{ readonly name: "id"; decode(value: string): number }, { readonly name: "mood"; decode(value: string): "happy" | "sad" }, { readonly name: "moods"; decode(value: string): ("happy" | "sad" | null)[] }, { readonly name: "prefs"; decode(value: string): Record<string, string | null> }, { readonly name: "history"; decode(value: string): (Record<string, string | null> | null)[] }, { readonly name: "at"; decode(value: string): string }, { readonly name: "big"; decode(value: string): bigint }]; readonly ordered: true } }`,
     );
     // Of two columns with one name the row keeps the last, while `columns` lists both: a JSON column
     // only `columns` names still has its type imported.

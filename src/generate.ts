@@ -11,7 +11,7 @@ import { Session } from "./analyze.ts";
 import { leadingComment, statementAfter, docComment } from "./doc-comment.ts";
 import { compiledText, DEFINE, moduleDefinition, moduleImports, moduleInputOf, moduleLibraries, type ModuleInput } from "./loader.ts";
 import { moduleTypes } from "./module-types.ts";
-import { exportName, RESERVED, reyloImport, standardMember } from "./query-module.ts";
+import { exportName, RESERVED, reyloImport, standardQuery } from "./query-module.ts";
 import { geojsonTypesProblem, libraryProblem, PROJECT_FILE } from "./project.ts";
 import type { Lexed } from "./engine.ts";
 import type { Library } from "./codecs.ts";
@@ -160,13 +160,13 @@ async function queryOf(name: string, file: string, base: string): Promise<Query 
   if (types.diagnostics.length) return types.diagnostics.map((d) => `${where}:${place(sql, d.start)}: ${d.message}`);
   const { imports } = moduleImports(input);
   const definition = moduleDefinition(input, { raw: JSON.stringify(input.raw), sql: JSON.stringify(compiledText(input)), params: JSON.stringify(input.params), piece: (name) => `reylo.${name}` }, true);
-  const standard = standardMember(types.columns, input.analysis.ordered);
+  const standard = standardQuery(types.columns, input.analysis.ordered);
   // The literal types go in the Query type directly rather than through the namespace's aliases,
   // so a hover shows the row's shape, as the content mapper declares it.
   const queryType = [
     `Query<${types.params}, ${types.row}, ${JSON.stringify(types.cardinality)}, ${JSON.stringify(input.dialect)}, ${types.queryError}> & {`,
     `  readonly source: string;`,
-    ...(standard === undefined ? [] : [`  ${standard};`]),
+    ...(standard === undefined ? [] : [`  readonly "~standard": ${name}.StandardQuery;`]),
     `}`,
   ].join("\n");
   const leading = leadingComment(sql, input.dialect);
@@ -177,6 +177,7 @@ async function queryOf(name: string, file: string, base: string): Promise<Query 
     `  type Params = ${indent(types.params)};`,
     `  type Row = ${indent(types.row)};`,
     `  type QueryError = ${indent(types.queryError)};`,
+    ...(standard === undefined ? [] : [`  interface StandardQuery ${indent(standard)}`]),
     `}`,
   ].join("\n");
   // A type names GeoJSON's only where the project's codecs say so, and outside the doc comments a

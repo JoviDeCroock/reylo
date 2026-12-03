@@ -128,6 +128,9 @@ test("reylo generate typescript writes one module that type-checks with no conte
   // The statement's leading comment documents its export, as it does an import's.
   assert.match(text, /\/\*\*\n \* One user, by id\.\n[\s\S]*\*\/\nexport const getUser = reylo\.defineSqliteQuery\(\{\n  sql: /);
   assert.match(text, /\nexport declare namespace getUser \{\n  type Params = \{ id: number \};\n  type Row = \{ id: number; name: string; bio: string \| null \};\n/);
+  // The Standard Query member's type is the namespace's StandardQuery, which a hover names in a line.
+  assert.match(text, /\n  readonly "~standard": getUser\.StandardQuery;\n/);
+  assert.match(text, /\n  interface StandardQuery \{ readonly query: \{ readonly columns: readonly \[\{ readonly name: "id"; decode\(value: [^)]*\): number \}/);
   assert.equal(typecheck(root), "");
   const run = spawnSync(process.execPath, [join(root, "src", "main.ts")], { cwd: root, encoding: "utf8" });
   assert.equal(run.status, 0, run.stderr);
