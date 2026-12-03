@@ -48,7 +48,7 @@ function types(text: string): { params: string; row: string } {
 }
 
 /** How many rows a declaration says the statement returns: its query's cardinality. */
-const returns = (text: string): string => /^declare const query: Query<[\s\S]*?, "(one|maybeOne|many|none)", "clickhouse", QueryError>/m.exec(text)?.[1] ?? "";
+const returns = (text: string): string => /^declare const [\w$]+: Query<[\s\S]*?, "(one|maybeOne|many|none)", "clickhouse", QueryError>/m.exec(text)?.[1] ?? "";
 
 /** Each diagnostic of a file, as its message and the text it marks. */
 const marked = (sql: string, diagnostics: { messageText: string; start: number; length: number }[]) => diagnostics.map((d) => [d.messageText, sql.slice(d.start, d.start + d.length)]);
@@ -410,11 +410,11 @@ test("ClickHouse: a select is typed from the server's own description, nullabili
     assert.deepEqual(types(out["labelled.sql"]!), { params: "{ suffix: string; plan: string; since: string }", row: "{ label: string; on_plan: number }" });
     assert.deepEqual(types(out["since.sql"]!), { params: "{ since: string }", row: "{ id: bigint }" });
     assert.deepEqual(types(out["by_day.sql"]!), { params: "{ zone: string }", row: "{ day: string; n: bigint }" });
-    assert.match(out["more.sql"]!, /^declare const query: Query<\{ more: number \}, bigint, "one", "clickhouse", QueryError>/m);
+    assert.match(out["more.sql"]!, /^declare const more: Query<\{ more: number \}, bigint, "one", "clickhouse", QueryError>/m);
     assert.deepEqual(types(out["either.sql"]!), { params: "Record<never, never>", row: "{ v: string }" });
     assert.equal(types(out["variant.sql"]!).row, "{ list: string | number[] | null; named: bigint | { n: number; s: string | null } | null; pair: bigint | [number, string] | null; pairs: string | { key: string; value: number }[] | null; listed: (string | number[] | null)[]; small: bigint | number | null }");
     // One column with no name of its own is the statement's value.
-    assert.match(out["total.sql"]!, /^declare const query: Query<Record<never, never>, string, "one", "clickhouse", QueryError>/m);
+    assert.match(out["total.sql"]!, /^declare const total: Query<Record<never, never>, string, "one", "clickhouse", QueryError>/m);
 
     const user = await built(root, "user", files["user.sql"]);
     assert.deepEqual(await user.run(db.client, { id: 1 }), { id: 1n, name: "ada", email: null, age: 36, balance: "1.5", created: "2026-01-02T03:04:05.678Z", role: "admin", tags: ["a", "b"], meta: [{ key: "logins", value: 3 }], spot: { x: 1.5, y: 2.5 }, plan: "pro" });

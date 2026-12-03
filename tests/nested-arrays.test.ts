@@ -1,7 +1,8 @@
 // `allow_nested_arrays: true` in the project file: a Postgres array column typed at any depth.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { moduleTypes, reyloImport } from "../src/module-types.ts";
+import { moduleTypes } from "../src/module-types.ts";
+import { reyloImport } from "../src/query-module.ts";
 import { playResult } from "../src/play-result.ts";
 import type { Analysis } from "../src/engine.ts";
 

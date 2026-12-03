@@ -33,7 +33,8 @@ import { createClient } from '@clickhouse/client';
 import { Session } from '../../src/analyze.ts';
 import { ident, orNull, renderParamType, renderType } from '../../src/render.ts';
 import { docComment, leadingComment, statementAfter } from '../../src/doc-comment.ts';
-import { queryErrorType, reyloImport, standardColumnsType } from '../../src/module-types.ts';
+import { queryErrorType, standardColumnsType } from '../../src/module-types.ts';
+import { queryModule } from '../../src/query-module.ts';
 import type { Analysis } from '../../src/engine.ts';
 import { analysisWithBases } from '../../src/engine-type.ts';
 import { descriptor } from '../../src/analyze-api.ts';
@@ -122,8 +123,8 @@ function compile(sql: string, dialect: Dialect): string {
 // ---- The module, as src/mapper.ts renders it ----
 
 /**
- * The module src/mapper.ts's `transform` returns for the statement, copied from there (keep the two
- * in step): `written` is the file's text, declared as `raw`, and `sql` what the engine reads; the
+ * The module src/mapper.ts's `transform` returns for the statement, written as it writes it
+ * (src/query-module.ts): `written` is the file's text, declared as `raw`, and `sql` what the engine reads; the
  * module's `sql` is the engine's compiled text, without the comment naming the file that the run
  * time adds where it sends the statement.
  * One change: a typed JSON parameter takes the type computed from its schema (`json`), where the
@@ -140,23 +141,7 @@ async function render(session: Session, source: string, written: string, sql: st
     const leading = leadingComment(written, project.dialect);
     const prose = leading.prose;
     const shown = statementAfter(written, leading);
-    return [
-      reyloImport(paramsType, rowType, columns ?? ''),
-      `export type Params = ${paramsType};`,
-      `export type Row = ${rowType};`,
-      `export type QueryError = ${queryError};`,
-      `export declare const sql: ${JSON.stringify(compiled)};`,
-      `export declare const raw: ${JSON.stringify(written)};`,
-      `export declare const params: readonly [${names.map((n) => JSON.stringify(n)).join(', ')}];`,
-      `${docComment(prose, shown)}declare const query: Query<${paramsType}, ${rowType}, ${JSON.stringify(cardinality)}, ${JSON.stringify(project.dialect)}, QueryError> & {`,
-      `  readonly sql: typeof sql;`,
-      `  readonly raw: typeof raw;`,
-      `  readonly source: string;`,
-      ...(columns === undefined && !ordered ? [] : [`  readonly "~standard": { readonly query: { ${[columns === undefined ? "" : `readonly columns: ${columns}`, ordered ? "readonly ordered: true" : ""].filter(Boolean).join("; ")} } };`]),
-      `};`,
-      `export default query;`,
-      ``,
-    ].join('\n');
+    return queryModule({ fileName: source, params: paramsType, row: rowType, cardinality, dialect: project.dialect, queryError, doc: docComment(prose, shown), texts: { sql: compiled, raw: written, names }, columns, ordered });
   };
   let names: string[] = [];
   try {
@@ -437,7 +422,7 @@ function indent(text: string) {
 
 /** The module's parameters, row and row count on one line. */
 function summary(module: string): string {
-  const m = /^declare const query: Query<(.*)> & \{$/m.exec(module);
+  const m = /^declare const [\w$]+: Query<(.*)> & \{$/m.exec(module);
   return m ? m[1]!.replace(/, "(postgres|mysql|sqlite|clickhouse)", QueryError$/, '') : module;
 }
 

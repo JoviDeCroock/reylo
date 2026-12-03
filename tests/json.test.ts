@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { sqlModule } from "../src/loader.ts";
-import { reyloImport } from "../src/module-types.ts";
+import { reyloImport } from "../src/query-module.ts";
 import { closeSessions, declarations, driver, DRIVERS, INDEX, MODULE, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT, transform } from "./helpers.ts";
 
 // A `json` or `jsonb` value that nothing in the schema or the statement gives a shape is any JSON

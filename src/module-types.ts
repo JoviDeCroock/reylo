@@ -66,19 +66,6 @@ function paramType(q: Analysis["params"][number], rendered: string): string {
 }
 
 /**
- * The module's import from `reylo`: `Query`, and `Json` and `JsonInput` where one of `types` names
- * it. Comments, string literal types and a key of either name are left out of the search, so that the module never
- * imports a name it does not use. Strings and comments are read in one pass, from the left, so a
- * comment's delimiter inside a quoted name (`"/*"`) starts no comment, nor a quote inside a comment
- * a string.
- */
-export function reyloImport(...types: string[]): string {
-  const text = types.join("\n").replace(/"(?:[^"\\]|\\.)*"|\/\*[\s\S]*?\*\//g, (m) => (m.startsWith('"') ? '""' : ""));
-  const names = ["Json", "JsonInput", "NestedArray"].filter((name) => new RegExp(`(?<![\\w$])${name}(?![\\w$]|\\s*\\??:)`).test(text));
-  return `import type { ${names.map((name) => `${name}, `).join("")}Query } from "reylo";`;
-}
-
-/**
  * A column's comment as the doc comment of the field that reads it, for an editor's hover: on one
  * line where the comment has one, else a block of lines after `indent` (src/doc-comment.ts), and
  * nothing where there is none.

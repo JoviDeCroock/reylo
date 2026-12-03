@@ -6,7 +6,8 @@ import { createHash } from "node:crypto";
 import { dirname, relative, sep } from "node:path";
 import { serve } from "./rpc.ts";
 import { anyEngine, DIAGNOSTIC, type Lexed } from "./engine.ts";
-import { moduleTypes, queryErrorType, reyloImport, withinFile } from "./module-types.ts";
+import { moduleTypes, queryErrorType, withinFile } from "./module-types.ts";
+import { queryModule } from "./query-module.ts";
 import { decimalLibraryProblem, geojsonTypesProblem, libraryProblem, PROJECT_FILE, PROJECT_FILES, resolveProject } from "./project.ts";
 import type { Codecs } from "./codecs.ts";
 import { Session } from "./analyze.ts";
@@ -99,7 +100,7 @@ export function mapperHandlers(): MapperHandlers {
         diagnostics.push(diag(size, `The content mapper has no project for this file; restart the TypeScript server.`, 0, 1, DIAGNOSTIC.noProject));
         const leading = leadingComment(sql);
         const doc = docComment(leading.prose, statementAfter(sql, leading));
-        const text = `import type { Query } from "reylo";\nexport type Params = unknown;\nexport type Row = unknown;\nexport type QueryError = import("reylo").QueryError;\n${doc}declare const query: Query<unknown, unknown, "many", "postgres">;\nexport default query;\n`;
+        const text = queryModule({ fileName: p.fileName, params: "unknown", row: "unknown", cardinality: "many", dialect: "postgres", queryError: `import("reylo").QueryError`, queryErrorOfQuery: `import("reylo").QueryError<"postgres">`, doc });
         return { extension: ".ts" as const, ...reportDiagnostics(diagnostics), text, mappings: mapToStatement(text, sql) };
       }
       // The analysis first, and the dialect from the session after it: a session whose `direct_url`
@@ -122,34 +123,8 @@ export function mapperHandlers(): MapperHandlers {
       const leading = leadingComment(sql, dialect);
       const emit = (compiled: string | undefined, paramsType: string, rowType: string, cardinality: string, names: string[], queryError = queryErrorType(dialect, undefined), columns?: string, ordered = false) => {
         const written = statementAfter(sql, leading);
-        const text = [
-          reyloImport(paramsType, rowType, columns ?? ""),
-          `export type Params = ${paramsType};`,
-          `export type Row = ${rowType};`,
-          `export type QueryError = ${queryError};`,
-          `export declare const sql: ${compiled === undefined ? "string" : JSON.stringify(compiled)};`,
-          `export declare const raw: ${JSON.stringify(sql)};`,
-          `export declare const params: readonly [${names.map((n) => JSON.stringify(n)).join(", ")}];`,
-          // The literal types go in the Query type directly rather than through the aliases, so a
-          // hover shows the row's shape (`{ id: number; ... } | null`) and not `Row | null`. The two
-          // texts go in by `typeof`, so a hover over the query names them and one over its `sql`
-          // shows the statement.
-          `${docComment(leading.prose, written, outcome.ok ? [...(outcome.analysis.notes ?? []), ...(outcome.unverified ? [`reylo: ${outcome.unverified}`] : [])].join("\n\n") : undefined)}declare const query: Query<${paramsType}, ${rowType}, ${JSON.stringify(cardinality)}, ${JSON.stringify(dialect)}, QueryError> & {`,
-          `  readonly sql: typeof sql;`,
-          `  readonly raw: typeof raw;`,
-          // Every build step writes the file's path into the module, so an import's source is never
-          // missing. Its text is not given: the build reads the root from the file's own project,
-          // which may not be the project the type check opened.
-          `  readonly source: string;`,
-          // Each output column's name and decoder, which a driver that decodes each value once as it
-          // reads it calls: typed column by column, so it knows what each gives. A total order is the
-          // literal `true`, which a driver's signature can require of a query it compares results of
-          // by position.
-          ...(columns === undefined && !ordered ? [] : [`  readonly "~standard": { readonly query: { ${[columns === undefined ? "" : `readonly columns: ${columns}`, ordered ? "readonly ordered: true" : ""].filter(Boolean).join("; ")} } };`]),
-          `};`,
-          `export default query;`,
-          ``,
-        ].join("\n");
+        const notes = outcome.ok ? [...(outcome.analysis.notes ?? []), ...(outcome.unverified ? [`reylo: ${outcome.unverified}`] : [])].join("\n\n") : undefined;
+        const text = queryModule({ fileName: p.fileName, params: paramsType, row: rowType, cardinality, dialect, queryError, doc: docComment(leading.prose, written, notes), texts: { sql: compiled, raw: sql, names }, columns, ordered });
         return { extension: ".ts" as const, ...reportDiagnostics(diagnostics), text, mappings: mapToStatement(text, sql) };
       };
 

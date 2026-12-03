@@ -629,7 +629,7 @@ test("on a server, a URL that fails reads that server's own entry and no other's
       await sqlModule(join(root, "b.sql"), statement);
       const declared = (await mapper.transform!({ fileName: join(root, "a.sql"), content: statement, projectHandle })) as { text: string } & Reported;
       assert.deepEqual(reportedDiagnostics(declared), []);
-      assert.match(declared.text, /\n \* reylo: cannot connect to the database at 127\.0\.0\.1:\d+\/reylo_offline_\d+ \(DATABASE_URL in \.env\): .+; building from reylo\/\.cache\/, analyzed \d{4}-\d\d-\d\d\n \*\/\ndeclare const query: /);
+      assert.match(declared.text, /\n \* reylo: cannot connect to the database at 127\.0\.0\.1:\d+\/reylo_offline_\d+ \(DATABASE_URL in \.env\): .+; building from reylo\/\.cache\/, analyzed \d{4}-\d\d-\d\d\n \*\/\ndeclare const a: /);
     } finally {
       await mapper.closeProject!({ projectHandle });
       for (const session of Session.opened()) await session.close();

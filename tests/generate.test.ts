@@ -7,7 +7,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlink
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { exportName, gather, generate } from "../src/generate.ts";
+import { gather, generate } from "../src/generate.ts";
+import { exportName, queryName } from "../src/query-module.ts";
 import { closeSessions, DRIVERS, pgLive, postgresDatabase, ROOT } from "./helpers.ts";
 
 const CLI = join(ROOT, "src", "cli.ts");
@@ -60,6 +61,14 @@ test("an export is named after its file in camelCase", () => {
   assert.equal(exportName("1st"), undefined);
   assert.equal(exportName("é"), undefined);
   assert.equal(exportName("__"), undefined);
+});
+
+test("a .sql file's module declares its query under the name its export takes, else as query", () => {
+  assert.equal(queryName("/app/queries/list_todos.sql"), "listTodos");
+  assert.equal(queryName("C:\\app\\get-user.sql"), "getUser");
+  assert.equal(queryName("list users.v2.sql"), "listUsersV2");
+  // No name, a reserved word, or a value the module declares beside the query.
+  for (const file of ["1_init.sql", "é.sql", "_.sql", "delete.sql", "default.sql", "sql.sql", "raw.sql", "params.sql"]) assert.equal(queryName(file), "query", file);
 });
 
 test("the files the paths name, as rust/reylo-build/src/file-cases.json says, as reylo generate rust-sqlx reads them", () => {

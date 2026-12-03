@@ -10,7 +10,8 @@ import { styleText } from "node:util";
 import { Session } from "./analyze.ts";
 import { leadingComment, statementAfter, docComment } from "./doc-comment.ts";
 import { compiledText, DEFINE, moduleDefinition, moduleImports, moduleInputOf, moduleLibraries, type ModuleInput } from "./loader.ts";
-import { moduleTypes, reyloImport } from "./module-types.ts";
+import { moduleTypes } from "./module-types.ts";
+import { exportName, RESERVED, reyloImport, standardMember } from "./query-module.ts";
 import { geojsonTypesProblem, libraryProblem, PROJECT_FILE } from "./project.ts";
 import type { Lexed } from "./engine.ts";
 import type { Library } from "./codecs.ts";
@@ -30,11 +31,6 @@ const MARK = "// Written by `reylo generate typescript`";
 
 /** The directories a directory's search leaves out: dependencies and build output, as `reylo generate rust-sqlx` does (rust/reylo-build/src/files.rs). */
 const SKIPPED = new Set(["node_modules", "dist", "build", "out", "target", "coverage"]);
-
-/** Names no export may take: JavaScript's reserved words, those of strict code and modules, and `reylo`, the module's own import of the run time. The module's other imports are capitalized, as no export is. */
-const RESERVED = new Set(
-  "break case catch class const continue debugger default delete do else enum export extends false finally for function if import in instanceof new null return super switch this throw true try typeof var void while with yield let static implements interface package private protected public await arguments eval undefined reylo".split(" "),
-);
 
 const paint = (format: Parameters<typeof styleText>[0], text: string) => styleText(format, text);
 
@@ -164,13 +160,13 @@ async function queryOf(name: string, file: string, base: string): Promise<Query 
   if (types.diagnostics.length) return types.diagnostics.map((d) => `${where}:${place(sql, d.start)}: ${d.message}`);
   const { imports } = moduleImports(input);
   const definition = moduleDefinition(input, { raw: JSON.stringify(input.raw), sql: JSON.stringify(compiledText(input)), params: JSON.stringify(input.params), piece: (name) => `reylo.${name}` }, true);
-  const standard = [types.columns === undefined ? "" : `readonly columns: ${types.columns}`, input.analysis.ordered ? "readonly ordered: true" : ""].filter(Boolean);
+  const standard = standardMember(types.columns, input.analysis.ordered);
   // The literal types go in the Query type directly rather than through the namespace's aliases,
   // so a hover shows the row's shape, as the content mapper declares it.
   const queryType = [
     `Query<${types.params}, ${types.row}, ${JSON.stringify(types.cardinality)}, ${JSON.stringify(input.dialect)}, ${types.queryError}> & {`,
     `  readonly source: string;`,
-    ...(standard.length ? [`  readonly "~standard": { readonly query: { ${standard.join("; ")} } };`] : []),
+    ...(standard === undefined ? [] : [`  ${standard};`]),
     `}`,
   ].join("\n");
   const leading = leadingComment(sql, input.dialect);
@@ -193,24 +189,6 @@ async function queryOf(name: string, file: string, base: string): Promise<Query 
 /** `type` indented to sit inside the namespace, its first line where it starts. */
 function indent(type: string): string {
   return type.replaceAll("\n", "\n  ");
-}
-
-/**
- * A file's stem as an export's name: its words in camelCase. Words are ASCII letters and digits,
- * which `_`, `-`, `.` and spaces separate and a capital starts (`get_user`, `get-user` and `GetUser`
- * are each `getUser`; `HTTPStatus` is `httpStatus`), as `reylo generate rust-sqlx` names a module
- * in snake_case (rust/reylo-build/src/generate.rs, `file_words`). A stem with any other character,
- * or whose name would start with a digit, has none.
- */
-export function exportName(stem: string): string | undefined {
-  if (!/^[A-Za-z0-9_\-. ]+$/.test(stem)) return undefined;
-  const words = stem
-    .split(/[_\-. ]+/)
-    .filter(Boolean)
-    .flatMap((part) => part.split(/(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])/))
-    .map((w) => w.toLowerCase());
-  const name = words.map((w, i) => (i === 0 ? w : w[0]!.toUpperCase() + w.slice(1))).join("");
-  return /^[a-z]/.test(name) ? name : undefined;
 }
 
 /** The `.sql` files a path names, and those a directory's search left out because git ignores them, which a message saying none was found names. */

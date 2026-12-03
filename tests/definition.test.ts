@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
@@ -65,6 +66,9 @@ test("go-to-definition on a query, its Row and a column opens the .sql file at i
     const statementBlock = "```sql\nselect id, title, body\nfrom posts\nwhere id > :after\n```";
     const imported = await hoverAt(at("posts from", 0));
     assert.ok(imported.endsWith(`\nevery post after one\n\n${statementBlock}`), imported);
+    // The query is declared under its file's name, which the hover over the import and over a use of it shows.
+    assert.ok(imported.startsWith("```typescript\n(alias) const posts: Query<{\n    after: number;\n}, {"), imported);
+    assert.ok((await hoverAt(at("= posts", 2))).startsWith("```typescript\n(alias) const posts: Query<"));
     const sent = await hoverAt(at("posts.sql;", 7));
     assert.match(sent, /^\(property\) sql: "\\n-- every post after one\\nselect id, title, body\\nfrom posts\\nwhere id > \?"$/m);
     assert.ok(!sent.includes("```sql"), sent);
@@ -75,6 +79,7 @@ test("go-to-definition on a query, its Row and a column opens the .sql file at i
       added = await hoverAt(at("addPost from", 0));
     }
     assert.ok(added.endsWith("\n```sql\ninsert into posts (title, body)\nvalues (\n  @title,\n  @body\n)\n```"), added);
+    assert.ok(added.startsWith("```typescript\n(alias) const addPost: Query<"), added);
 
     // A file URI read back as its path: on Windows the server writes the drive in lowercase with its
     // colon encoded (`file:///c%3A/…`), and the system matches a path's letters without regard to case.
@@ -96,4 +101,15 @@ test("go-to-definition on a query, its Row and a column opens the .sql file at i
   } finally {
     await lsp.close();
   }
+});
+
+test("a project that emits declarations writes the type of a value that holds a query", () => {
+  const root = project();
+  writeFileSync(join(root, "emit.ts"), `import posts from "@/queries/posts.sql";\nexport const handle = posts;\n`);
+  const tsconfig = JSON.parse(readFileSync(join(root, "tsconfig.json"), "utf8"));
+  const compilerOptions = { ...tsconfig.compilerOptions, noEmit: false, declaration: true, emitDeclarationOnly: true, outDir: "out", rootDir: "." };
+  writeFileSync(join(root, "tsconfig.emit.json"), JSON.stringify({ ...tsconfig, compilerOptions, include: ["emit.ts"] }));
+  const run = spawnSync(process.execPath, [join(ROOT, "node_modules", "typescript", "bin", "tsc"), "--runExternalCode", "-p", "tsconfig.emit.json"], { cwd: root, encoding: "utf8" });
+  assert.equal(run.status, 0, run.stdout + run.stderr);
+  assert.match(readFileSync(join(root, "out", "emit.d.ts"), "utf8"), /export declare const handle: import\("reylo"\)\.Query<\{\s+after: number;/);
 });

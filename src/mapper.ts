@@ -6,11 +6,11 @@ import { tooling } from "./tooling-loader.ts";
 import { serve } from "./rpc.ts";
 import { reportDiagnostics } from "./mapper-diagnostics.ts";
 import { DIAGNOSTIC } from "./engine-core.ts";
+import { queryModule } from "./query-module.ts";
 
 type Handler = (params: unknown) => unknown | Promise<unknown>;
 type Handlers = Record<string, Handler>;
 
-const NO_ENGINE_TEXT = `import type { Query } from "reylo";\nexport type Params = unknown;\nexport type Row = unknown;\nexport type QueryError = import("reylo").QueryError;\ndeclare const query: Query<unknown, unknown, "many", "postgres">;\nexport default query;\n`;
 
 let real: Handlers | undefined;
 let message = "";
@@ -45,7 +45,7 @@ serve({
     const p = params as { fileName: string; content: string };
     // A project file is no query, and its module declares nothing.
     if (p.fileName.endsWith(".reylo.yaml") || p.fileName.endsWith(".reylo.yml")) return { extension: ".ts", text: "export {};\n", mappings: [] };
-    return { extension: ".ts", ...reportDiagnostics([{ messageText: message, start: 0, length: Math.min(1, Buffer.byteLength(p.content)), code: DIAGNOSTIC.project }]), text: NO_ENGINE_TEXT, mappings: [] };
+    return { extension: ".ts", ...reportDiagnostics([{ messageText: message, start: 0, length: Math.min(1, Buffer.byteLength(p.content)), code: DIAGNOSTIC.project }]), text: queryModule({ fileName: p.fileName, params: "unknown", row: "unknown", cardinality: "many", dialect: "postgres", queryError: `import("reylo").QueryError`, queryErrorOfQuery: `import("reylo").QueryError<"postgres">`, doc: "" }), mappings: [] };
   }),
   closeProject: handle("closeProject", (params) => {
     opened.delete((params as { projectHandle: string }).projectHandle);
