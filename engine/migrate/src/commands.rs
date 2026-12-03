@@ -1411,10 +1411,12 @@ fn describe_diff(label_a: &str, a: &[String], label_b: &str, b: &[String]) -> Ve
     const MAX: usize = 20;
     let (only_a, only_b) = difference(a, b);
     let (only_a, only_b) = (without_default_grants(&only_a), without_default_grants(&only_b));
-    let (only_a, only_b, mut changes) = in_place(only_a.iter().collect(), only_b.iter().collect(), "    ");
+    let (only_a, only_b, mut changes) = in_place(only_a.iter().collect(), only_b.iter().collect(), "    ", a, b, &[]);
+    let more_changed = changes.len().saturating_sub(MAX);
+    changes.truncate(MAX);
     changes.extend(only_a.iter().take(MAX).map(|l| paint("red", &format!("    - {}", readable(l)))));
     changes.extend(only_b.iter().take(MAX).map(|l| paint("green", &format!("    + {}", readable(l)))));
-    let more = only_a.len().saturating_sub(MAX) + only_b.len().saturating_sub(MAX);
+    let more = more_changed + only_a.len().saturating_sub(MAX) + only_b.len().saturating_sub(MAX);
     if more > 0 {
         changes.push(format!("    … and {more} more"));
     }
@@ -1548,10 +1550,25 @@ fn readable(line: &str) -> String {
             }
         }
     }
+    // A policy by its name and table, as a constraint is: its name, which the catalog writes as it
+    // is, runs to the command it is for.
+    if let Some(rest) = line.strip_prefix("policy ") {
+        let (table, rest) = first_name(rest);
+        let at = [" permissive for ", " restrictive for "].iter().filter_map(|w| rest.find(w)).min();
+        if let Some(at) = at {
+            let name = rest[..at].trim_start();
+            let plain = name.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c == '_') && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '$');
+            return format!("policy {} on {table}: {}", if plain { name.to_string() } else { crate::db::ident(name) }, &rest[at + 1..]);
+        }
+    }
     // Postgres's, whose definition is in capitals, names its constraint, whatever the name; SQLite's,
     // in lowercase, names none unless its definition does.
     let named = CONSTRAINT.captures(&line).filter(|c| POSTGRES_DEFINITION.is_match(&c[3]));
     if let Some(c) = SQLITE_CONSTRAINT.captures(&line).filter(|_| named.is_none()) {
+        // One whose definition names it reads by its name, as Postgres's does.
+        if let Some((name, def)) = c[2].strip_prefix("constraint ").map(first_name) {
+            return format!("constraint {name} on {}: {}", &c[1], def.trim_start());
+        }
         return format!("constraint on {}: {}", &c[1], &c[2]);
     }
     if let Some(c) = CONSTRAINT.captures(&line) {
@@ -1567,12 +1584,6 @@ fn readable(line: &str) -> String {
 /// whole (to the parenthesis that closes them, outside quotes, where a name or a default's string
 /// may hold a line break, shown as `↵`) and what it returns. None for any other line, or one whose arguments don't close.
 fn routine(line: &str) -> Option<String> {
-    routine_parts(line).map(|(_, shown)| shown)
-}
-
-/// A routine's signature and what it returns as `pg_get_functiondef` writes them, which tells two
-/// routines apart, and as `routine` shows them.
-fn routine_parts(line: &str) -> Option<(String, String)> {
     let rest = line.strip_prefix("function CREATE OR REPLACE ")?;
     let (kind, rest) = rest.strip_prefix("FUNCTION ").map(|r| ("function", r)).or_else(|| rest.strip_prefix("PROCEDURE ").map(|r| ("procedure", r)))?;
     let (mut depth, mut quote) = (0, None::<char>);
@@ -1594,10 +1605,9 @@ fn routine_parts(line: &str) -> Option<(String, String)> {
         }
     }
     let end = end?;
-    let raw_returns = rest[end..].strip_prefix("\n RETURNS ").and_then(|r| r.lines().next());
     let signature = lowercase_keywords(&rest[..end]).replace('\n', "↵");
-    let returns = raw_returns.map(|r| format!(" returns {}", lowercase_keywords(r))).unwrap_or_default();
-    Some((format!("{kind} {}\n{}", &rest[..end], raw_returns.unwrap_or_default()), format!("{kind} {signature}{returns}")))
+    let returns = rest[end..].strip_prefix("\n RETURNS ").and_then(|r| r.lines().next()).map(|r| format!(" returns {}", lowercase_keywords(r))).unwrap_or_default();
+    Some(format!("{kind} {signature}{returns}"))
 }
 
 /// The name `text` starts with, a qualified one whole and a quoted part with its spaces, and what
@@ -1668,7 +1678,7 @@ fn lowercase_keywords(sql: &str) -> String {
 /// with it.
 fn changed_lines(before: &[String], after: &[String], d: Dialect) -> Vec<String> {
     let (gone, came) = difference(before, after);
-    listed(&gone, &came, before, after, d)
+    listed(&gone, &came, before, after, d, &[])
 }
 
 /// The schema at each step of drafting a migration, as `catalog` reads it: before it, after its
@@ -1694,7 +1704,7 @@ struct Steps<'a> {
 /// both lines are the endpoints'. Whatever else the renames did, such as a view they dropped,
 /// stays listed.
 #[cfg(feature = "cli")]
-fn summary_lines(steps: &Steps<'_>, tables: &[(String, String)], columns: &[(String, String)]) -> Vec<String> {
+fn summary_lines(steps: &Steps<'_>, tables: &[(String, String)], columns: &[(String, String)], lost: &[String]) -> Vec<String> {
     let (mut gone, mut came) = difference(steps.before, steps.after);
     let mut out: Vec<String> = tables.iter().map(|(old, new)| changed_line(&format!("table {}", shown_name(old)), &format!("table {}", shown_name(new)))).collect();
     // What the table renames replaced, each line before them with the line they left in its place.
@@ -1778,7 +1788,7 @@ fn summary_lines(steps: &Steps<'_>, tables: &[(String, String)], columns: &[(Str
         gone.retain(|g| !pairs.iter().any(|(p, _)| p == g));
         came.retain(|c| !pairs.iter().any(|(_, t)| t == c));
     }
-    out.extend(listed(&gone, &came, steps.before, steps.after, steps.dialect));
+    out.extend(listed(&gone, &came, steps.before, steps.after, steps.dialect, lost));
     out
 }
 
@@ -1867,7 +1877,6 @@ fn renamed_in(line: &str, names: &[(String, String)], postgres: bool) -> String 
 }
 
 /// A line's words, split at spaces outside parentheses and quotes: `FOREIGN KEY (a, b)` is three.
-#[cfg(feature = "cli")]
 fn top_words(line: &str) -> Vec<&str> {
     let (mut words, mut start, mut depth, mut quote) = (Vec::new(), 0, 0i32, None::<char>);
     for (k, c) in line.char_indices() {
@@ -1893,8 +1902,8 @@ fn top_words(line: &str) -> Vec<&str> {
 }
 
 /// The lines of `changed_lines`, from what went and what came, of the whole schemas `before` and
-/// `after` in dialect `d`.
-fn listed(gone: &[String], came: &[String], before: &[String], after: &[String], d: Dialect) -> Vec<String> {
+/// `after` in dialect `d`, where the plan drops the tables and columns of `lost` with their rows.
+fn listed(gone: &[String], came: &[String], before: &[String], after: &[String], d: Dialect, lost: &[String]) -> Vec<String> {
     let mysql = d == Dialect::Mysql;
     const MAX: usize = 20;
     let (gone, came) = (without_default_grants(&without_made_grants(gone, before, after)), without_default_grants(&without_made_grants(came, after, before)));
@@ -1916,43 +1925,82 @@ fn listed(gone: &[String], came: &[String], before: &[String], after: &[String],
     let once = |name: &String, side: &[String]| side.iter().filter(|t| *t == name).count() == 1;
     let added: Vec<String> = has.iter().filter(|t| !had.contains(t) && once(t, &has)).cloned().collect();
     let dropped: Vec<String> = had.iter().filter(|t| !has.contains(t) && once(t, &had)).cloned().collect();
-    // A line both sides read the same, as a function whose body alone changed does, changed in place.
-    let (gone, came, mut out) = in_place(gone, came, "  ");
+    // An object both sides have, its definition changed, changed in place.
+    let (gone, came, mut out) = in_place(gone, came, "  ", before, after, lost);
+    let more_changed = out.len().saturating_sub(MAX);
+    out.truncate(MAX);
     let (came_out, more_came) = marked(&came, "green", '+', MAX, &added, &tables, mysql);
     out.extend(came_out);
     let (gone, more_gone) = marked(&gone, "red", '-', MAX, &dropped, &tables, mysql);
     out.extend(gone);
-    let more = more_came + more_gone;
+    let more = more_changed + more_came + more_gone;
     if more > 0 {
         out.push(format!("  … and {more} more"));
     }
     out
 }
 
-/// What went and what came, without each function or procedure both sides have by the same
-/// signature (its body alone changed), and each of those as one line changed in place, `indent` in.
-/// Every other line is left where it is.
-fn in_place<'a>(gone: Vec<&'a String>, came: Vec<&'a String>, indent: &str) -> (Vec<&'a String>, Vec<&'a String>, Vec<String>) {
-    let mut by_signature: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
-    for (k, c) in came.iter().enumerate() {
-        if let Some((signature, _)) = routine_parts(c) {
-            by_signature.entry(signature).or_default().push(k);
+/// What went and what came, without each object both sides have, by its kind and name (`object_of`),
+/// whose definition changed: a constraint's, a column's type, a view's query, a function's body.
+/// Each of those is one line changed in place, `indent` in, with the words it changes highlighted,
+/// rather than a drop and an add of what is one object. A name two of the lines that went, or two
+/// that came, read alike names no one object, and pairs with nothing. Nor does a line of `lost`
+/// (`of_lost`), matched by its whole name, which MySQL and SQLite write unquoted, spaces and all:
+/// what the plan drops with its rows and makes again reads as what it is, a drop and an add. `before`
+/// and `after` are the whole schemas.
+fn in_place<'a>(gone: Vec<&'a String>, came: Vec<&'a String>, indent: &str, before: &[String], after: &[String], lost: &[String]) -> (Vec<&'a String>, Vec<&'a String>, Vec<String>) {
+    // A view that is a materialized view on its own side, `before` for what went and `after` for
+    // what came, takes its kind back: one made materialized is another object.
+    let materialized = |lines: &[String]| -> Vec<String> { lines.iter().filter_map(|l| readable(l).strip_prefix("materialized view ").and_then(|rest| top_words(rest).first().map(|w| w.to_string()))).collect() };
+    let read = |l: &String, materialized: &[String]| {
+        let line = readable(l);
+        match materialized.iter().find(|name| line.starts_with(&format!("view {name} as "))) {
+            Some(_) => format!("materialized {line}"),
+            None => line,
         }
+    };
+    let (had, has) = (materialized(before), materialized(after));
+    let (gone_read, came_read): (Vec<String>, Vec<String>) = (gone.iter().map(|l| read(l, &had)).collect(), came.iter().map(|l| read(l, &has)).collect());
+    let (gone_ids, came_ids): (Vec<Option<&str>>, Vec<Option<&str>>) = (gone_read.iter().map(|l| object_of(l)).collect(), came_read.iter().map(|l| object_of(l)).collect());
+    let mut counts: std::collections::HashMap<&str, (usize, usize)> = std::collections::HashMap::new();
+    for id in gone_ids.iter().flatten() {
+        counts.entry(*id).or_default().0 += 1;
+    }
+    for id in came_ids.iter().flatten() {
+        counts.entry(*id).or_default().1 += 1;
     }
     let mut taken = vec![false; came.len()];
-    let mut kept = Vec::new();
-    let mut changed = Vec::new();
-    for g in gone {
-        let found = routine_parts(g).and_then(|(signature, _)| by_signature.get_mut(&signature).and_then(|ks| (!ks.is_empty()).then(|| ks.remove(0))));
-        match found {
-            Some(k) => {
-                taken[k] = true;
-                changed.push(format!("{indent}{} {}", paint("yellow", "~"), readable(g)));
+    let (mut kept_gone, mut changed) = (Vec::new(), Vec::new());
+    for (k, g) in gone.into_iter().enumerate() {
+        let pair = gone_ids[k]
+            .filter(|id| counts.get(id) == Some(&(1, 1)))
+            .and_then(|id| came_ids.iter().position(|c| *c == Some(id)))
+            .filter(|j| !of_lost(g, lost) && !of_lost(came[*j], lost));
+        match pair {
+            Some(j) => {
+                taken[j] = true;
+                changed.push(format!("{indent}{} {}", paint("yellow", "~"), inline_diff(&gone_read[k], &came_read[j])));
             }
-            None => kept.push(g),
+            None => kept_gone.push(g),
         }
     }
-    (kept, came.into_iter().zip(taken).filter(|(_, t)| !t).map(|(c, _)| c).collect(), changed)
+    (kept_gone, came.into_iter().zip(taken).filter(|(_, t)| !t).map(|(c, _)| c).collect(), changed)
+}
+
+/// Whether a catalog line is of a table or column of `lost`, the ids of what a plan drops with its
+/// rows, or a column of such a table. An id may write its schema or leave it out, as a plan's
+/// comments do, and quote a name the line writes bare: a line is matched by its name either way,
+/// which can only keep a pair apart.
+fn of_lost(line: &str, lost: &[String]) -> bool {
+    let bare = |s: &str| s.replace(['"', '`'], "");
+    let line = bare(line);
+    lost.iter().any(|l| {
+        let l = bare(l);
+        let Some((kind, name)) = l.split_once(' ') else { return false };
+        // The name the line's rest opens with, with its schema or without, followed by one of `end`.
+        let names = |rest: &str, end: char| [Some(rest), rest.split_once('.').map(|(_, r)| r)].into_iter().flatten().any(|r| r.strip_prefix(name).is_some_and(|after| after.is_empty() || after.starts_with(end)));
+        line.strip_prefix(&format!("{kind} ")).is_some_and(|rest| names(rest, ' ')) || (kind == "table" && line.strip_prefix("column ").is_some_and(|rest| names(rest, '.')))
+    })
 }
 
 /// The name of the table a readable `table …` line is, quotes and all: `"order items"` whole. On
@@ -9445,24 +9493,81 @@ fn inline_diff(a: &str, b: &str) -> String {
     }
 }
 
-/// A comparison line's kind and name (`column posts.title`), and the definition after them, if any:
-/// split at the first space outside quotes after the name.
+/// A readable line's kind and name (`column posts.title`), and the definition after them, if any:
+/// split where `object_of` ends the object's name. A line that names no object is all head.
 fn split_head(line: &str) -> (&str, Option<&str>) {
-    let Some(start) = line.find(' ') else { return (line, None) };
-    let mut quote: Option<char> = None;
-    for (k, ch) in line[start + 1..].char_indices() {
-        match quote {
-            Some(q) if ch == q => quote = None,
-            Some(_) => {}
-            None if ch == '"' || ch == '`' => quote = Some(ch),
-            None if ch == ' ' => {
-                let at = start + 1 + k;
-                return (&line[..at], Some(&line[at + 1..]));
-            }
-            None => {}
+    match object_of(line) {
+        Some(head) if head.len() < line.len() => (head, Some(&line[head.len() + 1..])),
+        _ => (line, None),
+    }
+}
+
+/// The kinds a readable line writes in more than one word.
+const LONG_KINDS: &[&str] = &[
+    "foreign data wrapper",
+    "base type",
+    "column options",
+    "constraint trigger",
+    "event trigger",
+    "foreign key",
+    "foreign table",
+    "identity sequence",
+    "index options",
+    "materialized view",
+    "partition options",
+    "partitioning options",
+    "shell type",
+    "statistics target",
+    "subpartition options",
+    "table options",
+    "unique index",
+    "wrapper options",
+];
+
+/// The object a readable line is of, by its kind and its name, which two lines of the same object
+/// have alike however its definition changed: the line up to the end of its name. The kind is the
+/// line's first word (or the words of one of `LONG_KINDS`) and the name the word after it, which
+/// keeps its quotes and parentheses whole (`rate(a text, b integer)`, a routine's signature), past
+/// the server's own keywords where the line is its statement (`CREATE STATISTICS s`). A name
+/// another table may hold too is the table's: read with the table after it (`constraint c on t:`,
+/// a policy's, an index's or a trigger's), or before it, as MySQL's checks and foreign keys are
+/// written (`check t positive`). A constraint with no name, as SQLite's often are, is its table's
+/// of its kind (`constraint on t: check`), a view's query, beside the view's own line, by its name
+/// and `as` (`view v as`), and a comment its object's, all but its text. None for a
+/// line that names no object of its own: a grant, a default privilege or an owner's privileges,
+/// which are a role's.
+fn object_of(line: &str) -> Option<&str> {
+    let words = top_words(line);
+    let end = |k: usize| words.get(k).map(|w| &line[..w.as_ptr() as usize - line.as_ptr() as usize + w.len()]);
+    let kind = LONG_KINDS.iter().find(|k| line.strip_prefix(**k).is_some_and(|rest| rest.starts_with(' '))).map_or(words.first().copied()?, |k| *k);
+    if matches!(kind, "grant" | "default" | "depends" | "object" | "owner") || line.starts_with("extension grant ") {
+        return None;
+    }
+    if kind == "comment" {
+        return end(words.len().checked_sub(2).filter(|k| *k > 0)?);
+    }
+    let mut k = kind.split(' ').count();
+    if words.get(k) == Some(&"CREATE") {
+        while words.get(k).is_some_and(|w| w.chars().all(|c| c.is_ascii_uppercase())) {
+            k += 1;
         }
     }
-    (line, None)
+    // A constraint with no name is its table's, of its kind: `constraint on t: check`.
+    if words.get(k) == Some(&"on") {
+        return if kind == "constraint" { end(k + 2) } else { None };
+    }
+    words.get(k)?;
+    if matches!(kind, "check" | "foreign key") {
+        k += 1;
+    }
+    if words.get(k + 1) == Some(&"on") && words.len() > k + 2 {
+        k += 2;
+    }
+    // A view's query, a line of its own beside the view's, is read with its `as`.
+    if words.get(k + 1) == Some(&"as") && words.len() > k + 2 {
+        k += 1;
+    }
+    end(k)
 }
 
 /// The words of `a` and `b` as `inline_diff` shows them.
@@ -10508,7 +10613,7 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
                 notes.push(note("Backfill existing rows before add constraint … not valid: Postgres enforces a not valid check on every row update (even unrelated columns), and it stays applied if validation fails"));
             }
             let steps = Steps { dialect: d, before: &before, moved: moved.as_deref(), renamed: renamed.as_deref(), columns: after_columns.as_deref(), after: &reached };
-            return Ok(Ok(Drafted { lock_safe: split_files.is_some(), commits, changes: summary_lines(&steps, &tables, &plan.renamed), ..drafted(texts, 0, notes, false) }));
+            return Ok(Ok(Drafted { lock_safe: split_files.is_some(), commits, changes: summary_lines(&steps, &tables, &plan.renamed, &plan.losses), ..drafted(texts, 0, notes, false) }));
         }
         let mut remaining = Vec::new();
         if let Some(f) = &failed {
@@ -14044,10 +14149,10 @@ mod tests {
         );
         // A table dropped reads the same way, and SQLite's constraints, which name none, as theirs.
         assert_eq!(changed_lines(&lines(&["table t strict", "column t.id integer", "constraint t primary key (id)"]), &[], Dialect::Sqlite), ["  - table t strict", "      id integer", "      primary key (id)"]);
-        // A table both sides have is no new table, whatever its own line became.
+        // A table both sides have is no new table: its own line changed in place.
         assert_eq!(
             changed_lines(&lines(&["table public.t", "column public.t.id integer"]), &lines(&["table public.t row level security", "column public.t.id integer", "column public.t.label text"]), Dialect::Postgres),
-            ["  + table t row level security", "  + column t.label text", "  - table t"]
+            ["  ~ table t{+ row level security+}", "  + column t.label text"]
         );
         // A line two tables could own, `t` and `t.archive`, stays a line of its own.
         assert_eq!(
@@ -14145,6 +14250,84 @@ mod tests {
     }
 
     #[test]
+    fn an_object_changed_in_place_reads_as_one_line() {
+        let lines = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let shown = |a: &[&str], b: &[&str], d: Dialect| changed_lines(&lines(a), &lines(b), d);
+        // A check tightened by one character.
+        assert_eq!(
+            shown(&["constraint public.products products_price_check CHECK ((price >= (0)::numeric))"], &["constraint public.products products_price_check CHECK ((price > (0)::numeric))"], Dialect::Postgres),
+            ["  ~ constraint products_price_check on products: check ((price >[-=-] (0)::numeric))"]
+        );
+        // A column's type and its nullability.
+        assert_eq!(
+            shown(&["column public.posts.title character varying(100)", "column public.posts.body text not null"], &["column public.posts.title character varying(200)", "column public.posts.body text"], Dialect::Postgres),
+            ["  ~ column posts.title character varying([-100-]{+200+})", "  ~ column posts.body text[- not null-]"]
+        );
+        // A policy, an index, a comment, a table's own line and a materialized view.
+        assert_eq!(
+            shown(&["policy public.t readers permissive for r to PUBLIC using ((price > 0))"], &["policy public.t readers permissive for r to PUBLIC using ((price >= 0))"], Dialect::Postgres),
+            ["  ~ policy readers on t: permissive for r to PUBLIC using ((price >{+=+} 0))"]
+        );
+        assert_eq!(
+            shown(&["index CREATE INDEX products_name ON public.products USING btree (name)"], &["index CREATE INDEX products_name ON public.products USING btree (name, id)"], Dialect::Postgres),
+            ["  ~ index products_name on products (name{+, id+})"]
+        );
+        assert_eq!(shown(&["comment index public.pi \"kept\""], &["comment index public.pi \"gone\""], Dialect::Postgres), ["  ~ comment index pi \"[-kept-]{+gone+}\""]);
+        assert_eq!(shown(&["table public.products"], &["table public.products row level security"], Dialect::Postgres), ["  ~ table products{+ row level security+}"]);
+        let view = |n: u8| lines(&["materialized view public.mv with (fillfactor='70')", &format!("view public.mv as SELECT {n};")]);
+        assert_eq!(changed_lines(&view(1), &view(2), Dialect::Postgres), ["  ~ materialized view mv as SELECT [-1-]{+2+};"]);
+        // Its options and its query changed together, each on its line; a view made materialized
+        // is another view.
+        let options = lines(&["materialized view public.mv with (fillfactor='50')", "view public.mv as SELECT 2;"]);
+        assert_eq!(changed_lines(&view(1), &options, Dialect::Postgres), ["  ~ materialized view mv with (fillfactor='[-70-]{+50+}')", "  ~ materialized view mv as SELECT [-1-]{+2+};"]);
+        assert_eq!(changed_lines(&lines(&["view public.v", "view public.v as SELECT 1;"]), &lines(&["materialized view public.v", "view public.v as SELECT 1;"]), Dialect::Postgres), ["  + materialized view v", "  - view v"]);
+        // SQLite's check by its name, and one with none as its table's; MySQL's by its table and name.
+        assert_eq!(shown(&["constraint users constraint n_pos check (n > 0)"], &["constraint users constraint n_pos check (n > 1)"], Dialect::Sqlite), ["  ~ constraint n_pos on users: check (n > [-0-]{+1+})"]);
+        assert_eq!(shown(&["constraint users check (n > 0)"], &["constraint users check (n > 1)"], Dialect::Sqlite), ["  ~ constraint on users: check (n > [-0-]{+1+})"]);
+        assert_eq!(shown(&["check users n_pos (`n` > 0)"], &["check users n_pos (`total` > 0)"], Dialect::Mysql), ["  ~ check users n_pos (`[-n-]{+total+}` > 0)"]);
+        // Two objects of the same kind are two, however alike: a policy or an index by another name,
+        // the same name on another table, and a name one side has twice.
+        assert_eq!(
+            shown(&["policy public.t readers permissive for r to PUBLIC using (true)"], &["policy public.t writers permissive for r to PUBLIC using (true)"], Dialect::Postgres),
+            ["  + policy writers on t: permissive for r to PUBLIC using (true)", "  - policy readers on t: permissive for r to PUBLIC using (true)"]
+        );
+        // A policy's name the catalog writes as it is, spaces and all, which reads quoted.
+        assert_eq!(
+            shown(&["policy public.profiles Enable delete for users based on user_id permissive for d to authenticated using (true)"], &["policy public.profiles Enable update for users based on email permissive for w to authenticated using (true)"], Dialect::Postgres),
+            ["  + policy \"Enable update for users based on email\" on profiles: permissive for w to authenticated using (true)", "  - policy \"Enable delete for users based on user_id\" on profiles: permissive for d to authenticated using (true)"]
+        );
+        // A table dropped by a name written unquoted, which another's starts alike, is no table
+        // changed; an owner's privileges are a role's; and no more than 20 lines changed in place
+        // are listed.
+        let mysql = |name: &str| format!("table {name} engine=InnoDB collate=utf8mb4_0900_ai_ci");
+        let (before, after) = (lines(&[&mysql("order items")]), lines(&[&mysql("order archive")]));
+        assert_eq!(listed(&before, &after, &before, &after, Dialect::Mysql, &["table order items".to_string()]), [format!("  + {}", mysql("order archive")), format!("  - {}", mysql("order items"))]);
+        assert_eq!(shown(&["owner public.f() lacks EXECUTE"], &["owner public.g() lacks EXECUTE"], Dialect::Postgres), ["  + owner g() lacks EXECUTE", "  - owner f() lacks EXECUTE"]);
+        let many = |kind: &str| (0..25).map(|n| format!("column public.t.c{n:02} {kind}")).collect::<Vec<_>>();
+        let shown_many = changed_lines(&many("integer"), &many("bigint"), Dialect::Postgres);
+        assert_eq!((shown_many.len(), shown_many[0].as_str(), shown_many[20].as_str()), (21, "  ~ column t.c00 [-integer-]{+bigint+}", "  … and 5 more"));
+        assert_eq!(
+            shown(&["index CREATE UNIQUE INDEX a ON public.t USING btree (x)"], &["index CREATE UNIQUE INDEX b ON public.t USING btree (x)"], Dialect::Postgres),
+            ["  + unique index b on t (x)", "  - unique index a on t (x)"]
+        );
+        assert_eq!(shown(&["constraint public.a chk CHECK ((x > 0))"], &["constraint public.b chk CHECK ((x > 0))"], Dialect::Postgres), ["  + constraint chk on b: check ((x > 0))", "  - constraint chk on a: check ((x > 0))"]);
+        assert_eq!(
+            shown(&["constraint users check (n > 0)", "constraint users check (m > 0)"], &["constraint users check (n > 1)", "constraint users check (m > 1)"], Dialect::Sqlite),
+            ["  + constraint on users: check (n > 1)", "  + constraint on users: check (m > 1)", "  - constraint on users: check (n > 0)", "  - constraint on users: check (m > 0)"]
+        );
+        // A column the plan drops with its data and makes again, and one of a table it does that
+        // to, read as dropped and added.
+        let (before, after) = (lines(&["column public.t.c integer"]), lines(&["column public.t.c integer generated always as (1) stored"]));
+        assert_eq!(listed(&before, &after, &before, &after, Dialect::Postgres, &["column t.c".to_string()]), ["  + column t.c integer generated always as (1) stored", "  - column t.c integer"]);
+        assert_eq!(listed(&before, &after, &before, &after, Dialect::Postgres, &["table t".to_string()]), ["  + column t.c integer generated always as (1) stored", "  - column t.c integer"]);
+        assert_eq!(listed(&before, &after, &before, &after, Dialect::Postgres, &["table t2".to_string()]), ["  ~ column t.c integer{+ generated always as (1) stored+}"]);
+        // A loss's id may name its schema or not, and quote what the line writes bare.
+        let (before, after) = (lines(&["column app.\"Post\".viewCount integer"]), lines(&["column app.\"Post\".viewCount integer generated always as (1) stored"]));
+        assert_eq!(listed(&before, &after, &before, &after, Dialect::Postgres, &["column \"Post\".\"viewCount\"".to_string()]).len(), 2);
+        assert_eq!(listed(&before, &after, &before, &after, Dialect::Postgres, &["column app.\"Post\".\"viewCount\"".to_string()]).len(), 2);
+    }
+
+    #[test]
     fn a_postgres_constraint_named_like_a_keyword_keeps_its_name() {
         assert_eq!(readable("constraint public.t check CHECK ((id > 0))"), "constraint check on t: check ((id > 0))");
         assert_eq!(readable("constraint t check (id > 0)"), "constraint on t: check (id > 0)");
@@ -14169,19 +14352,18 @@ mod tests {
         let after = lines(&["table public.posts", "column public.posts.heading character varying(200)", "column public.posts.summary text"]);
         let steps = Steps { dialect: Dialect::Postgres, before: &before, moved: None, renamed: None, columns: None, after: &after };
         let columns = vec![("column public.posts.title".to_string(), "column public.posts.heading".to_string())];
-        assert_eq!(summary_lines(&steps, &[], &columns), ["  ~ column posts.[-title-]{+heading+} character varying([-100-]{+200+})", "  + column posts.summary text", "  - column posts.body text"]);
+        assert_eq!(summary_lines(&steps, &[], &columns, &[]), ["  ~ column posts.[-title-]{+heading+} character varying([-100-]{+200+})", "  + column posts.summary text", "  - column posts.body text"]);
         // A column renamed first: what only took its new name is left out, and what changes besides
-        // is listed as it was before and is after.
+        // is one line changed in place from what it was before to what it is after.
         let before = lines(&["table public.posts", "column public.posts.pid integer not null", "constraint public.posts pid_pos CHECK ((pid > 0))", "index CREATE INDEX posts_pid ON public.posts USING btree (pid)", "index CREATE INDEX posts_pid_title ON public.posts USING btree (pid, title)", "view public.v as SELECT pid FROM posts;"]);
         let renamed = lines(&["table public.posts", "column public.posts.post_id integer not null", "constraint public.posts pid_pos CHECK ((post_id > 0))", "index CREATE INDEX posts_pid ON public.posts USING btree (post_id)", "index CREATE INDEX posts_pid_title ON public.posts USING btree (post_id, title)", "view public.v as SELECT post_id AS pid FROM posts;"]);
         let mut after = renamed.clone();
         after[4] = "index CREATE INDEX posts_pid_title ON public.posts USING btree (post_id DESC, title)".to_string();
         let steps = Steps { dialect: Dialect::Postgres, before: &before, moved: None, renamed: None, columns: Some(&renamed), after: &after };
         let columns = vec![("column public.posts.pid".to_string(), "column public.posts.post_id".to_string())];
-        let shown = summary_lines(&steps, &[], &columns);
+        let shown = summary_lines(&steps, &[], &columns, &[]);
         assert_eq!(shown[0], "  ~ column posts.[-pid-]{+post_id+} integer not null");
-        assert_eq!(shown.len(), 3, "{shown:?}");
-        assert!(shown[1..].iter().all(|l| l.contains("posts_pid_title")), "{shown:?}");
+        assert_eq!(shown[1..], ["  ~ index posts_pid_title on posts ([-pid-]{+post_id desc+}, title)"]);
         assert_eq!(swap_word("(pid, pid_x, xpid) pid", "pid", "post_id"), "(post_id, pid_x, xpid) post_id");
         // A table renamed: what only took its new name is left out, a default that changes besides is
         // listed as it was before and is after, and a column of it renamed is a rename under the
@@ -14192,7 +14374,7 @@ mod tests {
         let steps = Steps { dialect: Dialect::Postgres, before: &before, moved: None, renamed: Some(&renamed), columns: None, after: &after };
         let tables = vec![("table public.orders".to_string(), "table public.invoices".to_string())];
         let columns = vec![("column public.invoices.title".to_string(), "column public.invoices.heading".to_string())];
-        assert_eq!(summary_lines(&steps, &tables, &columns), ["  ~ table [-orders-]{+invoices+}", "  ~ column invoices.[-title-]{+heading+} text", "  + column invoices.kind text default 'invoices'::text", "  - column orders.kind text default 'orders'::text"]);
+        assert_eq!(summary_lines(&steps, &tables, &columns, &[]), ["  ~ table [-orders-]{+invoices+}", "  ~ column invoices.[-title-]{+heading+} text", "  + column invoices.kind text default 'invoices'::text", "  - column orders.kind text default 'orders'::text"]);
         // A column named after another table keeps its identity, and a foreign key between two
         // renamed tables is left out.
         let before = lines(&["table public.alpha", "column public.alpha.alpha_code integer", "column public.alpha.beta_code integer"]);
@@ -14200,30 +14382,30 @@ mod tests {
         let after = lines(&["table public.beta", "column public.beta.beta_code integer"]);
         let steps = Steps { dialect: Dialect::Postgres, before: &before, moved: None, renamed: Some(&renamed), columns: None, after: &after };
         let tables = vec![("table public.alpha".to_string(), "table public.beta".to_string())];
-        assert_eq!(summary_lines(&steps, &tables, &[]), ["  ~ table [-alpha-]{+beta+}", "  - column alpha.alpha_code integer"]);
+        assert_eq!(summary_lines(&steps, &tables, &[], &[]), ["  ~ table [-alpha-]{+beta+}", "  - column alpha.alpha_code integer"]);
         let before = lines(&["table public.orders", "table public.clients", "constraint public.orders fk_client FOREIGN KEY (client_id) REFERENCES public.clients(id)"]);
         let after = lines(&["table public.invoices", "table public.customers", "constraint public.invoices fk_client FOREIGN KEY (client_id) REFERENCES public.customers(id)"]);
         let steps = Steps { dialect: Dialect::Postgres, before: &before, moved: None, renamed: Some(&after), columns: None, after: &after };
         let tables = vec![("table public.orders".to_string(), "table public.invoices".to_string()), ("table public.clients".to_string(), "table public.customers".to_string())];
-        assert_eq!(summary_lines(&steps, &tables, &[]), ["  ~ table [-orders-]{+invoices+}", "  ~ table [-clients-]{+customers+}"]);
+        assert_eq!(summary_lines(&steps, &tables, &[], &[]), ["  ~ table [-orders-]{+invoices+}", "  ~ table [-clients-]{+customers+}"]);
         // A column whose name starts with another renamed table's is no reference to it.
         let before = lines(&["table public.orders", "table public.clients", "constraint public.orders fk_account FOREIGN KEY (clients_id) REFERENCES public.accounts(id)"]);
         let after = lines(&["table public.invoices", "table public.customers", "constraint public.invoices fk_account FOREIGN KEY (clients_id) REFERENCES public.accounts(id)"]);
         let steps = Steps { dialect: Dialect::Postgres, before: &before, moved: None, renamed: Some(&after), columns: None, after: &after };
         let tables = vec![("table public.orders".to_string(), "table public.invoices".to_string()), ("table public.clients".to_string(), "table public.customers".to_string())];
-        assert_eq!(summary_lines(&steps, &tables, &[]), ["  ~ table [-orders-]{+invoices+}", "  ~ table [-clients-]{+customers+}"]);
+        assert_eq!(summary_lines(&steps, &tables, &[], &[]), ["  ~ table [-orders-]{+invoices+}", "  ~ table [-clients-]{+customers+}"]);
         // A view that names a renamed table, as Postgres rewrites it, is the same view.
         let before = lines(&["table public.orders", "view public.order_count as SELECT count(orders.id) AS count FROM (orders JOIN details ON ((orders.id = details.id)));"]);
         let after = lines(&["table public.invoices", "view public.order_count as SELECT count(invoices.id) AS count FROM (invoices JOIN details ON ((invoices.id = details.id)));"]);
         let steps = Steps { dialect: Dialect::Postgres, before: &before, moved: None, renamed: Some(&after), columns: None, after: &after };
         let tables = vec![("table public.orders".to_string(), "table public.invoices".to_string())];
-        assert_eq!(summary_lines(&steps, &tables, &[]), ["  ~ table [-orders-]{+invoices+}"]);
+        assert_eq!(summary_lines(&steps, &tables, &[], &[]), ["  ~ table [-orders-]{+invoices+}"]);
         // A view whose quoted name holds a renamed table's name is another view still.
         let before = lines(&["table public.alpha", "view public.omega as SELECT 1 AS n;", "view public.\"public.alpha\" as SELECT omega.n FROM omega;", "view public.\"public.omega\" as SELECT alpha.id FROM alpha;"]);
         let after = lines(&["table public.omega", "view public.\"public.omega\" as SELECT omega.id FROM omega;"]);
         let steps = Steps { dialect: Dialect::Postgres, before: &before, moved: None, renamed: Some(&after), columns: None, after: &after };
         let tables = vec![("table public.alpha".to_string(), "table public.omega".to_string())];
-        assert_eq!(summary_lines(&steps, &tables, &[]), ["  ~ table [-alpha-]{+omega+}", "  - view omega as SELECT 1 AS n;", "  - view \"public.alpha\" as SELECT omega.n FROM omega;"]);
+        assert_eq!(summary_lines(&steps, &tables, &[], &[]), ["  ~ table [-alpha-]{+omega+}", "  - view omega as SELECT 1 AS n;", "  - view \"public.alpha\" as SELECT omega.n FROM omega;"]);
         assert_eq!(renamed_in("view public.\"public.alpha\" as SELECT 1 FROM public.alpha", &[("public.alpha".to_string(), "public.omega".to_string())], true), "view public.\"public.alpha\" as SELECT 1 FROM public.omega");
         // A function's body is its text as written, while its signature follows the rename.
         let names = [("public.alpha".to_string(), "public.omega".to_string())];
@@ -14243,19 +14425,19 @@ mod tests {
         let steps = Steps { dialect: Dialect::Postgres, before: &before, moved: None, renamed: Some(&renamed), columns: None, after: &after };
         let tables = vec![("table east.orders".to_string(), "table east.invoices".to_string()), ("table west.orders".to_string(), "table west.shipments".to_string())];
         let columns = vec![("column west.shipments.title".to_string(), "column west.shipments.heading".to_string())];
-        assert_eq!(summary_lines(&steps, &tables, &columns), ["  ~ table east.[-orders-]{+invoices+}", "  ~ table west.[-orders-]{+shipments+}", "  ~ column west.shipments.[-title-]{+heading+} text"]);
+        assert_eq!(summary_lines(&steps, &tables, &columns, &[]), ["  ~ table east.[-orders-]{+invoices+}", "  ~ table west.[-orders-]{+shipments+}", "  ~ column west.shipments.[-title-]{+heading+} text"]);
         // A view the table rename drops, where the table takes its name, stays listed.
         let before = lines(&["table public.t_data", "column public.t_data.id integer", "view public.data select id from public.t_data", "view public.q select id from public.data"]);
         let renamed = lines(&["table public.data", "column public.data.id integer"]);
         let steps = Steps { dialect: Dialect::Postgres, before: &before, moved: None, renamed: Some(&renamed), columns: None, after: &renamed };
         let tables = vec![("table public.t_data".to_string(), "table public.data".to_string())];
-        assert_eq!(summary_lines(&steps, &tables, &[]), ["  ~ table [-t_data-]{+data+}", "  - view data select id from t_data", "  - view q select id from data"]);
+        assert_eq!(summary_lines(&steps, &tables, &[], &[]), ["  ~ table [-t_data-]{+data+}", "  - view data select id from t_data", "  - view q select id from data"]);
         // A table moved to another schema shows as the move's endpoints, never a line in between.
         let before = lines(&["table public.orders", "column public.orders.status text default 'orders'::text"]);
         let moved = lines(&["table archive.orders", "column archive.orders.status text default 'orders'::text"]);
         let after = lines(&["table archive.orders", "column archive.orders.status text default 'archived'::text"]);
         let steps = Steps { dialect: Dialect::Postgres, before: &before, moved: Some(&moved), renamed: None, columns: None, after: &after };
-        assert_eq!(summary_lines(&steps, &[], &[]), ["  + table archive.orders", "      status text default 'archived'::text", "  - table orders", "      status text default 'orders'::text"]);
+        assert_eq!(summary_lines(&steps, &[], &[], &[]), ["  + table archive.orders", "      status text default 'archived'::text", "  - table orders", "      status text default 'orders'::text"]);
     }
 
     #[test]

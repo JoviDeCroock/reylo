@@ -591,6 +591,7 @@ for_each_dialect!(
     create_offers_renames_only_to_what_the_dropped_ones_table_adds,
     create_offers_no_rename_to_a_column_another_table_renames_onto,
     create_lists_every_rename_it_assumes,
+    create_shows_an_object_changed_in_place_on_one_line,
     commands_create_prints_for_names_with_spaces_run_as_printed,
     deploy_compares_with_what_dev_replayed,
     dev_says_schema_sql_is_ahead_once_a_changed_object_is_pushed,
@@ -3307,6 +3308,22 @@ async fn create_resolves_the_names_drop_gives(mut p: P) {
     p.output();
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
     assert_eq!(p.rows("select handle from posts").await[0].text("handle"), "p", "posts.nick was renamed, not dropped");
+}
+
+/// An object whose definition alone changed, a constraint's or a column's type, is one line changed
+/// in place in the summary, its changed words marked, rather than a drop and an add.
+async fn create_shows_an_object_changed_in_place_on_one_line(mut p: P) {
+    let id = p.t.id;
+    p.file("20261027100000_t.sql", &format!("create table products (id {id}, price integer not null, label varchar(20), constraint products_price_check check (price >= 0));"));
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    p.output();
+    p.schema(&format!("create table products (id {id}, price integer not null, label varchar(40), constraint products_price_check check (price > 0));"));
+    let choices = reylo_migrate::Choices { blocking: true, ..Default::default() };
+    assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "tighten", &choices, log).await).await, 0, "{}", p.peek());
+    let out = p.output();
+    assert_has!(&out, r"\n  ~ (?:constraint products_price_check on products: check|check products products_price_check) \(\(?`?price`? >\[-=-\] 0\)?\)(?:\n|$)");
+    assert_has!(&out, r"\n  ~ column products\.label (?:character varying|varchar) ?\(\[-20-\]\{\+40\+\}\)");
+    assert!(!has(&out, r"\n  [-+] (?:constraint|check|column) "), "{out}");
 }
 
 async fn create_lists_every_rename_it_assumes(mut p: P) {

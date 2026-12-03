@@ -11,11 +11,11 @@ const hasClass = (node: HastNode, name: string) => {
 /** A word a line changes in place, as the CLI marks it where colour is off: `[-title-]{+heading+}`. */
 const MARK = /\[-(.*?)-\]|\{\+(.*?)\+\}/g;
 
-/** A line of a ```terminal block that `reylo` printed changed in place, a column's or a table's: its indent, then what follows its `~`. */
-const CHANGED = /^(\s+)~ ((?:column|table) .*)$/;
+/** A line of a ```terminal block that `reylo` printed changed in place, any object's: its indent, then what follows its `~`. */
+const CHANGED = /^(\s+)~ (.*)$/;
 
 /**
- * Draws a line `reylo` changed in place (a rename in `migrate new`'s summary) as the CLI draws it in a
+ * Draws a line `reylo` changed in place (in `migrate new`'s summary, a rename or a definition changed) as the CLI draws it in a
  * terminal: its `~` yellow, the old words highlighted red and the new green, its markers, which it
  * prints where colour is off and the block is written with, hidden but kept for the copy button
  * (app/global.css, `.term-removed`).

@@ -610,8 +610,7 @@ Nothing was changed.
 
 $ reylo migrate new widen_amount --blocking
 ✓ Wrote reylo/migrations/20261104150000_widen_amount.sql
-  + column payments.amount bigint not null
-  - column payments.amount integer not null
+  ~ column payments.amount [-integer-]{+bigint+} not null
 
   ! It rewrites payments, copying every row while it blocks reads and writes to it
 ```
@@ -655,10 +654,8 @@ Run it:
 ```terminal
 $ reylo migrate new dates_only --drop events.price,events.starts_at --blocking
 ✓ Wrote reylo/migrations/20261104150000_dates_only.sql
-  + column events.price numeric(10,0)
-  + column events.starts_at date not null
-  - column events.price numeric(10,2)
-  - column events.starts_at timestamp with time zone not null
+  ~ column events.price numeric(10,[-2-]{+0+})
+  ~ column events.starts_at [-timestamp with time zone-]{+date+} not null
 
   ! It rewrites events, copying every row while it blocks reads and writes to it
   ! Column events.price changes from numeric(10,2) to numeric(10,0), which rounds to whole numbers
