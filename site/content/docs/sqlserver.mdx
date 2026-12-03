@@ -339,7 +339,7 @@ await tx.commit();
 select id, name, email from users where id = @id
 ```
 
-Set `options.decimalAsString` so the pool reads exact decimals once tedious ships it ([tediousjs/tedious#1839](https://github.com/tediousjs/tedious/pull/1839)). Leave `options.useUTC` on, its default. Calling `.run()` on a pool with `useUTC: false` throws. Reylo decodes results itself, so other pool options don't affect Reylo queries.
+Set `options.decimalAsString` so the pool reads exact decimals once tedious ships it ([tediousjs/tedious#1839](https://github.com/tediousjs/tedious/pull/1839)). Leave `options.useUTC` on, its default. Calling `.run()` on a pool with `useUTC: false` throws. Reylo decodes results itself, so other pool options don't affect Reylo queries. An [`AbortSignal`](/docs/typescript#cancellation) is checked before a query is sent; a running query finishes normally.
 
 ## Migrations
 

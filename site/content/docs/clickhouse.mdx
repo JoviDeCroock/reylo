@@ -94,6 +94,7 @@ How Reylo uses your client:
 - Parameters travel as native ClickHouse query parameters and are never interpolated into SQL text.
 - Your client's session settings apply to Reylo queries too. Reylo adds only the output format and parameters, which read-only users may send.
 - ClickHouse has no multi-statement transactions, so each query runs on its own.
+- Passing [`{ signal }`](/docs/typescript#cancellation) cancels running `.readOnly` queries by aborting the request and running `KILL QUERY` by query ID. A query that finishes first resolves. Writes check the signal before sending and run to completion, since ClickHouse keeps partial writes.
 
 ## Where types come from [#sources]
 
