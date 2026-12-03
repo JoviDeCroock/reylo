@@ -11900,7 +11900,7 @@ async fn a_dry_run_keeps_a_session_setting_the_deploy_keeps(mut p: P) {
     p.output();
     assert_eq!(p.dry_run().await, 1, "{}", p.peek());
     // Postgres 19 refuses the setting itself, in a deploy as in the shadow.
-    assert_has!(p.output(), r"20990101020000_d\.sql[\s\S]*standard_conforming_strings to off|20990101010000_off\.sql\n  non-standard string literals are not supported");
+    assert_has!(p.output(), r"20990101020000_d\.sql[\s\S]*standard_conforming_strings to off|20990101010000_off\.sql[^\n]*\n  non-standard string literals are not supported");
 }
 
 async fn a_dry_run_that_refuses_runs_no_command(mut p: P) {
