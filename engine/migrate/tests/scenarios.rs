@@ -16,6 +16,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
+/// What belongs to a test server rather than to a scenario's database, its roles, users and role
+/// members, which every key of the cache takes in: a scenario that changes them holds this for writing,
+/// and one that counts on the cache's answer holds it for reading, so that neither runs beside the other.
+static SERVER: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 /// The dialect's spelling of the few column types the scenarios use.
 struct Types {
     id: &'static str,
@@ -35,6 +40,8 @@ struct P {
     server: Option<Sqld>,
     /// What the project file's `migrate.exclude` leaves out.
     exclude: reylo_engine_core::config::Exclude,
+    /// Its hold of [`SERVER`], for the rest of the scenario.
+    holds: Option<Box<dyn Send>>,
 }
 
 /// A libSQL server of one scenario's own, with an empty database, on a free port.
@@ -112,6 +119,16 @@ impl P {
         P::with_create(d, "").await
     }
 
+    /// Holds the server for the rest of the scenario, which changes its roles, users or role members.
+    async fn changes_server(&mut self) {
+        self.holds = Some(Box::new(SERVER.write().await));
+    }
+
+    /// Holds the server against changes for the rest of the scenario, which counts on the cache's answer.
+    async fn counts_on_the_cache(&mut self) {
+        self.holds = Some(Box::new(SERVER.read().await));
+    }
+
     /// A project and a fresh database, created with `create` after its name; None where the
     /// dialect's test server is not set.
     async fn with_create(d: Dialect, create: &str) -> Option<P> {
@@ -129,6 +146,18 @@ impl P {
             _ => {
                 let admin_url = if d == Dialect::Postgres { base.clone() } else { with_database(&base, "") };
                 let mut admin = Db::connect(&admin_url, &dir).await.unwrap();
+                if d == Dialect::Postgres {
+                    // The roles a Supabase server has are the whole server's, and every key of the cache takes them in: they are made once, as the run's first database is, before any scenario can hold [`SERVER`], so no scenario's making them moves a key another counts on.
+                    static PLATFORM_ROLES: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+                    let a = &mut admin;
+                    PLATFORM_ROLES
+                        .get_or_init(|| async move {
+                            for role in ["anon", "authenticated", "service_role", "dashboard_user"] {
+                                a.exec(&format!("do $$ begin create role {role} nologin; exception when duplicate_object or unique_violation then null; end $$")).await.unwrap();
+                            }
+                        })
+                        .await;
+                }
                 admin.exec(&format!("drop database if exists {name}{}", if d == Dialect::Postgres { " with (force)" } else { "" })).await.unwrap();
                 admin.exec(&format!("create database {name} {create}")).await.unwrap();
                 admin.close().await;
@@ -140,7 +169,7 @@ impl P {
             Dialect::Mysql => Types { id: "bigint auto_increment primary key", text: "varchar(200)", int: "bigint" },
             Dialect::Sqlite => Types { id: "integer primary key", text: "text", int: "integer" },
         };
-        Some(P { d, dir, url, name, lines: vec![], t, strict: false, server: None, exclude: Default::default() })
+        Some(P { d, dir, url, name, lines: vec![], t, strict: false, server: None, exclude: Default::default(), holds: None })
     }
 
     /// A project and, fresh, the one database pg_cron makes itself in: the one `cron.database_name`
@@ -194,7 +223,7 @@ impl P {
             Dialect::Sqlite => (format!("sqlite:{}", dir.join("dev.db").display()), None),
             _ => (p.url.clone(), None),
         };
-        P { d: p.d, dir, url, name: p.name.clone(), lines: vec![], t, strict: p.strict, server, exclude: p.exclude.clone() }
+        P { d: p.d, dir, url, name: p.name.clone(), lines: vec![], t, strict: p.strict, server, exclude: p.exclude.clone(), holds: None }
     }
 
     fn opts(&self) -> Options {
@@ -423,6 +452,7 @@ fn undo_in(out: &str) -> String {
 /// one `a_role_that_cannot_create_databases_is_told_of_shadow_url` makes, so no other role changes
 /// every replay cache's key on the server under the scenarios beside it.
 async fn with_no_shadows(p: &mut P) {
+    p.changes_server().await;
     p.exec("do $$ begin create role madv_nocreate login nocreatedb; exception when duplicate_object or unique_violation then null; end $$").await;
     p.exec(&format!("alter database {} owner to madv_nocreate", p.name)).await;
     p.url = as_role(&p.url, "madv_nocreate");
@@ -2975,6 +3005,7 @@ async fn cached_and_uncached_checks_print_the_same_lines(mut p: P) {
 }
 
 async fn a_cached_prefix_replays_only_what_follows_it(mut p: P) {
+    p.counts_on_the_cache().await;
     let int = p.t.int;
     let tables = |n: usize| (1..=n).map(|k| format!("create table t{k} (id {int});")).collect::<Vec<_>>().join(" ");
     for k in 1..=3 {
@@ -3019,6 +3050,7 @@ async fn a_cached_prefix_replays_only_what_follows_it(mut p: P) {
 }
 
 async fn an_edited_migration_misses_the_cache(mut p: P) {
+    p.counts_on_the_cache().await;
     let (int, text) = (p.t.int, p.t.text);
     p.schema(&format!("create table a (id {int}); create table b (id {int}, note {text});"));
     p.file("20261027100000_a.sql", &format!("create table a (id {int});"));
@@ -4517,6 +4549,7 @@ async fn two_applies_at_once_apply_each_migration_once(mut p: P) {
 }
 
 async fn concurrent_runs_building_one_cache_both_succeed(mut p: P) {
+    p.counts_on_the_cache().await;
     let (int, text) = (p.t.int, p.t.text);
     for k in 0..20u64 {
         p.file(&format!("{}_t{k}.sql", 20261027100000u64 + k), &format!("create table t{k} (id {int}, note {text});"));
@@ -6662,6 +6695,7 @@ mod adversarial {
     /// The role a hosted Postgres gives (Neon's, Supabase's): it may create databases and is no
     /// superuser, so no catalog only a superuser reads is in its reach.
     pub async fn a_role_that_is_no_superuser_runs_every_command(mut p: P) {
+        p.changes_server().await;
         p.exec("do $$ begin create role madv_hosted login createdb; exception when duplicate_object or unique_violation then null; end $$").await;
         p.exec(&format!("alter database {} owner to madv_hosted", p.name)).await;
         // A shadow another role's run left on the server, which this role may not drop.
@@ -6690,6 +6724,7 @@ mod adversarial {
     /// (`cloud_admin`'s, granting to `neon_superuser`), which the role that runs the migrations may
     /// not set: init writes schema.sql as `migrate new` writes, and a change by hand is shown alone.
     pub async fn a_platform_roles_default_privileges_are_the_platforms(mut p: P) {
+        p.changes_server().await;
         p.exec("do $$ begin create role madv_hosted login createdb; exception when duplicate_object or unique_violation then null; end $$").await;
         p.exec("do $$ begin create role cloud_admin; exception when duplicate_object or unique_violation then null; end $$").await;
         p.exec("do $$ begin create role madv_platform_users; exception when duplicate_object or unique_violation then null; end $$").await;
@@ -6876,6 +6911,7 @@ mod adversarial {
     /// default privileges grant on a new table: an app's role may write the app's tables, never which
     /// migrations ran. A grant made on it by hand stays.
     pub async fn the_history_table_takes_no_default_privileges(mut p: P) {
+        p.changes_server().await;
         p.exec("do $$ begin create role madv_readwrite; exception when duplicate_object or unique_violation then null; end $$").await;
         p.exec("alter default privileges in schema public grant select, insert, update, delete on tables to madv_readwrite; alter default privileges in schema public grant select on tables to public").await;
         let may = async |p: &P, table: &str, role: &str, privilege: &str| p.rows(&format!("select has_table_privilege('{role}', '{table}', '{privilege}') as ok")).await[0].flag("ok");
@@ -6903,6 +6939,7 @@ mod adversarial {
     /// database's own dump instead, and says why on stderr; with a shadow_url that makes no shadow
     /// either, it is refused.
     pub async fn a_role_that_cannot_create_databases_is_told_of_shadow_url(mut p: P) {
+        p.changes_server().await;
         let role = "madv_nocreate";
         match p.d {
             Dialect::Postgres => {
@@ -7257,6 +7294,7 @@ mod adversarial {
     /// before Postgres 15 and upgraded, or one a platform hands out (Tiger Cloud's). Its shadows' `public`
     /// is `pg_database_owner`'s, which is the same owner, so no command reports it.
     pub async fn a_public_schema_its_role_owns_is_a_new_databases(mut p: P) {
+        p.changes_server().await;
         p.exec("do $$ begin create role madv_owner login createdb; exception when duplicate_object or unique_violation then null; end $$").await;
         p.exec(&format!("alter database {} owner to madv_owner", p.name)).await;
         p.exec("alter schema public owner to madv_owner").await;
@@ -7293,6 +7331,7 @@ mod adversarial {
     /// role may not give it) is refused, and leaves no project behind: "Nothing was changed" holds,
     /// and init runs again once the shadow can replay it.
     pub async fn init_refused_leaves_no_project_behind(mut p: P) {
+        p.changes_server().await;
         p.exec("do $$ begin create role madv_app login createdb; exception when duplicate_object or unique_violation then null; end $$").await;
         p.exec("do $$ begin create role madv_other; exception when duplicate_object or unique_violation then null; end $$").await;
         p.exec(&format!("alter database {} owner to madv_app", p.name)).await;
@@ -7319,6 +7358,7 @@ mod adversarial {
     /// the platform's: init writes the project's table alone, the shadows leave it out, saying so once,
     /// and every command runs, on this database and on a second one made the same way.
     pub async fn what_a_superuser_out_of_reach_owns_is_the_platforms(mut p: P) {
+        p.changes_server().await;
         let platform = "create schema timescale_functions;
             create function timescale_functions.helper() returns int language sql security definer as 'select 1';
             comment on function timescale_functions.helper() is 'the platform''s';
@@ -7368,6 +7408,7 @@ mod adversarial {
     /// and grants none: a role is the whole server's and outlives the run. The shadows leave the
     /// platform's objects out and say how a role made by hand lets them in.
     pub async fn a_run_never_makes_a_role(mut p: P) {
+        p.changes_server().await;
         p.exec("do $$ begin create role madv_rolemaker login createdb createrole; exception when duplicate_object or unique_violation then null; end $$").await;
         // The role the shadows are made as below, made here by the server's superuser: one made by
         // madv_rolemaker, which may create roles, would make it that role's member, a change of this
@@ -7412,6 +7453,7 @@ mod adversarial {
     /// naming the owner and giving the command that makes the role their owner; once that has run,
     /// init starts from them.
     pub async fn tables_a_superuser_out_of_reach_made_are_the_projects(mut p: P) {
+        p.changes_server().await;
         p.exec("do $$ begin create role madv_app login createdb; exception when duplicate_object or unique_violation then null; end $$").await;
         p.exec(&format!("alter database {} owner to madv_app", p.name)).await;
         p.exec(
@@ -7478,6 +7520,7 @@ mod adversarial {
     /// `reylo_platform`, a role the server's administrator made and the role connected may become:
     /// the migration replays, and no command reports them.
     pub async fn the_platforms_objects_are_in_every_shadow_as_a_role_of_its_own(mut p: P) {
+        p.changes_server().await;
         reylo_migrate::db::set_pg_dump_dirs(Some(vec![]));
         p.exec("do $$ begin create role madv_tigeradmin login createdb; exception when duplicate_object or unique_violation then null; end $$").await;
         p.exec("do $$ begin create role reylo_platform nologin; exception when duplicate_object or unique_violation then null; end $$").await;
@@ -7506,6 +7549,7 @@ mod adversarial {
     /// A trusted extension a role that is no superuser put in `pg_catalog` itself is the project's:
     /// init writes it, made there, and a deploy to an empty database makes it before what calls it.
     pub async fn a_projects_extension_in_pg_catalog_is_written(mut p: P) {
+        p.changes_server().await;
         p.exec("do $$ begin create role madv_ext login createdb; exception when duplicate_object or unique_violation then null; end $$").await;
         p.exec(&format!("alter database {} owner to madv_ext", p.name)).await;
         let admin = p.url.clone();
@@ -7542,6 +7586,7 @@ mod adversarial {
     /// administrator's). An extension in a schema of the project's is the project's, whoever owns it:
     /// init writes it, the shadows make it as the role connected, and nothing drifts.
     pub async fn an_extension_in_a_projects_schema_is_the_projects_whoever_owns_it(mut p: P) {
+        p.changes_server().await;
         p.exec("do $$ begin create role madv_ext login createdb; exception when duplicate_object or unique_violation then null; end $$").await;
         p.exec(&format!("alter database {} owner to madv_ext", p.name)).await;
         // A superuser the role connected may not act as makes it, as the platform does.
@@ -7567,6 +7612,7 @@ mod adversarial {
     /// project's too: init writes it, so no shadow copies it as the role connected and reads that copy
     /// as a change.
     pub async fn an_extension_a_platform_role_owns_in_a_projects_schema_is_the_projects(mut p: P) {
+        p.changes_server().await;
         p.exec("do $$ begin create role supabase_auth_admin; exception when duplicate_object or unique_violation then null; end $$").await;
         p.exec("create schema extensions; create extension citext with schema extensions; update pg_catalog.pg_extension set extowner = 'supabase_auth_admin'::regrole where extname = 'citext'").await;
         p.exec("create table users (id int primary key, email extensions.citext)").await;
@@ -7604,6 +7650,7 @@ mod adversarial {
     /// roles: init writes the privileges on it and its owner, which are compared, beside the
     /// `create schema`.
     pub async fn init_writes_the_privileges_on_an_extensions_schema(mut p: P) {
+        p.changes_server().await;
         p.exec("do $$ begin create role madv_ext login createdb; exception when duplicate_object or unique_violation then null; end $$").await;
         p.exec("create schema ext authorization madv_ext; grant usage on schema ext to public; create extension citext with schema ext").await;
         p.exec("create table users (id int primary key, email ext.citext)").await;
@@ -7807,6 +7854,7 @@ mod adversarial {
     }
 
     pub async fn grants_compare_without_their_grantor(mut p: P) {
+        p.changes_server().await;
         p.exec("do $$ begin if not exists (select 1 from pg_roles where rolname = 'madv_reader') then create role madv_reader; end if; if not exists (select 1 from pg_roles where rolname = 'madv_deployer') then create role madv_deployer superuser; end if; end $$").await;
         p.schema("create table t (id int); grant select on t to madv_reader;");
         p.file("20261027100000_t.sql", "create table t (id int); grant select on t to madv_reader;");
@@ -7816,6 +7864,7 @@ mod adversarial {
     }
 
     pub async fn a_migration_that_creates_a_role_is_refused(mut p: P) {
+        p.changes_server().await;
         let role = format!("madv_role_{}", std::process::id());
         p.exec(&format!("drop role if exists {role}")).await;
         p.schema("create table t (id int);");
@@ -7827,6 +7876,7 @@ mod adversarial {
     }
 
     pub async fn a_role_grant_is_refused_by_deploy_too(mut p: P) {
+        p.changes_server().await;
         let (reader, writer) = (format!("madv_reader_{}", std::process::id()), format!("madv_writer_{}", std::process::id()));
         p.exec(&format!("drop role if exists {writer}; drop role if exists {reader}; create role {reader} nologin; create role {writer} nologin")).await;
         let member = format!("select 1 from pg_auth_members m join pg_roles r on r.oid = m.roleid join pg_roles w on w.oid = m.member where r.rolname = '{reader}' and w.rolname = '{writer}'");
@@ -7853,6 +7903,7 @@ mod adversarial {
     /// schema.sql is loaded into a shadow by every command that drafts or compares, and a shadow's
     /// server keeps a role made there: each refuses it before any shadow, as it does a migration's.
     pub async fn a_role_in_schema_sql_is_refused_before_any_shadow(mut p: P) {
+        p.changes_server().await;
         let role = format!("madv_schema_role_{}", std::process::id());
         p.exec(&format!("drop role if exists {role}")).await;
         p.linear();
@@ -7884,6 +7935,7 @@ mod adversarial {
     /// `history pull`, and `dev` rewinding a migration edited since, replay what the database ran
     /// rather than the files, so a role an older run or another tool recorded is refused there.
     pub async fn a_role_a_database_ran_is_refused_before_its_replay(mut p: P) {
+        p.changes_server().await;
         let role = format!("madv_ran_role_{}", std::process::id());
         p.exec(&format!("drop role if exists {role}")).await;
         p.schema("create table t (id int);");
@@ -7933,6 +7985,7 @@ mod adversarial {
     }
 
     pub async fn a_platforms_objects_are_left_out(mut p: P) {
+        p.changes_server().await;
         // A Supabase-like platform, made by hand: its roles, its schema, its table.
         p.exec("do $$ begin create role supabase_auth_admin; exception when duplicate_object or unique_violation then null; end $$").await;
         p.exec("create schema auth authorization supabase_auth_admin; create table auth.users (id int primary key); alter table auth.users owner to supabase_auth_admin; create function auth.uid() returns int language sql as 'select 1'; alter function auth.uid() owner to supabase_auth_admin").await;
@@ -7949,6 +8002,7 @@ mod adversarial {
     /// With no pg_dump anywhere, as on a build machine: the platform's schemas are read and planned as
     /// a migration is, and made in every shadow as a role of the platform's.
     pub async fn a_platforms_schemas_and_extensions_are_in_every_shadow(mut p: P) {
+        p.changes_server().await;
         reylo_migrate::db::set_pg_dump_dirs(Some(vec![]));
         // As Supabase makes a project: schemas its roles own, with what a project's key, trigger,
         // policy, column and view use, and an extension in a schema of the project's role.
@@ -7996,7 +8050,8 @@ mod adversarial {
 
     /// What a shadow is given of the platform's schemas: what they hold, made as the platform's role,
     /// and none of what the project made on them or what lies outside them.
-    pub async fn a_shadow_holds_the_platforms_schemas_alone(p: P) {
+    pub async fn a_shadow_holds_the_platforms_schemas_alone(mut p: P) {
+        p.changes_server().await;
         reylo_migrate::db::set_pg_dump_dirs(Some(vec![]));
         p.exec("do $$ begin create role supabase_auth_admin; exception when duplicate_object or unique_violation then null; end $$").await;
         p.exec(
@@ -8032,6 +8087,7 @@ mod adversarial {
     /// A platform's schema holding what Reylo can't make (a text search configuration) is copied by
     /// pg_dump where there is one; with none, every shadow leaves it out, and the command says so.
     pub async fn what_reylo_cant_make_of_a_platform_is_dumped_or_named(mut p: P) {
+        p.changes_server().await;
         p.exec("do $$ begin create role supabase_auth_admin; exception when duplicate_object or unique_violation then null; end $$").await;
         p.exec(
             "create schema auth authorization supabase_auth_admin; set role supabase_auth_admin;
@@ -8065,6 +8121,7 @@ mod adversarial {
     /// As Azure makes its `postgres` database: an extension its superuser made in `pg_catalog`
     /// (`pgaadauth`), adopted by a role that is no superuser. No file holds it, and every command runs.
     pub async fn a_platforms_extension_in_pg_catalog_is_not_the_projects(mut p: P) {
+        p.changes_server().await;
         p.exec("do $$ begin create role madv_azuresu superuser; exception when duplicate_object or unique_violation then null; end $$").await;
         p.exec("do $$ begin create role madv_azure login createdb; exception when duplicate_object or unique_violation then null; end $$").await;
         p.exec("set role madv_azuresu; create extension fuzzystrmatch with schema pg_catalog; reset role").await;
@@ -8147,6 +8204,7 @@ mod adversarial {
     }
 
     pub async fn a_platforms_default_privileges_are_not_drift(mut p: P) {
+        p.changes_server().await;
         // As a platform sets them before any migration: every new table and function its API's role may use.
         p.exec("do $$ begin create role madv_api; exception when duplicate_object or unique_violation then null; end $$").await;
         p.exec("alter default privileges in schema public grant select on tables to madv_api; alter default privileges grant execute on functions to madv_api").await;
@@ -8170,6 +8228,7 @@ mod adversarial {
     /// where one is taken away by hand. MySQL keeps a dropped database's grants, and no shadow's
     /// outlives it.
     pub async fn a_grant_is_written_pushed_and_left_by_no_shadow(mut p: P) {
+        p.changes_server().await;
         p.exec("create user if not exists 'madv_reader'@'%'").await;
         let shadows = "select count(*) as n from mysql.tables_priv where user = 'madv_reader' and db like 'reylo\\_shadow\\_%'";
         p.schema("create table t (id int primary key, note text); grant select on t to 'madv_reader'@'%';");
@@ -8197,6 +8256,7 @@ mod adversarial {
     /// An account made in schema.sql, or a role granted to one, would be made on the shadow's server
     /// by `migrate new`: refused before any shadow, as in a migration.
     pub async fn an_account_or_role_grant_in_schema_sql_is_refused_before_any_shadow(mut p: P) {
+        p.changes_server().await;
         let (user, role) = (format!("madv_schema_user_{}", std::process::id()), format!("madv_schema_role_{}", std::process::id()));
         p.exec(&format!("drop user if exists '{user}'@'%'; drop role if exists '{role}'")).await;
         p.linear();
@@ -8220,6 +8280,7 @@ mod adversarial {
     /// An account with its database's privileges alone sees only its own grants in MySQL, so the
     /// grants schema.sql makes would be planned from nothing: they are refused, naming what to grant.
     pub async fn grants_an_account_cannot_read_back_are_refused(mut p: P) {
+        p.changes_server().await;
         let role = "madv_noread";
         p.exec(&format!("create user if not exists '{role}'@'%'; create user if not exists 'madv_reader'@'%'; grant all on `{}`.* to '{role}'@'%' with grant option", p.name)).await;
         p.url = as_role(&p.url, role);
@@ -8282,6 +8343,7 @@ mod adversarial {
     /// A table whose row security applies to its owner hides its statistics from the owner in
     /// `pg_stats`: deploy, run as that owner, still analyzes a column a migration retyped.
     pub async fn deploy_analyzes_a_retyped_column_under_forced_row_security(mut p: P) {
+        p.changes_server().await;
         p.exec("do $$ begin create role madv_rls login; exception when duplicate_object or unique_violation then null; end $$").await;
         p.exec(&format!("alter database {} owner to madv_rls", p.name)).await;
         let admin = p.url.clone();
@@ -10275,6 +10337,7 @@ create trigger kids_note after insert on kids begin update parents set name = na
     /// `do` block makes: init.sql makes them, which a new database lacks, and names the role, which a
     /// new server may lack. A new database deployed from it has the grants this one has.
     pub async fn init_writes_the_default_privileges_and_grants_a_migration_made(mut p: P) {
+        p.changes_server().await;
         p.exec("do $$ begin create role madv_ops_read nologin; exception when duplicate_object or unique_violation then null; end $$").await;
         p.exec("create table mints (id int primary key); create table users (id int primary key)").await;
         p.exec("grant usage on schema public to madv_ops_read; grant select, insert on all tables in schema public to madv_ops_read; alter default privileges in schema public grant select, insert on tables to madv_ops_read; revoke insert on mints from madv_ops_read").await;
@@ -10301,6 +10364,7 @@ create trigger kids_note after insert on kids begin update parents set name = na
     /// A database whose only change from a new one is a grant on `public`: init writes it, and
     /// introspect prints it, rather than starting an empty project.
     pub async fn init_writes_a_database_of_grants_alone(mut p: P) {
+        p.changes_server().await;
         p.exec("do $$ begin create role madv_ops_read nologin; exception when duplicate_object or unique_violation then null; end $$").await;
         p.exec("grant create on schema public to madv_ops_read").await;
         assert_has!(introspect(&p.opts()).await, r"(?m)^grant create on schema public to madv_ops_read;$");
@@ -10360,13 +10424,10 @@ create trigger kids_note after insert on kids begin update parents set name = na
     /// Realtime, empty. The database says it is a platform's, as a Supabase server's roles do: a role
     /// is the whole server's, and would make every scenario beside this one a platform's.
     async fn as_supabase_makes_it(p: &P, exposes: bool) {
-        for role in ["anon", "authenticated", "service_role"] {
-            p.exec(&format!("do $$ begin create role {role} nologin; exception when duplicate_object or unique_violation then null; end $$")).await;
-        }
+        // Its roles, `anon`, `authenticated`, `service_role` and `dashboard_user`, are the server's, made as the run's first database is.
         p.exec(&format!("alter database {} set reylo.platform_schemas = 'on'", p.name)).await;
         p.exec("create schema extensions; create extension \"uuid-ossp\" with schema extensions; create extension pgcrypto with schema extensions; create extension pg_stat_statements with schema extensions").await;
         // Supabase's dashboard gets everything in `extensions`.
-        p.exec("do $$ begin create role dashboard_user nologin; exception when duplicate_object or unique_violation then null; end $$").await;
         p.exec("grant all on all tables in schema extensions to dashboard_user; grant all on all sequences in schema extensions to dashboard_user; grant all on all routines in schema extensions to dashboard_user").await;
         p.exec("grant usage on schema public to postgres, anon, authenticated, service_role").await;
         for objects in ["tables", "sequences", "functions"] {
@@ -10384,6 +10445,7 @@ create trigger kids_note after insert on kids begin update parents set name = na
     /// role on an extension of its own, is the project's, and written. On a server of no platform, a
     /// grant to a role of that name is the project's too.
     pub async fn supabases_grants_on_its_extensions_are_supabases(mut p: P) {
+        p.changes_server().await;
         as_supabase_makes_it(&p, true).await;
         p.exec("grant execute on function extensions.gen_random_bytes(integer) to authenticated; create table tokens (id int primary key)").await;
         // An extension the project made, whose grant to the dashboard's role is the project's.
@@ -10417,6 +10479,7 @@ create trigger kids_note after insert on kids begin update parents set name = na
     /// new Supabase database without undoing any of it, and the table keeps what it was granted
     /// where new tables aren't exposed to the Data API, as on Supabase's hosted projects.
     pub async fn a_project_begun_on_supabase_runs_on_a_new_supabase_database(mut p: P) {
+        p.changes_server().await;
         as_supabase_makes_it(&p, true).await;
         p.exec("create table profiles (id uuid primary key default extensions.gen_random_uuid(), name text)").await;
         p.exec("create function touch() returns trigger language plpgsql as $$ begin return new; end $$").await;
@@ -10772,6 +10835,7 @@ create trigger kids_note after insert on kids begin update parents set name = na
     /// as any change does. Two tables of its name, as an earlier version made in that schema, are
     /// refused with what each holds, until they are one.
     pub async fn the_history_stays_where_it_was_made_whatever_the_search_path(mut p: P) {
+        p.changes_server().await;
         p.exec("do $$ begin create role madv_readers; exception when duplicate_object or unique_violation then null; end $$").await;
         p.exec(&format!("alter database {} set search_path = private, public", p.name)).await;
         let notes = "create schema private;\n\ncreate table private.drafts (id int primary key);\n\ncreate table public.notes (id int primary key);\n\ngrant select on table public.notes to madv_readers;\n";
