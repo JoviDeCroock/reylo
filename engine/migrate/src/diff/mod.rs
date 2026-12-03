@@ -235,6 +235,21 @@ pub trait Alterer: Send {
         let _ = (from, to);
         None
     }
+    /// Where a column's change of type can fail on a value it holds, the change as "from
+    /// character varying(10) to character varying(5)"; None where the type stays, or the new one
+    /// holds every value of the old as it is (a wider integer, a longer string). The plan's
+    /// statements on a shadow meet none of a database's rows, so this is what they can't try.
+    fn refuses(&self, from: &Object, to: &Object) -> Option<String> {
+        let _ = (from, to);
+        None
+    }
+    /// The columns, of other objects, whose values a change of `from` to `to` converts so that one
+    /// can fail (an enum made again without a label, a domain's new base type or check, a composite
+    /// type's attribute), each the column's id, as `refuses` answers for a column of its own.
+    fn refuses_columns(&self, from: &Object, to: &Object) -> Vec<String> {
+        let _ = (from, to);
+        Vec::new()
+    }
     /// The columns whose values a change of another object converts so that they can be lost (a
     /// domain whose base type changes), each the column's id and what it loses, as `narrows` says it.
     fn narrows_columns(&self, from: &Object, to: &Object) -> Vec<(String, String)> {

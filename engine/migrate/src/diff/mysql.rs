@@ -1770,6 +1770,107 @@ fn type_class(def: &str) -> super::TypeClass {
     }
 }
 
+/// Whether every value of the MySQL type `from` is one of `to` as it is, as information_schema
+/// writes them, so that converting a column refuses none in strict mode, which a table's change
+/// runs in: a wider integer or decimal of the same sign or none, an integer in a float or in a
+/// decimal of its digits, a longer string or bigger text, a time of any precision, and an enum or a
+/// set with every label it had.
+fn holds_every(from: &str, to: &str) -> bool {
+    if from == to {
+        return true;
+    }
+    let parts = |t: &str| -> (String, Vec<i64>, bool) {
+        let numbers = t.split_once('(').and_then(|(_, rest)| rest.split(')').next()).map(|n| n.split(',').filter_map(|n| n.trim().parse::<i64>().ok()).collect()).unwrap_or_default();
+        (base_type(t), numbers, t.contains(" unsigned"))
+    };
+    let ((f, m, f_unsigned), (t, n, t_unsigned)) = (parts(from), parts(to));
+    // A negative value has no place in an unsigned type.
+    let signs = f_unsigned || !t_unsigned;
+    let bits = |b: &str| match b {
+        "tinyint" => 8,
+        "smallint" => 16,
+        "mediumint" => 24,
+        "int" | "integer" => 32,
+        "bigint" => 64,
+        _ => 0,
+    };
+    let digits = |b: &str, unsigned: bool| match (bits(b), unsigned) {
+        (8, _) => 3,
+        (16, _) => 5,
+        (24, _) => 8,
+        (32, _) => 10,
+        (_, false) => 19,
+        _ => 20,
+    };
+    // A decimal's digits before and after the point, `decimal` alone being `decimal(10,0)`.
+    let decimal = |n: &[i64]| match n {
+        [] => (10, 0),
+        [p] => (*p, 0),
+        [p, s, ..] => (p - s, *s),
+    };
+    let text = |b: &str| ["tinytext", "text", "mediumtext", "longtext"].iter().position(|x| *x == b);
+    let labels = |t: &str| -> Vec<String> {
+        let inside = t.split_once('(').map_or("", |(_, rest)| rest.strip_suffix(')').unwrap_or(rest));
+        let (mut out, mut label, mut quoted, mut chars) = (Vec::new(), String::new(), false, inside.chars().peekable());
+        while let Some(ch) = chars.next() {
+            match (ch, quoted) {
+                ('\'', true) if chars.peek() == Some(&'\'') => {
+                    chars.next();
+                    label.push('\'');
+                }
+                ('\'', _) => {
+                    if quoted {
+                        out.push(std::mem::take(&mut label));
+                    }
+                    quoted = !quoted;
+                }
+                (ch, true) => label.push(ch),
+                _ => {}
+            }
+        }
+        out
+    };
+    match (f.as_str(), t.as_str()) {
+        (a, b) if bits(a) > 0 && bits(b) > 0 => signs && (bits(b) > bits(a) || (bits(b) == bits(a) && f_unsigned == t_unsigned)),
+        (a, "decimal" | "numeric") if bits(a) > 0 => signs && decimal(&n).0 >= digits(a, f_unsigned),
+        ("decimal" | "numeric", "decimal" | "numeric") => {
+            let ((w, s), (v, r)) = (decimal(&m), decimal(&n));
+            signs && r >= s && v >= w
+        }
+        (a, "float" | "double" | "real") if bits(a) > 0 && n.is_empty() => signs,
+        ("float", "double" | "real") if m.is_empty() && n.is_empty() => signs,
+        ("char" | "varchar", "char" | "varchar") | ("varbinary", "varbinary") => matches!((m.as_slice(), n.as_slice()), ([a], [b]) if b >= a),
+        ("char" | "varchar", b) => text(b).is_some_and(|k| k >= 1),
+        (a, b) if text(a).is_some() && text(b).is_some() => text(b) >= text(a),
+        ("datetime", "datetime") | ("timestamp", "timestamp") | ("time", "time") => true,
+        ("enum", "enum") | ("set", "set") => {
+            let had = labels(to);
+            labels(from).iter().all(|l| had.contains(l))
+        }
+        _ => false,
+    }
+}
+
+/// The type a column's definition opens with, as [`type_of`] reads it, but whole where its
+/// parentheses hold a space: `enum('a b','c')`.
+fn full_type(def: &str) -> String {
+    let (mut depth, mut quoted, mut end) = (0i32, false, def.len());
+    for (k, ch) in def.char_indices() {
+        match ch {
+            '\'' => quoted = !quoted,
+            '(' if !quoted => depth += 1,
+            ')' if !quoted => depth -= 1,
+            c if c.is_whitespace() && !quoted && depth == 0 => {
+                end = k;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let flags = def[end..].split_whitespace().take_while(|w| matches!(*w, "unsigned" | "zerofill" | "signed"));
+    std::iter::once(&def[..end]).chain(flags).collect::<Vec<_>>().join(" ")
+}
+
 /// A MySQL type's name alone, lowercase: `varchar` of `varchar(20)`.
 fn base_type(ty: &str) -> String {
     ty.trim().chars().take_while(|c| c.is_ascii_alphabetic()).collect::<String>().to_ascii_lowercase()
@@ -1947,6 +2048,25 @@ impl Alterer for MysqlAlterer {
         super::narrowing(&type_class(&a), &type_class(&b)).map(|why| format!("changes from {a} to {b}, which {why}"))
     }
 
+    fn refuses(&self, from: &Object, to: &Object) -> Option<String> {
+        if from.kind != Some(Kind::Column) {
+            return None;
+        }
+        let (a, b) = (full_type(&from.def), full_type(&to.def));
+        // A string's character set, from its collation, which a column's definition gives before its comment.
+        let strings = ["char", "varchar", "tinytext", "text", "mediumtext", "longtext", "enum", "set"];
+        let charset = |def: &str| strings.contains(&base_type(def).as_str()).then(|| def.split(" collate ").nth(1).and_then(|c| c.split('_').next()).map(str::to_string)).flatten();
+        let (c, d) = (charset(&from.def), charset(&to.def));
+        // Another character set may lack a string's characters, and its bytes may outgrow a text
+        // type's limit, which is in bytes.
+        let characters = c.is_none() || c == d;
+        match (holds_every(&a, &b), characters) {
+            (true, true) => None,
+            (true, false) if a == b => Some(format!("to the character set {}", d.unwrap_or_default())),
+            _ => Some(format!("from {a} to {b}")),
+        }
+    }
+
     fn decide(&self, renames: &[(String, String)]) {
         self.decided.set(renames);
     }
@@ -2003,6 +2123,48 @@ mod tests {
 
     fn ctx() -> Ctx {
         Ctx { db: "app".into(), reserved: ["SELECT", "KEY", "ORDER"].iter().map(|s| s.to_string()).collect(), user: "root@localhost".into(), engine: "InnoDB".into(), collation: "utf8mb4_0900_ai_ci".into() }
+    }
+
+    #[test]
+    fn holds_every_value_of_a_type_only_where_none_can_fail() {
+        for (a, b) in [
+            ("varchar(10)", "varchar(20)"),
+            ("char(4)", "varchar(4)"),
+            ("varchar(10)", "text"),
+            ("tinytext", "mediumtext"),
+            ("int", "bigint"),
+            ("int unsigned", "bigint"),
+            ("int unsigned", "bigint unsigned"),
+            ("smallint", "decimal(5,0)"),
+            ("decimal(10,2)", "decimal(12,3)"),
+            ("int", "double"),
+            ("float", "double"),
+            ("datetime(6)", "datetime"),
+            ("enum('a','b')", "enum('a','b','c')"),
+            ("enum('a b','c')", "enum('c','a b')"),
+        ] {
+            assert!(holds_every(a, b), "{a} to {b} refuses no value");
+        }
+        for (a, b) in [
+            ("varchar(10)", "varchar(5)"),
+            ("text", "varchar(100)"),
+            ("mediumtext", "text"),
+            ("bigint", "int"),
+            ("int", "int unsigned"),
+            ("int unsigned", "int"),
+            ("int", "decimal(5,0)"),
+            ("decimal(10,2)", "decimal(5,2)"),
+            ("decimal(10,2)", "decimal(10,1)"),
+            ("double", "float"),
+            ("datetime", "timestamp"),
+            ("varchar(10)", "int"),
+            ("enum('a','b')", "enum('a')"),
+            ("enum('a b','c')", "enum('a x','c')"),
+        ] {
+            assert!(!holds_every(a, b), "{a} to {b} may refuse a value");
+        }
+        assert_eq!(full_type("enum('a b','c') null default 'c'"), "enum('a b','c')");
+        assert_eq!(full_type("int unsigned not null"), "int unsigned");
     }
 
     #[test]

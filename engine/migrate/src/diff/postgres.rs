@@ -4675,6 +4675,64 @@ fn unmodified(ty: &str) -> String {
     ty
 }
 
+/// Whether every value of the Postgres type `from` is one of `to` as it is, as format_type writes
+/// them, so that converting a column refuses none: a string or bit string no longer than its new
+/// length, a numeric with as many digits each side of the point, a time or interval of any
+/// precision, a wider integer or float, an integer in a float or a numeric of its digits, and any
+/// value as a string type with no length (`strings`), which takes its text.
+fn holds_every(from: &str, to: &str, strings: &BTreeSet<String>) -> bool {
+    if from == to {
+        return true;
+    }
+    match (from.strip_suffix("[]"), to.strip_suffix("[]")) {
+        (Some(f), Some(t)) => return holds_every(f, t, strings),
+        (None, None) => {}
+        _ => return false,
+    }
+    let (f, t) = (unmodified(from), unmodified(to));
+    if t == to && strings.contains(&t) {
+        return true;
+    }
+    let (Some(m), Some(n)) = (modifiers(from), modifiers(to)) else { return false };
+    // Whether a numeric of `whole` digits before the point and `scale` after fits the new numeric.
+    let numeric_fits = |whole: i64, scale: i64| match n.as_slice() {
+        [] => true,
+        [p] => scale == 0 && *p >= whole,
+        [p, s] => *s >= scale && p - s >= whole,
+        _ => false,
+    };
+    if f == t {
+        return match t.as_str() {
+            "character varying" | "character" | "bit varying" => match (m.as_slice(), n.as_slice()) {
+                ([a], [b]) => b >= a,
+                (_, []) => t != "character",
+                _ => false,
+            },
+            "numeric" => match m.as_slice() {
+                [p] => numeric_fits(*p, 0),
+                [p, s] => numeric_fits(p - s, *s),
+                _ => n.is_empty(),
+            },
+            "timestamp with time zone" | "timestamp without time zone" | "time with time zone" | "time without time zone" | "interval" => true,
+            _ => false,
+        };
+    }
+    match (type_class(from), type_class(to)) {
+        (TypeClass::Int(p), TypeClass::Int(q)) | (TypeClass::Float(p), TypeClass::Float(q)) => p <= q,
+        (TypeClass::Int(_), TypeClass::Float(_)) => true,
+        (TypeClass::Int(bits), TypeClass::Numeric(_)) => numeric_fits(if bits <= 16 { 5 } else if bits <= 32 { 10 } else { 19 }, 0),
+        _ => false,
+    }
+}
+
+/// The numbers in a type's modifier, `[10, 2]` of `numeric(10,2)`, none for a type without one; None
+/// where it holds anything but numbers (PostGIS's `geometry(Point,4326)`).
+fn modifiers(ty: &str) -> Option<Vec<i64>> {
+    let Some((_, rest)) = ty.split_once('(') else { return Some(Vec::new()) };
+    let inside = rest.split(')').next()?;
+    inside.split(',').map(|n| n.trim().parse::<i64>().ok()).collect()
+}
+
 /// A Postgres column type, as format_type writes it, for a change that may lose values.
 fn type_class(ty: &str) -> TypeClass {
     static PARAMS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\(([0-9]+)(?:,\s*([0-9]+))?\)").expect("a valid pattern"));
@@ -4757,6 +4815,41 @@ impl Alterer for PostgresAlterer {
         let (x, y) = if ub.ends_with("[]") { (element(&ua), element(&ub)) } else { (ua, ub) };
         let why = self.loss(&x, &y)?;
         Some(format!("changes from {a} to {b}, {why}"))
+    }
+
+    fn refuses(&self, from: &Object, to: &Object) -> Option<String> {
+        if from.kind != Some(Kind::Column) {
+            return None;
+        }
+        let (a, b) = (parse_column(&from.def).ty, parse_column(&to.def).ty);
+        if a == b {
+            return None;
+        }
+        // A domain's values are its base type's, and a domain's checks may refuse one its base takes.
+        let (x, y) = (self.underlying(&a, false).0, self.underlying(&b, true).0);
+        (y != b || !holds_every(&x, &y, &self.strings)).then(|| format!("from {a} to {b}"))
+    }
+
+    fn refuses_columns(&self, from: &Object, to: &Object) -> Vec<String> {
+        let named = |moved: Vec<Moved>| moved.into_iter().map(|m| format!("column {}.{}", m.table, m.column)).collect::<Vec<_>>();
+        if from.kind == Some(Kind::Type) && from.def.starts_with("enum (") && to.def.starts_with("enum (") {
+            // An enum made again moves its columns to it by their labels, which one it drops fails;
+            // one that only adds or moves labels holds every value.
+            let change = EnumChange::of(from, to);
+            if !change.before.iter().any(|l| !change.after.contains(l)) {
+                return Vec::new();
+            }
+            let own = |o: &Object| -> Vec<String> { o.extra.iter().filter(|l| is_column_line(l)).flat_map(|l| l.split(SEP).map(String::from)).collect() };
+            let mut columns = self.converts(from, to);
+            columns.extend(named(columns_both(&own(from), &own(to))));
+            return columns;
+        }
+        let mut columns = self.converts(from, to);
+        // A domain's new check or not null is checked on the columns of its own too.
+        if from.kind == Some(Kind::Type) && domain_validates(from, to) {
+            columns.extend(named(columns_both(&columns_of(from), &columns_of(to))));
+        }
+        columns
     }
 
     fn narrows_columns(&self, from: &Object, to: &Object) -> Vec<(String, String)> {
@@ -6082,6 +6175,56 @@ mod tests {
         assert_eq!(renamed_key("CREATE INDEX i ON public.t USING btree (c) WHERE include(a, a => 1)", &names(&[("a", "b")]), Some(&none)), None);
         assert_eq!(renamed_key("CREATE INDEX i ON public.t USING btree (c) WHERE (a > 0) INCLUDE (a)", &names(&[("a", "b")]), Some(&none)), None);
         assert_eq!(renamed_key("CHECK ((a > 0))", &names(&[("a", "b")]), Some(&none)), None);
+    }
+
+    #[test]
+    fn holds_every_value_of_a_type_only_where_none_can_fail() {
+        let strings: BTreeSet<String> = ["text", "character varying", "character", "citext"].iter().map(|s| s.to_string()).collect();
+        let holds = |a: &str, b: &str| holds_every(a, b, &strings);
+        for (a, b) in [
+            ("character varying(10)", "character varying(20)"),
+            ("character varying(10)", "text"),
+            ("character varying(10)", "character varying"),
+            ("integer", "text"),
+            ("character(4)", "character(8)"),
+            ("bit varying(4)", "bit varying"),
+            ("numeric(10,2)", "numeric(12,2)"),
+            ("numeric(10,2)", "numeric(11,3)"),
+            ("numeric(10,2)", "numeric"),
+            ("numeric(4)", "numeric(6,2)"),
+            ("smallint", "integer"),
+            ("integer", "bigint"),
+            ("integer", "double precision"),
+            ("real", "double precision"),
+            ("integer", "numeric(10,0)"),
+            ("bigint", "numeric"),
+            ("timestamp(6) with time zone", "timestamp(0) with time zone"),
+            ("interval", "interval day"),
+            ("integer[]", "bigint[]"),
+        ] {
+            assert!(holds(a, b), "{a} to {b} refuses no value");
+        }
+        for (a, b) in [
+            ("character varying(10)", "character varying(5)"),
+            ("text", "character varying(5)"),
+            ("character varying", "character varying(5)"),
+            ("character(4)", "character varying(4)"),
+            ("bit(4)", "bit(8)"),
+            ("numeric(10,2)", "numeric(5,2)"),
+            ("numeric(10,2)", "numeric(10,3)"),
+            ("numeric", "numeric(10,2)"),
+            ("bigint", "integer"),
+            ("double precision", "real"),
+            ("numeric", "double precision"),
+            ("integer", "numeric(5,0)"),
+            ("text", "integer"),
+            ("json", "jsonb"),
+            ("geometry(Point,4326)", "geometry(Point,3857)"),
+            ("vector(3)", "vector(4)"),
+            ("integer[]", "integer"),
+        ] {
+            assert!(!holds(a, b), "{a} to {b} may refuse a value");
+        }
     }
 
     #[test]
