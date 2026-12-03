@@ -48,7 +48,7 @@ test("REYLO_ENGINE_PATH comes first, and one that names no file is refused, sayi
   await withEngine(path, async () => assert.equal(nativeBinary(), path));
   const missing = join(tmpdir(), "reylo-no-such-engine");
   await withEngine(missing, async () => {
-    assert.throws(() => nativeBinary(), { message: `REYLO_ENGINE_PATH names ${missing}, which does not exist: point it at a reylo executable, or unset it to use the one reylo installs` });
+    assert.throws(() => nativeBinary(), { message: `REYLO_ENGINE_PATH names ${missing}, which doesn't exist: point it at a reylo executable, or unset it to use the installed one` });
     await assert.rejects(engine("postgres"), (e: Error) => e instanceof MissingEngine && e.message.startsWith("REYLO_ENGINE_PATH names"));
     // Not even the project file can be read without one.
     const root = mkdtempSync(join(tmpdir(), "reylo-engines-"));

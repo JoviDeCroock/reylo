@@ -81,13 +81,13 @@ test("reylo migrate adds a full-text index to a file on Turso's engine, and keep
   writeFileSync(join(root, "reylo", "migrations", "20991231000001_orphans.sql"), "alter table docs rename column title to \"title text\";\n");
   const rename = reylo(root, ["migrate", "dev"]);
   assert.notEqual(rename.status, 0);
-  assert.match(rename.out, /would leave a file Turso's engine can't open again/);
+  assert.match(rename.out, /would leave a file Turso can't open again/);
   // An index the same migration makes before the rename is held to the guard too, and the migration rolls back whole.
   writeFileSync(join(root, "reylo", "migrations", "20991231000001_orphans.sql"), "create table notes (id integer primary key, body text);\ncreate index notes_fts on notes using fts (body);\nalter table notes rename column body to \"note body\";\n");
-  assert.match(reylo(root, ["migrate", "dev"]).out, /would leave a file Turso's engine can't open again/);
+  assert.match(reylo(root, ["migrate", "dev"]).out, /would leave a file Turso can't open again/);
   // So is a column the index's weights name, which Turso's engine itself refuses to read back.
   writeFileSync(join(root, "reylo", "migrations", "20991231000001_orphans.sql"), "create table notes (id integer primary key, body text, title text);\ncreate index \"notes using backing_btree\" on notes using 'fts' (body, title) with (weights = 'body=2.0');\nalter table notes rename column body to content;\n");
-  assert.match(reylo(root, ["migrate", "dev"]).out, /would leave a file Turso's engine can't open again, since it can't read the full-text index it writes back: .*weights/);
+  assert.match(reylo(root, ["migrate", "dev"]).out, /would leave a file Turso can't open again, since it can't read the full-text index back: .*weights/);
   rmSync(join(root, "reylo", "migrations", "20991231000001_orphans.sql"));
   ok(reylo(root, ["migrate", "status"]));
 
@@ -140,7 +140,7 @@ test("reylo migrate refuses an index method no engine has, and says what it need
   writeFileSync(join(root, "reylo", "schema.sql"), "create table docs (id integer primary key, body text);\ncreate index docs_fts on docs using fts (body);\n");
   const dev = reylo(root, ["migrate", "new", "search"]);
   assert.notEqual(dev.status, 0);
-  assert.match(dev.out, /the project's SQL needs Turso's own engine, since it holds a full-text or vector index\. Reylo Migrate reaches that engine through the project's @tursodatabase\/database, and the project has none \(Cannot find module '@tursodatabase\/database'\): install @tursodatabase\/database in the project/);
+  assert.match(dev.out, /the project's SQL needs Turso's own engine, since it holds a full-text or vector index\. Reylo Migrate runs that engine through the project's @tursodatabase\/database, and the project has none \(Cannot find module '@tursodatabase\/database'\): install @tursodatabase\/database in the project/);
   const after = new DatabaseSync(join(root, "dev.db"));
   assert.deepEqual(after.prepare("select name from sqlite_schema where sql like '%using fts%'").all(), []);
   after.close();
@@ -155,7 +155,7 @@ test("reylo migrate says what reaches Turso's engine, and advises no install, in
   writeFileSync(join(root, "reylo", "schema.sql"), "create table docs (id integer primary key, body text);\ncreate index docs_fts on docs using fts (body);\n");
   const dev = reylo(root, ["migrate", "new", "search"]);
   assert.notEqual(dev.status, 0);
-  assert.match(dev.out, /the project's SQL needs Turso's own engine, since it holds a full-text or vector index\. Reylo Migrate reaches that engine only through the JavaScript package @tursodatabase\/database, which Node resolves from the project\. `reylo migrate deploy` to a Turso Cloud URL needs no engine on this machine/);
+  assert.match(dev.out, /the project's SQL needs Turso's own engine, since it holds a full-text or vector index\. Reylo Migrate runs that engine only through Node and the project's @tursodatabase\/database\.\n  To deploy to a Turso Cloud URL, which needs no engine here:\n    reylo migrate deploy --url <url>/);
   assert.doesNotMatch(dev.out, /install/);
 
   // A file Turso's engine made says what in it needs the engine.
@@ -166,7 +166,7 @@ test("reylo migrate says what reaches Turso's engine, and advises no install, in
   await made.close();
   const status = reylo(root, ["migrate", "status"]);
   assert.notEqual(status.status, 0);
-  assert.match(status.out, /dev\.db needs Turso's own engine, since it's in Turso's MVCC journal\. Reylo Migrate reaches that engine only through the JavaScript package/);
+  assert.match(status.out, /dev\.db needs Turso's own engine, since it's in Turso's MVCC journal\. Reylo Migrate runs that engine only through Node/);
 
 });
 

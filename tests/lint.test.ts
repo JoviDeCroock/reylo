@@ -57,7 +57,7 @@ test("lint reports each table a statement reads whole to filter or join, and pas
       "  from workspaces w",
       "       ^^^^^^^^^^",
       "",
-      "✗ 2 of 4 statements read every row of a table that an index could narrow",
+      "✗ Missing indexes: 2 of 4 statements read every row of a table",
       "",
     ].join("\n"),
   );
@@ -66,7 +66,7 @@ test("lint reports each table a statement reads whole to filter or join, and pas
   db.close();
   const clean = lint(root, ["q"]);
   assert.equal(clean.status, 0, clean.out);
-  assert.equal(clean.out, "✓ An index serves every filter and join in 4 statements\n");
+  assert.equal(clean.out, "✓ An index can serve every filter and join in 4 statements\n");
 });
 
 test("lint prints a statement it can't plan with its diagnostic, and exits 1 for it", () => {
@@ -74,7 +74,7 @@ test("lint prints a statement it can't plan with its diagnostic, and exits 1 for
   writeFileSync(join(root, "q/broken.sql"), "select nope from calls\n");
   const run = lint(root, ["q"]);
   assert.equal(run.status, 1, run.err);
-  assert.equal(run.out, ["q/broken.sql:1:8: no such column: nope", "  select nope from calls", "         ^^^^", "", "✗ 1 statement has a diagnostic, so its plan wasn't read", ""].join("\n"));
+  assert.equal(run.out, ["q/broken.sql:1:8: no such column: nope", "  select nope from calls", "         ^^^^", "", "✗ Not checked: 1 statement has an error", ""].join("\n"));
 });
 
 test("lint names what it needs, and refuses a flag it doesn't take", () => {
@@ -106,7 +106,7 @@ test("lint reads Postgres's plan for any values of the parameters, and writes ea
         "  from workspaces w",
         "       ^^^^^^^^^^",
         "",
-        "✗ 2 of 4 statements read every row of a table that an index could narrow",
+        "✗ Missing indexes: 2 of 4 statements read every row of a table",
         "",
       ].join("\n"),
     );
@@ -117,7 +117,7 @@ test("lint reads Postgres's plan for any values of the parameters, and writes ea
     await own.sql.unsafe("create index on calls (status); create unique index on workspaces (name)").simple();
     const clean = lint(root, ["q"]);
     assert.equal(clean.status, 0, clean.out);
-    assert.equal(clean.out, "✓ An index serves every filter and join in 4 statements\n");
+    assert.equal(clean.out, "✓ An index can serve every filter and join in 4 statements\n");
   } finally {
     await own.drop();
   }
@@ -139,7 +139,7 @@ test("lint reads MySQL's plan, and reports a full scan only where no index MySQL
         "  from workspaces w",
         "       ^^^^^^^^^^",
         "",
-        "✗ 2 of 4 statements read every row of a table that an index could narrow",
+        "✗ Missing indexes: 2 of 4 statements read every row of a table",
         "",
       ].join("\n"),
     );

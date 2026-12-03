@@ -65,7 +65,7 @@ pub fn version() -> String {
 }
 
 fn c_string(text: &str) -> Result<CString, Error> {
-    CString::new(text).map_err(|_| Error::new("SQL holding a NUL character can't run".into()))
+    CString::new(text).map_err(|_| Error::new("SQL can't contain a NUL character".into()))
 }
 
 impl Local {
@@ -109,7 +109,7 @@ impl Local {
     pub fn exec_with(&mut self, sql: &str, params: &[&str]) -> Result<(), Error> {
         let statement = self.prepare(sql)?;
         for (i, param) in params.iter().enumerate() {
-            let len = c_int::try_from(param.len()).map_err(|_| Error::new("a parameter too long to bind".into()))?;
+            let len = c_int::try_from(param.len()).map_err(|_| Error::new("a parameter is too long to bind".into()))?;
             // SAFETY: a live statement; the engine copies the text (SQLITE_TRANSIENT) before returning.
             if unsafe { reylo_libsql_bind_text(statement.0, i as c_int + 1, param.as_ptr().cast(), len) } != SQLITE_OK {
                 return Err(self.error());

@@ -127,10 +127,10 @@ impl Dialect {
             "libsql" | "https" | "http" | "wss" | "ws" => Ok(Dialect::Sqlite),
             // ClickHouse, whose statements Reylo types and whose schema it does not migrate.
             // Its URL carries secrets in its query too, a token or a header's value, so the message names the server alone.
-            "clickhouse+http" | "clickhouse+https" => Err(Error::new(format!("Reylo's migrations and reylo run don't support ClickHouse yet, which this URL names: {}", redact(url).split(['?', '#']).next().unwrap_or_default()))),
+            "clickhouse+http" | "clickhouse+https" => Err(Error::new(format!("Reylo's migrations and reylo run don't support ClickHouse yet: {}", redact(url).split(['?', '#']).next().unwrap_or_default()))),
             // A bare path, or one on a Windows drive (`C:\app.db`): any other scheme names a database Reylo doesn't read.
             _ if scheme.len() <= 1 && (lower == ":memory:" || [".db", ".sqlite", ".sqlite3"].iter().any(|e| lower.ends_with(e))) => Ok(Dialect::Sqlite),
-            _ => Err(Error::new(format!("no database for the URL's scheme: {}", redact(url)))),
+            _ => Err(Error::new(format!("unsupported database URL scheme: {}", redact(url)))),
         }
     }
 

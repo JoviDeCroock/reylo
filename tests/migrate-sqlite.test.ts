@@ -316,7 +316,7 @@ test("migrate(db) refuses an init.sql with its own commit, which runs in a trans
   writeFileSync(join(root, "reylo", "migrations", "init.sql"), "create table users (id integer primary key);\ncommit;\ncreate table posts (id integer primary key);\n");
   const db = new DatabaseSync(join(root, "app.db"));
   try {
-    await assert.rejects(inProject(root, () => migrate(db)), /Migration init\.sql can't run atomically[\s\S]*its own commit/);
+    await assert.rejects(inProject(root, () => migrate(db)), /Migration init\.sql can't run in a single transaction[\s\S]*its own commit/);
     assert.equal(await count(db, "select count(*) from sqlite_schema where name in ('users', 'posts')"), 0);
   } finally {
     db.close();

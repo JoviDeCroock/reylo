@@ -17,13 +17,15 @@ use std::path::{Path, PathBuf};
 pub const USAGE: &str = "Usage: reylo analyze <file.sql | directory | 'glob' | -> ... [--url <url>] [--format <format>]
        reylo analyze --sql <statement> [--url <url>] [--format <format>]
 
-Prints each statement's type descriptor as JSON, with the file it was read from when there are
-several: laid out in a terminal, each object on one line where it fits, and otherwise one line per
-statement. Each diagnostic is also written to standard error, as file:line:column and the message,
-with a caret under its place. A directory is searched for .sql files, leaving out node_modules,
-dist, build, out, target, coverage, hidden directories and what git ignores in it, unless git
-ignores the directory itself; a glob in quotes, as 'src/**/*.sql', is expanded by Reylo; - reads
-one statement from standard input.
+Prints what Reylo infers for each statement, as JSON by default, with the file it was read from
+when there are several. In a terminal each object takes one line where it fits; otherwise each
+statement takes one line. Each diagnostic also goes to standard error, as file:line:column and
+the message, with a caret under its place.
+
+A directory is searched for .sql files, skipping node_modules, dist, build, out, target,
+coverage, hidden directories and what git ignores (unless git ignores the directory itself). A
+glob in quotes, as 'src/**/*.sql', is expanded by Reylo, and - reads one statement from standard
+input.
 
 Formats:
   json                      The type descriptor, the default
@@ -31,12 +33,12 @@ Formats:
   typescript                Its parameters and what .run() resolves to, as TypeScript types
   rust                      Its module for sqlx, as reylo generate rust-sqlx writes it
 
-The database is --url, else, run by reylo migrate deploy --dry-run -- <command>, its shadow
-database, else the project file's direct_url, else DATABASE_URL, from the environment or the
-.env files; a relative SQLite path in --url is read from the working
-directory, one in the project's URL from the project's root. A statement the engine cannot
-analyze is printed with one diagnostic that says why. Exits with 1 when any statement has a
-diagnostic, and with 2 when the database cannot be reached or the statements cannot be read.";
+The database is --url; else, under reylo migrate deploy --dry-run -- <command>, its shadow
+database; else the project file's direct_url; else DATABASE_URL from the environment or the
+.env files. A relative SQLite path in --url is read from the working directory, one in the
+project's URL from the project's root. A statement Reylo can't analyze prints one diagnostic
+saying why. Exits with 1 when any statement has a diagnostic, and with 2 when the database
+can't be reached or the statements can't be read.";
 
 
 /// How standard output writes each statement.

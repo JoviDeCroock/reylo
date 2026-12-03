@@ -835,7 +835,7 @@ async fn lock(db: &mut Db, opts: &Options) -> Result<Option<std::fs::File>, Erro
                     let left = std::time::Duration::from_millis(limit).saturating_sub(started.elapsed());
                     if left.is_zero() {
                         let shown = settings.iter().find(|r| r.text("name") == name).map(|r| r.text("shown").to_string()).unwrap_or_default();
-                        return Err(Error::new(format!("another run of reylo migrate held this database past this session's {name} of {shown}; try again once it finishes")));
+                        return Err(Error::new(format!("another reylo migrate run held this database past this session's {name} ({shown}); try again once it finishes")));
                     }
                     wait = wait.min(left);
                 }
@@ -850,7 +850,7 @@ async fn lock(db: &mut Db, opts: &Options) -> Result<Option<std::fs::File>, Erro
         Dialect::Mysql => {
             let rows = db.rows("select get_lock(concat('reylo_migrate_', left(sha2(coalesce(database(), ''), 256), 32)), 600)").await?;
             if rows.first().and_then(|r| r.first()) != Some("1") {
-                return Err(Error::new("another run of reylo migrate held this database for ten minutes; try again once it finishes".into()));
+                return Err(Error::new("another reylo migrate run held this database for ten minutes; try again once it finishes".into()));
             }
             Ok(None)
         }
@@ -876,13 +876,13 @@ async fn lock(db: &mut Db, opts: &Options) -> Result<Option<std::fs::File>, Erro
             let mut digest = crate::cache::Sha256::new();
             digest.part(canonical.as_bytes());
             let dir = std::env::temp_dir().join(format!("reylo-migrate-locks{}", user_suffix()));
-            std::fs::create_dir_all(&dir).map_err(|e| Error::new(format!("cannot make {}: {e}", dir.display())))?;
+            std::fs::create_dir_all(&dir).map_err(|e| Error::new(format!("cannot create {}: {e}", dir.display())))?;
             let path = dir.join(crate::cache::hex(&digest.finish()[..8]));
             let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).map_err(|e| Error::new(format!("cannot open {}: {e}", path.display())))?;
             // Waited for on the runtime's blocking pool, not the run's own thread: an app's runs share
             // it with others, as two deploys on one runtime do, and the one holding the lock must go
             // on to release it.
-            let held = tokio::task::spawn_blocking(move || file.lock().map(|()| file)).await.map_err(|e| Error::new(format!("waiting for the run's lock: {e}")))?;
+            let held = tokio::task::spawn_blocking(move || file.lock().map(|()| file)).await.map_err(|e| Error::new(format!("waiting for another reylo migrate run failed: {e}")))?;
             Ok(Some(held?))
         }
     }
@@ -1151,7 +1151,7 @@ async fn run_undone(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, ap
                 }
                 tries += 1;
             }
-            Err(Ran::Waited(e)) => return Err(Failure { error: Error::new(format!("{}: {e}, {LOCK_TRIES} times over {} seconds{}", m.name, LOCK_PAUSES.iter().take(LOCK_TRIES - 1).sum::<u64>(), holders(db).await)), undone, breach: None }),
+            Err(Ran::Waited(e)) => return Err(Failure { error: Error::new(format!("Migration {} gave up waiting for a lock after {LOCK_TRIES} tries over {} seconds: {e}{}", m.name, LOCK_PAUSES.iter().take(LOCK_TRIES - 1).sum::<u64>(), holders(db).await)), undone, breach: None }),
         }
     }
 }
@@ -1321,7 +1321,7 @@ async fn run_once(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, appl
             let history = history_table(db).await?;
             let now = db.rows(&format!("select count(*) as n from {history} where applied_at is not null")).await?;
             if now.first().and_then(|r| r.text("n").parse::<usize>().ok()) != Some(expected) {
-                return Err(Ran::Failed(Error { message: format!("another run of reylo migrate applied migrations while this one ran {}", m.name), code: Some(RACED.into()), fields: None }));
+                return Err(Ran::Failed(Error { message: format!("another reylo migrate run applied migrations while this one ran {}", m.name), code: Some(RACED.into()), fields: None }));
             }
         }
         db.script_or_wait(&m.sql).await?;
@@ -1390,7 +1390,7 @@ async fn run_on_dsql(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>) -
         // something else settled it, and the run says what it ran rather than record it twice.
         let marked = db.rows(&format!("update {history} set applied_at = {}, fingerprint = {} where name = {} and applied_at is null returning name", now_sql(d, &history), crate::db::literal(&mark), crate::db::literal(&m.name))).await.map_err(Ran::Partly)?;
         if marked.is_empty() {
-            return Err(Ran::Partly(Error::new(format!("{} ran, but its history row was settled by another run meanwhile", m.name))));
+            return Err(Ran::Partly(Error::new(format!("Migration {} ran, but another run recorded it first", m.name))));
         }
     }
     Ok(())
@@ -2149,7 +2149,7 @@ const CHANGED_OUTSIDE: &str = "This database was changed outside its migrations"
 /// The fix for a change outside the migrations that holds what they don't make, which another tool
 /// may have made: a sync tool's table, the trigger it puts on the project's, its functions.
 fn left_out_fix(problem: Problem) -> Problem {
-    problem.fix("If another tool made it, leave it out in .reylo.yaml under migrate.exclude", &["https://reylo.dev/docs/configuration#migrateexclude"])
+    problem.fix("If another tool made it, exclude it under migrate.exclude in .reylo.yaml", &["https://reylo.dev/docs/configuration#migrateexclude"])
 }
 
 /// Whether `added`, catalog lines a database has that its migrations don't make, name an object
@@ -2553,10 +2553,10 @@ async fn drop_leftovers(db: &mut Db, leftovers: &[Leftover], log: Log<'_>) -> Re
         let now = db.rows(&format!("select i.indisvalid::text as valid, (not exists (select 1 from pg_locks l join pg_stat_activity a on a.pid = l.pid where l.locktype = 'relation' and l.database = (select d.oid from pg_database d where d.datname = current_database()) and l.relation = i.indrelid and l.mode = 'ShareUpdateExclusiveLock' and l.granted and a.usesysid is not null and l.pid <> pg_backend_pid()))::text as free from pg_index i where i.indexrelid = to_regclass({index})")).await?;
         let Some(row) = now.first() else { continue };
         if row.text("valid") == "true" || row.text("free") != "true" {
-            return Err(Error::new(format!("{}, which {} left invalid when it was cut off, changed after this deploy read it: another session is working on its table. Deploy again once it has finished.", x.index, x.migration)));
+            return Err(Error::new(format!("another session is working on the table of index {}, left invalid by an interrupted run of {}; deploy again once it finishes", x.index, x.migration)));
         }
         db.exec(&format!("drop index concurrently if exists {}", x.index)).await?;
-        log(&note(format!("Dropped {}, which {} left invalid when it was cut off", x.index, x.migration)));
+        log(&note(format!("Dropped index {}, left invalid by an interrupted run of {}", x.index, x.migration)));
     }
     Ok(())
 }
@@ -2912,10 +2912,13 @@ fn read_lock(opts: &Options) -> Result<lock::Lock, Problem> {
         lock::State::Lock(l) => Ok(l),
         // No lock: the history isn't linear, and the migrations run in name order.
         lock::State::Missing => Ok(lock::Lock::default()),
-        lock::State::Conflicted => Err(Problem::new("lock-conflict", "The lock has a merge conflict: another branch added migrations too".to_string())
-            .note(format!("Keep main's lines and delete this branch's: git checkout --theirs {} while merging main in, --ours while rebasing, or jj resolve --tool :ours {} after jj rebase onto main.", shell_word(&path), shell_word(&path)))
-            .fix("Then run this branch's migrations after main's, which locks them again", &["reylo migrate dev"])),
-        lock::State::Invalid(e) => Err(Problem::new("lock-unreadable", format!("Reylo can't read {path} as a lock")).note(unreadable_why(&e)).fix("Write it again from what a database applied", &["reylo migrate history pull"])),
+        lock::State::Conflicted => Err(Problem::new("lock-conflict", "The lock has a merge conflict".to_string())
+            .note("Another branch added migrations too.")
+            .fix("Keep main's lines when merging main in with git", &[&format!("git checkout --theirs {}", shell_word(&path))])
+            .fix("Keep main's lines when rebasing onto main with git", &[&format!("git checkout --ours {}", shell_word(&path))])
+            .fix("Keep main's lines after jj rebase onto main", &[&format!("jj resolve --tool :ours {}", shell_word(&path))])
+            .fix("Then run this branch's migrations after main's, locking them again", &["reylo migrate dev"])),
+        lock::State::Invalid(e) => Err(Problem::new("lock-unreadable", format!("Reylo can't read {path} as a lock")).note(unreadable_why(&e)).fix("Write it again from a database that ran its migrations", &["reylo migrate history pull"])),
         lock::State::Unreadable(why) => Err(unreadable_lock_problem(opts, &why)),
         lock::State::Newer(version) => Err(newer_lock_problem(opts, version)),
     }
@@ -2925,14 +2928,14 @@ fn read_lock(opts: &Options) -> Result<lock::Lock, Problem> {
 /// look edited, and written again, it would lose what the newer version keeps.
 fn newer_lock_problem(opts: &Options, version: u64) -> Problem {
     Problem::new("lock-newer", format!("A newer Reylo wrote {}", shown(&opts.lock)))
-        .note(format!("It is a lock of version {version}, and Reylo {} reads version {} and older.", env!("CARGO_PKG_VERSION"), lock::VERSION))
+        .note(format!("Its format is version {version}, and Reylo {} reads up to version {}.", env!("CARGO_PKG_VERSION"), lock::VERSION))
         .note("Upgrade Reylo to read it.")
 }
 
 /// The refusal of a lock that is there and can't be read: read as none, it would turn its checksums
 /// off and deploy its drafts.
 fn unreadable_lock_problem(opts: &Options, why: &str) -> Problem {
-    Problem::new("lock-unreadable", format!("Reylo can't read {}: {why}", shown(&opts.lock))).note("Read as no lock, it would run the migrations in name order, drafts and all, with no checksum to hold them to.")
+    Problem::new("lock-unreadable", format!("Reylo can't read {}: {why}", shown(&opts.lock))).note("Ignoring it would run the migrations in name order, drafts included, with no check for edits.")
 }
 
 /// Why a lock doesn't read, as a person can act on it: the line the YAML parser stopped at.
@@ -2959,17 +2962,17 @@ fn lock_problems(opts: &Options, files: &[Migration]) -> Vec<Problem> {
     for (e, link) in l.entries.iter().zip(links(&l, files)) {
         match link {
             Link::Ok => {}
-            Link::Missing => problems.push(Problem::new("lock-lists-missing-file", format!("The lock lists {}, which isn't in {}", e.name, shown(&opts.dir))).fix("Write it back from a database that ran it", &["reylo migrate history pull"])),
+            Link::Missing => problems.push(Problem::new("lock-lists-missing-file", format!("The lock lists {}, which isn't in {}", e.name, shown(&opts.dir))).fix("Restore it from a database that ran it", &["reylo migrate history pull"])),
             Link::Edited => problems.push(
                 Problem::new("locked-migration-edited", format!("Migration {} changed after it was locked", e.name))
                     .note("A database that ran the old text refuses it: if one did, put the change in a new migration instead.")
-                    .fix("If no database ran the old text (it failed everywhere), lock it as it now reads", &["reylo migrate dev"])
-                    .fix("To take back the text a database ran", &["reylo migrate history pull"]),
+                    .fix("If no database ran the old text, lock it as it now reads", &["reylo migrate dev"])
+                    .fix("If a database ran it, restore the text it ran", &["reylo migrate history pull"]),
             ),
             Link::Moved { after } => problems.push(
                 Problem::new("lock-out-of-order", format!("The lock was merged out of order at {}", e.name))
                     .note(format!("It was locked {}. Keep main's lines, in main's order, and delete this branch's.", after.map_or("first".to_string(), |a| format!("right after {a}"))))
-                    .fix("Then run this branch's migrations after main's, which locks them again", &["reylo migrate dev"]),
+                    .fix("Then run this branch's migrations after main's, locking them again", &["reylo migrate dev"]),
             ),
         }
     }
@@ -2978,7 +2981,7 @@ fn lock_problems(opts: &Options, files: &[Migration]) -> Vec<Problem> {
         let one = drafts.len() == 1;
         let title = if one { format!("The lock doesn't list {} yet", drafts[0]) } else { format!("The lock doesn't list {} migrations yet", drafts.len()) };
         let listed: Vec<String> = if one { vec![] } else { drafts.iter().map(|d| format!("    {d}")).collect() };
-        let mut problem = Problem::new("migration-draft", title).lines(listed).fix(format!("Run {} in development, which locks {}", if one { "it" } else { "them" }, if one { "it" } else { "them" }), &["reylo migrate dev"]);
+        let mut problem = Problem::new("migration-draft", title).lines(listed).fix(format!("Run {} in development to lock {}", if one { "it" } else { "them" }, if one { "it" } else { "them" }), &["reylo migrate dev"]);
         problem.drafts = true;
         problems.push(problem);
     }
@@ -2998,15 +3001,15 @@ fn old_lock(opts: &Options) -> Option<Problem> {
     }
     let (was, is) = (shown(&old), shown(&opts.lock));
     Some(if locked {
-        Problem::new("lock-old-name", format!("Both {was} and {is} are here"))
-            .note(format!("{is} is the lock, and {was} its name before 0.8.0, which nothing reads."))
-            .fix(format!("Keep {is} and delete {was}"), &[&format!("git rm {}", shell_word(&was))])
-            .fix("In jj, which records the deletion itself", &[&format!("rm {}", shell_word(&was))])
+        Problem::new("lock-old-name", format!("Both {was} and {is} exist"))
+            .note(format!("Reylo reads {is}, and ignores {was}, the lock's name before 0.8.0."))
+            .fix(format!("Delete {was} in git"), &[&format!("git rm {}", shell_word(&was))])
+            .fix(format!("Delete {was} in jj"), &[&format!("rm {}", shell_word(&was))])
     } else {
-        Problem::new("lock-old-name", format!("The lock's old name is {was}: it is {is} now"))
-            .note("Nothing reads it under that name, and read as no lock, it would run the migrations in name order.")
-            .fix("Rename it", &[&format!("git mv {} {}", shell_word(&was), shell_word(&is))])
-            .fix("In jj, which records the rename itself", &[&format!("mv {} {}", shell_word(&was), shell_word(&is))])
+        Problem::new("lock-old-name", format!("The lock still has its old name, {was}"))
+            .note("Reylo ignores it under that name, and without a lock it would run the migrations in name order.")
+            .fix("Rename it in git", &[&format!("git mv {} {}", shell_word(&was), shell_word(&is))])
+            .fix("Rename it in jj", &[&format!("mv {} {}", shell_word(&was), shell_word(&is))])
     })
 }
 
@@ -3051,12 +3054,12 @@ async fn late_problem(shadows: &mut Shadows<'_>, dir: &Path, ran: &[Migration], 
         return Ok(match (shadows.lines(here).await?, shadows.lines(fresh).await?) {
             (Ok(a), Ok(b)) if crate::catalog::same_schema(&a, &b) => None,
             (Ok(a), Ok(b)) => Some(
-                Problem::new("history-out-of-order", "This database ran its migrations in another order than a fresh database runs them, and the two end differently")
+                Problem::new("history-out-of-order", "This database ran the migrations out of order, and its schema differs from a fresh database's")
                     .lines(describe_diff("this database", &crate::catalog::without_comments(&a), "a fresh database", &crate::catalog::without_comments(&b)))
-                    .note("Elsewhere, write a migration that leaves both with the same schema.")
+                    .note("On any other database, write a migration that makes the two schemas match.")
                     .fix("On a development database, rebuild it in name order", &["reylo db reset"]),
             ),
-            (Err((m, e)), _) | (_, Err((m, e))) => Some(Problem::new("replay-fails", format!("Replaying {m} in a shadow database fails")).note(e)),
+            (Err((m, e)), _) | (_, Err((m, e))) => Some(Problem::new("replay-fails", format!("Migration {m} fails when the migrations run from scratch")).note(e)),
         });
     };
     let after = ran.iter().filter(|m| name_order(&m.name) > name_order(&first.name)).map(|m| m.name.clone()).collect::<Vec<_>>();
@@ -3094,17 +3097,17 @@ async fn late_problem(shadows: &mut Shadows<'_>, dir: &Path, ran: &[Migration], 
     let diff = |a: &[String], b: &[String]| describe_diff("this database", &crate::catalog::without_comments(a), "a fresh database", &crate::catalog::without_comments(b));
     let problem = match (shadows.lines(here).await?, shadows.lines(fresh).await?) {
         (Ok(a), Ok(b)) if crate::catalog::same_schema(&a, &b) => return Ok(None),
-        (Ok(a), Ok(b)) => Problem::new("late-migration-differs", format!("{} {names} {} before {}, which this database already ran", if one { "Migration" } else { "Migrations" }, if one { "sorts" } else { "sort" }, after.join(", ")))
-            .note("Run in name order, as on a fresh database, the migrations end differently:")
+        (Ok(a), Ok(b)) => Problem::new("late-migration-differs", format!("{} {names} {} before {}, which this database already ran", if one { "Migration" } else { "Migrations" }, if one { "comes" } else { "come" }, after.join(", ")))
+            .note("A fresh database, which runs them in name order, ends with a different schema:")
             .lines(diff(&a, &b)),
         (Err((m, e)), _) => Problem::new("late-migration-fails", format!("Migration {m} fails when run after what this database already ran")).note(e),
-        (_, Err((m, e))) => Problem::new("late-migration-fails", format!("Migration {m} fails when the migrations run in name order, as a fresh database runs them")).note(e),
+        (_, Err((m, e))) => Problem::new("late-migration-fails", format!("Migration {m} fails on a fresh database, which runs the migrations in name order")).note(e),
     };
     if !fits {
         let it = if one { "it" } else { "them" };
         let names = if one { "a name that sorts" } else { "names that sort" };
         let note = match next {
-            Some(next) if name_order(next) <= name_order(last_ran) => format!("No name sorts both after {last_ran}, which a run cut off already applied, and before {next}, which is pending: put these migrations in the order they need by hand."),
+            Some(next) if name_order(next) <= name_order(last_ran) => format!("No name sorts both after {last_ran}, which an interrupted run already applied, and before {next}, which is pending: put these migrations in the order they need by hand."),
             Some(next) => format!("Give {it} {names} after {last_ran} and before {next}, so that every database runs {it} after {}.", after.join(", ")),
             None => format!("Give {it} {names} after {last_ran}, so that every database runs {it} after {}.", after.join(", ")),
         };
@@ -3139,8 +3142,8 @@ fn lock_order_problem(opts: &Options, applied: &[&HistoryRow], order: &[Migratio
     if lacking.as_ref().is_some_and(Vec::is_empty) {
         return Some(
             problem
-                .note("Every database runs the migrations in the lock's order, and this one ran the same migrations in another.")
-                .fix("On a development database, record the lock's order, running nothing", &["reylo migrate history push"])
+                .note("Every database must run the lock's order, and this one ran the same migrations in another.")
+                .fix("On a development database, record the lock's order without running them", &["reylo migrate history push"])
                 .fix("On any other, do the same", &["reylo migrate history push --url <url>"]),
         );
     }
@@ -3151,26 +3154,26 @@ fn lock_order_problem(opts: &Options, applied: &[&HistoryRow], order: &[Migratio
         let one = names.len() == 1;
         return Some(
             problem
-                .note(format!("Every database runs the migrations in the lock's order, and this one ran them in another, without {}.", and_list(&names)))
+                .note(format!("Every database must run the lock's order, and this one ran the migrations in another, without {}.", and_list(&names)))
                 .fix("On a development database, apply them in the lock's order", &["reylo migrate dev"])
-                .fix(format!("On any other, make the change {} {} there by hand, then record them all, running nothing", and_list(&names), if one { "makes" } else { "make" }), &["reylo migrate history push --url <url>"]),
+                .fix(format!("On any other, make the change {} {} by hand, then record them all without running them", and_list(&names), if one { "makes" } else { "make" }), &["reylo migrate history push --url <url>"]),
         );
     }
     if !moved || !writes_rows(&ahead.sql, d).is_empty() {
         return Some(
             problem
-                .note("Every database runs the migrations in the lock's order. Where one ran them otherwise, the lock was merged keeping a branch's lines: keep main's.")
+                .note("Every database must run the lock's order, and a merge kept a branch's lines in the lock: keep main's instead.")
                 .fix("On a development database, apply them in the lock's order", &["reylo migrate dev"]),
         );
     }
     let ran = and_list(&since.iter().map(|r| r.name.clone()).collect::<Vec<_>>());
-    let problem = problem.note(format!("Every database runs the migrations in the lock's order, and this one ran {ran} without {}, which the lock runs first.", ahead.name)).fix("On a development database, apply them in the lock's order", &["reylo migrate dev"]);
+    let problem = problem.note(format!("Every database must run the lock's order, and this one ran {ran} without {}, which the lock runs first.", ahead.name)).fix("On a development database, apply them in the lock's order", &["reylo migrate dev"]);
     let record = "reylo migrate history push --url <url>";
     if runs_as_a_migration(&ahead.sql, d) {
         let file = shell_word(&format!("{}/{}", shown(&opts.dir), ahead.name));
-        Some(problem.fix("On any other, make its change there too, then record both, running nothing", &[&format!("reylo run --url <url> --file {file}"), record]))
+        Some(problem.fix("On any other, make its change there too, then record both without running them", &[&format!("reylo run --url <url> --file {file}"), record]))
     } else {
-        Some(problem.fix(format!("On any other, make its change there by hand, as {} makes it, then record both, running nothing", ahead.name), &[record]))
+        Some(problem.fix(format!("On any other, make the change {} makes by hand, then record both without running them", ahead.name), &[record]))
     }
 }
 
@@ -3267,13 +3270,13 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
         if !has.is_empty() {
             let name = crate::catalog::PLATFORM_PUBLICATION;
             let mut problem = Problem::new("platform-publication-exists", format!("Migration {} creates {name}, which this Supabase database has already", p.name))
-                .note(format!("Every Supabase database has it, and a migration adds its tables to it with alter publication {name} add table."));
+                .note(format!("Supabase makes it for every database: add tables to it with alter publication {name} add table."));
             if p.name == INIT {
                 problem = problem
-                    .note(format!("A project begun with an earlier version of Reylo creates it in {INIT}."))
+                    .note(format!("Earlier versions of Reylo wrote it into {INIT}."))
                     .fix("Start the migrations again from your development database, which ran them all", &["mv reylo reylo-old", "reylo migrate init"])
-                    .fix("Then record them on each other database that ran the old ones, running nothing", &["reylo migrate history push --url <url>"])
-                    .note(format!("The new {INIT} makes the schema alone, so rows a new database needs go into a new migration, with insert … on conflict do nothing."));
+                    .fix("Then record them on each database that ran the old ones, without running them", &["reylo migrate history push --url <url>"])
+                    .note(format!("The new {INIT} holds only the schema: put rows a new database needs in a new migration, with insert … on conflict do nothing."));
             }
             problems.push(problem);
         }
@@ -3283,7 +3286,7 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
     // before its row is written: it is held to the same.
     for p in pending.iter().filter(|f| f.name != INIT || d == Dialect::Sqlite) {
         if let Some(why) = atomicity_problem(&p.sql, d) {
-            problems.push(Problem::new("not-atomic", format!("Migration {} can't run atomically", p.name)).note(why));
+            problems.push(Problem::new("not-atomic", format!("Migration {} can't run in a single transaction", p.name)).note(why));
         }
     }
     if db.is_turso() {
@@ -3298,7 +3301,7 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
         // A deploy replays nothing, but runs no migration a shadow can't replay: once it ran, every
         // command that replays the migrations, status and the dry run among them, would refuse it.
         for p in &pending {
-            problems.extend(replay_problem(&format!("Migration {}", p.name), &p.sql, d).map(|problem| problem.note("A deploy needs no shadow, but once it ran this, every command that replays the migrations would refuse it.")));
+            problems.extend(replay_problem(&format!("Migration {}", p.name), &p.sql, d).map(|problem| problem.note("Once it ran, every later check of the migrations would refuse it.")));
         }
     }
     if !problems.is_empty() {
@@ -3326,10 +3329,10 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
         _ => false,
     };
     if unread && !resumed && server.is_none() {
-        let problem = Problem::new("fingerprint-cut-off", format!("A run was cut off after {} applied, before it stored this database's fingerprint", applied.last().map(|r| r.name.as_str()).unwrap_or_default()))
-            .note("So nothing shows that its schema is as that migration left it.");
+        let problem = Problem::new("fingerprint-cut-off", format!("A run was interrupted after applying {}, before storing this database's fingerprint", applied.last().map(|r| r.name.as_str()).unwrap_or_default()))
+            .note("So Reylo can't tell whether the schema still matches that migration.");
         let problem = match ahead.is_empty() {
-            true => problem.fix("See whether it is as its migrations make it", &["reylo migrate deploy --dry-run"]).fix("Then store its fingerprint, running nothing", &["reylo migrate history push"]),
+            true => problem.fix("Check whether the database matches its migrations", &["reylo migrate deploy --dry-run"]).fix("Then record its fingerprint", &["reylo migrate history push"]),
             false => ahead_note(problem, &ahead),
         };
         return Ok(Plan { problems: with_stamp(vec![problem]), ..Plan::default() });
@@ -3363,9 +3366,9 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
             }
             let mut problem = match ahead.is_empty() {
                 true => problem
-                    .fix("If a migration makes this change, record it here, running nothing", &["reylo migrate history push"])
+                    .fix("If a migration makes this change, record it here without running it", &["reylo migrate history push"])
                     .fix("If none does, write one and run it in development, then record it here", &["reylo migrate new <name>", "reylo migrate dev", "reylo migrate history push"])
-                    .fix("To see which migrations it matches", &["reylo migrate deploy --dry-run"]),
+                    .fix("See which migrations it matches", &["reylo migrate deploy --dry-run"]),
                 false => ahead_note(problem, &ahead),
             };
             if added {
@@ -3375,9 +3378,9 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
         }
         // A first run is on an empty database: there is no history to say what else this one holds.
         if history.is_empty() && holds_a_schema(&live) {
-            let problem = Problem::new("schema-without-history", "This database has a schema, and no migration history")
-                .fix("Where the migrations describe it, record them, running nothing", &["reylo migrate history push"])
-                .fix("Where they don't, start the project's migrations from it", &["reylo migrate init"]);
+            let problem = Problem::new("schema-without-history", "This database has a schema but no migration history")
+                .fix("If the migrations make this schema, record them without running them", &["reylo migrate history push"])
+                .fix("If they don't, start the migrations from this database", &["reylo migrate init"]);
             return Ok(Plan { problems: with_stamp(vec![problem]), ..Plan::default() });
         }
         return Ok(Plan { problems: with_stamp(vec![]), pending, unchanged, resumed, leftovers, ran: applied_files.clone(), ahead, ..Plan::default() });
@@ -3442,7 +3445,7 @@ async fn check_in_shadows(shadows: &mut Shadows<'_>, target: &mut Db, run: &mut 
     }
     let checkpoint = match shadows.lines(b_lane).await? {
         Ok(lines) => lines,
-        Err((m, error)) => return Ok(vec![Problem::new("replay-fails", format!("Replaying {m} in a shadow database fails")).note(error)]),
+        Err((m, error)) => return Ok(vec![Problem::new("replay-fails", format!("Migration {m} fails when the migrations run from scratch")).note(error)]),
     };
     if !crate::catalog::same_schema(run.live, &checkpoint) {
         return drift(shadows, target, run, &checkpoint).await;
@@ -3450,7 +3453,7 @@ async fn check_in_shadows(shadows: &mut Shadows<'_>, target: &mut Db, run: &mut 
     shadows.push(b_lane, run.pending.iter().map(Step::of));
     let b = match shadows.lines(b_lane).await? {
         Ok(lines) => lines,
-        Err((m, error)) => return Ok(vec![Problem::new("history-replay-fails", format!("Replaying this database's history fails at {m}")).note(error)]),
+        Err((m, error)) => return Ok(vec![Problem::new("history-replay-fails", format!("Migration {m} fails when this database's history runs from scratch")).note(error)]),
     };
 
     let Some(schema_sql) = run.schema_sql else { return Ok(vec![]) };
@@ -3473,12 +3476,12 @@ async fn schema_problems(shadows: &mut Shadows<'_>, b_lane: usize, b: &[String],
     };
     if a != b {
         let problem = match sides(&a, b) {
-            (true, false) => Problem::new("schema-sql-ahead", "The schema is ahead of the migrations").sql(&lane_plan(shadows, b_lane, a_lane, Some(schema_sql)).await.unwrap_or_default()).fix("To write the changes to a migration file", &["reylo migrate new <name>"]),
-            (false, true) => Problem::new("migrations-ahead", format!("The migrations make what {schema} doesn't declare")).sql(&lane_plan(shadows, a_lane, b_lane, None).await.unwrap_or_default()).note(format!("Add it to {schema}, or take it out of the migration that makes it.")),
+            (true, false) => Problem::new("schema-sql-ahead", "The schema is ahead of the migrations").sql(&lane_plan(shadows, b_lane, a_lane, Some(schema_sql)).await.unwrap_or_default()).fix("Write the changes to a migration", &["reylo migrate new <name>"]),
+            (false, true) => Problem::new("migrations-ahead", format!("The migrations are ahead of {schema}")).sql(&lane_plan(shadows, a_lane, b_lane, None).await.unwrap_or_default()).note(format!("Add what they make to {schema}, or take it out of the migration that makes it.")),
             _ => Problem::new("schema-sql-disagrees", format!("The migrations and {schema} disagree"))
                 .sql(&lane_plan(shadows, b_lane, a_lane, Some(schema_sql)).await.unwrap_or_default())
                 .note(format!("Change {schema} or the migrations so that they agree."))
-                .fix(format!("Then write what {schema} has and no migration makes"), &["reylo migrate new <name>"]),
+                .fix(format!("Then write a migration for what only {schema} has"), &["reylo migrate new <name>"]),
         };
         problems.push(problem);
     }
@@ -3500,7 +3503,7 @@ async fn drift(shadows: &mut Shadows<'_>, target: &mut Db, run: &Run<'_>, checkp
         shadows.push(without, run.applied_files.iter().map(Step::of));
         if let Ok(Ok(lines)) = shadows.lines(without).await {
             if crate::catalog::without_comments(&lines) == live {
-                return Ok(vec![Problem::new("cannot-record", format!("This database doesn't have what {names} make, so they can't be recorded without running")).fix("Run them instead", &["reylo migrate deploy"])]);
+                return Ok(vec![Problem::new("cannot-record", format!("Can't record {names} without running them: this database doesn't have their changes")).fix("Run them instead", &["reylo migrate deploy"])]);
             }
         }
     }
@@ -3540,9 +3543,10 @@ async fn drift(shadows: &mut Shadows<'_>, target: &mut Db, run: &Run<'_>, checkp
     let mut problem = Problem::new("database-drift", CHANGED_OUTSIDE);
     problem = if sql.is_empty() { problem.lines(changed_lines(&checkpoint, &live, run.d)) } else { problem.sql(&sql) };
     if !hint.is_empty() {
-        problem = problem.fix(format!("{} {} exactly this change: record it here, running nothing", hint.join(" and "), if hint.len() == 1 { "makes" } else { "make" }), &["reylo migrate history push"]);
+        let lead = if hint.len() == 1 { format!("Migration {} makes exactly this change: record it here without running it", hint[0]) } else { format!("Migrations {} make exactly this change: record them here without running them", hint.join(" and ")) };
+        problem = problem.fix(lead, &["reylo migrate history push"]);
     } else if let Some((it, rest)) = ahead {
-        problem = problem.fix(format!("Migration {it} makes exactly this change: record it here, running nothing, and deploy runs {rest} after it"), &["reylo migrate history push"]);
+        problem = problem.fix(format!("Migration {it} makes exactly this change: record it here without running it, and deploy runs {rest} after it"), &["reylo migrate history push"]);
     } else {
         problem = keep_fixes(problem, run.schema_sql.is_some().then_some(run.schema.as_str()), only_live.is_empty(), only_history.is_empty());
         if excludable(&only_live, &only_history, run.d) {
@@ -3720,9 +3724,9 @@ async fn unskippable(shadows: &mut Shadows<'_>, order: &[Migration], k: usize, m
 #[cfg(feature = "cli")]
 fn skipped_problem(it: &Migration, past: &[Migration], why: &str, d: Dialect) -> Problem {
     let changing: Vec<Migration> = past.iter().filter(|m| !order_sensitive(&m.sql, d).is_empty()).cloned().collect();
-    Problem::new("history-push-skipped", format!("This database has what the migrations make without {}", it.name))
+    Problem::new("history-push-skipped", format!("This database has every change the migrations make except {}'s", it.name))
         .note(format!("It ran {} without it. {why}", run_of(past)))
-        .fix(format!("Make the change {} makes here, then redo what {} wrote or built as {} would after it, and record them all, running nothing", it.name, names_of(&changing), if changing.len() == 1 { "it" } else { "they" }), &["reylo migrate history push --url <url>"])
+        .fix(format!("Make {}'s change here, redo what {} wrote or built as {} would after it, then record them all without running them", it.name, names_of(&changing), if changing.len() == 1 { "it" } else { "they" }), &["reylo migrate history push --url <url>"])
 }
 
 /// The refusal for [`behind`] where the order can't move: `it` makes the change, after `ahead`,
@@ -3769,21 +3773,21 @@ async fn behind_problem(shadows: &mut Shadows<'_>, target: &mut Db, url: &str, r
         Some(sql) => problem.sql(&sql),
         None => problem.lines(changed_lines(&made, live, target.dialect())),
     };
-    let problem = if lost.is_empty() { problem } else { problem.note(format!("Undoing it loses what {} {}.", and_list(&lost), if lost.len() == 1 { "holds" } else { "hold" })) };
+    let problem = if lost.is_empty() { problem } else { problem.note(format!("Undoing it loses the data in {}.", and_list(&lost))) };
     // What `it` writes may have been written here too, with the change: the undo can't take it back,
     // and deploy writes it again.
     let writes = writes_rows(&it.sql, target.dialect());
-    let problem = if writes.is_empty() { problem } else { problem.note(format!("The undo reverses the schema alone: where {} also ran here, reverse what {} wrote first, or deploy writes it again.", and_list(&writes), if writes.len() == 1 { "it" } else { "they" })) };
+    let problem = if writes.is_empty() { problem } else { problem.note(format!("The undo reverts only the schema: if {} also ran here, undo what {} wrote first, or deploy writes it again.", and_list(&writes), if writes.len() == 1 { "it" } else { "they" })) };
     let order = format!("{names} first, and then {}", it.name);
     let on = shown_url(url);
     let deploy = "reylo migrate deploy --url <url>";
     let d = target.dialect();
     match undo {
-        Some(undo) if runs_as_a_migration(&undo.join("\n"), d) => problem.note("Give both commands the same URL as this one.").fix(format!("Undo it on {on}, so that deploy runs {order}"), &[format!("reylo run --url <url> {}", shell_word(&undo.join(" "))).as_str(), deploy]),
+        Some(undo) if runs_as_a_migration(&undo.join("\n"), d) => problem.note("Give both commands this database's URL.").fix(format!("Undo it on {on}, so deploy runs {order}"), &[format!("reylo run --url <url> {}", shell_word(&undo.join(" "))).as_str(), deploy]),
         // An undo reylo run wouldn't run as a migration does is no script to hand over either: on
         // SQLite a rebuild copied as written has none of a migration's safeguards (its transaction,
         // foreign keys off and checked before it commits). The change it reverses is shown above.
-        _ => problem.note(format!("Undo it on {on} by hand, then give deploy the same URL as this command.")).fix(format!("Then deploy, which runs {order}"), &[deploy]),
+        _ => problem.note(format!("Undo it on {on} by hand.")).fix(format!("Then deploy with this database's URL, which runs {order}"), &[deploy]),
     }
 }
 
@@ -3797,7 +3801,7 @@ fn keep_fixes(problem: Problem, schema: Option<&str>, removal: bool, addition: b
         Some(schema) => format!("To keep it, make {schema} match and write its migration in development"),
         None => "To keep it, make the same change in development and write its migration there".to_string(),
     };
-    problem.fix(keep, &["reylo migrate new <name>", "reylo migrate dev"]).fix("Then record it here, running nothing", &["reylo migrate history push"])
+    problem.fix(keep, &["reylo migrate new <name>", "reylo migrate dev"]).fix("Then record it here without running it", &["reylo migrate history push"])
 }
 
 /// The SQL that takes the schema of `from` to that of `to`, as the diff engine plans it, written as
@@ -4338,12 +4342,12 @@ async fn uses_left_out(db: &mut Db) -> Result<Vec<Problem>, Error> {
     if uses.is_empty() {
         return Ok(vec![]);
     }
-    let mut problem = Problem::new("uses-left-out", "This database's schema uses objects Reylo leaves out");
+    let mut problem = Problem::new("uses-left-out", "This database uses objects Reylo leaves out");
     for (what, used) in &uses {
         problem = problem.note(format!("{what} uses {used}"));
     }
     Ok(vec![problem
-        .note("Reylo leaves out migration tools' history tables, what other tools keep in a database and what migrate.exclude in .reylo.yaml names, so init.sql can't make what uses them.")
+        .note("Reylo leaves out other tools' objects and what migrate.exclude in .reylo.yaml names, so init.sql can't create what uses them.")
         .fix("Drop or change each, then start again", &["reylo migrate init"])])
 }
 
@@ -4377,8 +4381,8 @@ async fn out_of_reach(db: &mut Db, url: &str) -> Result<Vec<Problem>, Error> {
             // `search_path` (`"$user", public`) may find another relation of the name first.
             let statements: Vec<String> = theirs.iter().map(|(_, kind, _, qualified)| shell_word(&format!("alter {kind} {qualified} owner to {quoted}"))).collect();
             let command = format!("reylo run --url {} {}", shell_word(&as_user(url, owner)), statements.join(" "));
-            Problem::new("owner-out-of-reach", format!("{owner} owns {} here that {role} can't act as: {}", and_list(&kinds), names.join(", ")))
-                .fix(format!("Make {role} {} owner, connected as {owner}, then start again", if one { "its" } else { "their" }), &[&command])
+            Problem::new("owner-out-of-reach", format!("Role {owner}, which {role} can't act as, owns {}: {}", and_list(&kinds), names.join(", ")))
+                .fix(format!("Make {role} {} owner while connected as {owner}, then try again", if one { "its" } else { "their" }), &[&command])
         })
         .collect())
 }
@@ -4430,7 +4434,7 @@ async fn late_on(db: &mut Db, opts: &Options, plan: &Plan) -> Result<Option<Prob
     }
     // A host's connection has no URL to make shadows from, and without the `cli` feature there are
     // none to replay a late migration in: one with no lock is deployed from the command line.
-    let unchecked = || Problem::new("late-migration-unchecked", "A migration sorts before one this database already ran, and this project keeps no lock").fix("Deploy it from the command line, which checks it in a shadow database", &["reylo migrate deploy"]);
+    let unchecked = || Problem::new("late-migration-unchecked", "A pending migration comes before an applied one, and this project has no lock").fix("Deploy from the command line, which checks the order", &["reylo migrate deploy"]);
     #[cfg(not(feature = "cli"))]
     {
         let _ = db;
@@ -4508,28 +4512,28 @@ impl Rows {
 fn missing_dir(opts: &Options, history: &[HistoryRow]) -> Option<Problem> {
     let ran = history.iter().filter(|r| r.applied).count();
     (!opts.dir_exists() && ran > 0).then(|| {
-        Problem::new("migrations-dir-missing", format!("There's no migrations directory at {}", shown(&opts.dir))).note(format!("This database ran {ran} migration{} from it: check dir in .reylo.yaml.", if ran == 1 { "" } else { "s" }))
+        Problem::new("migrations-dir-missing", format!("No migrations directory at {}", shown(&opts.dir))).note(format!("This database ran {ran} migration{} from it: check dir in .reylo.yaml.", if ran == 1 { "" } else { "s" }))
     })
 }
 
 /// What a deploy says of a database ahead of the files ([`Plan::ahead`]), running nothing.
 fn ahead_line(ahead: &[Migration]) -> String {
     let (one, many) = ("a migration these files don't have", format!("{} migrations these files don't have", ahead.len()));
-    format!("{} This database ran {}, so nothing here runs: {}", paint("yellow", "!"), if ahead.len() == 1 { one.to_string() } else { many }, ahead.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(", "))
+    format!("{} This database ran {} ({}), so nothing will run", paint("yellow", "!"), if ahead.len() == 1 { one.to_string() } else { many }, ahead.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(", "))
 }
 
 /// A refusal of a database ahead of the files, with the one fix that holds: the usual ones, run from
 /// these files, would record this database's history without the migrations it ran beyond them.
 fn ahead_note(problem: Problem, ahead: &[Migration]) -> Problem {
     let it = if ahead.len() == 1 { "it" } else { "them" };
-    problem.note(format!("This database also ran {}, which these files don't have.", ahead.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(", "))).fix(format!("From the code that has {it}, see how to fix this"), &["reylo migrate deploy --dry-run"])
+    problem.note(format!("This database also ran {}, which these files don't have.", ahead.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(", "))).fix(format!("Check how to fix this from the branch or commit with {it}"), &["reylo migrate deploy --dry-run"])
 }
 
 /// A migration a database ran whose file is gone: the text it ran is the way back.
 fn missing_problem(name: &str, ran: &str, dir: &str) -> Problem {
     Problem::new("applied-migration-missing", format!("This database applied {name}, which isn't in {dir}"))
         .sql(ran)
-        .fix("Write it back as it ran", &["reylo migrate history pull"])
+        .fix("Restore the file as it ran", &["reylo migrate history pull"])
         .fix("On a development database, undo it instead", &["reylo migrate dev"])
 }
 
@@ -4538,8 +4542,8 @@ fn edited_problem(name: &str, ran: &str, now: &str) -> Problem {
     Problem::new("applied-migration-edited", format!("Migration {name} changed after this database applied it"))
         .lines(line_diff(ran, now))
         .note("Write the change as a new migration.")
-        .fix("Take back the text this database ran", &["reylo migrate history pull"])
-        .fix("On a development database, run it again as it now reads", &["reylo migrate dev"])
+        .fix("Restore the file as this database ran it", &["reylo migrate history pull"])
+        .fix("On a development database, run it again as edited", &["reylo migrate dev"])
 }
 
 /// Whether a database's catalog lines hold more than an empty database's do.
@@ -4658,8 +4662,8 @@ fn stamp(opts: &Options, schema_sql: Option<&str>) -> Stamp {
 fn stamp_problem(opts: &Options) -> Problem {
     Problem::new("schema-sql-changed", "The schema changed since the lock was written")
         .note(format!("The lock holds a checksum of {} from when the migrations last matched it.", opts.schema_shown()))
-        .fix("If the schema changed, write its migration and run it", &["reylo migrate new <name>", "reylo migrate dev"])
-        .fix("If only formatting or comments changed, check it again", &["reylo migrate dev"])
+        .fix("If the schema changed, write and run a migration", &["reylo migrate new <name>", "reylo migrate dev"])
+        .fix("If only formatting or comments changed, update the lock", &["reylo migrate dev"])
 }
 
 /// What `status` and `lock` say of the lock's checksum of schema.sql.
@@ -4667,9 +4671,9 @@ fn stamp_line(opts: &Options, stamped: Stamp) -> String {
     match stamped {
         Stamp::NoSchema => schema_line(opts),
         Stamp::Proven => format!("{} The migrations match {}", paint("green", "✓"), opts.schema_shown()),
-        Stamp::Changed => then(note("The schema changed since the lock was written"), &[("To write the changes to a migration file and run it", &["reylo migrate new <name>", "reylo migrate dev"])]),
-        Stamp::NoLock => then(note(format!("With no lock to hold its checksum, {} is checked against the migrations by a dry run", opts.schema_shown())), &[("To check it", &["reylo migrate deploy --dry-run"])]),
-        Stamp::Unreadable => note(format!("Once the lock agrees with the files, {} is checked against it", opts.schema_shown())),
+        Stamp::Changed => then(note("The schema changed since the lock was written"), &[("To write and run a migration", &["reylo migrate new <name>", "reylo migrate dev"])]),
+        Stamp::NoLock => then(note(format!("With no lock, a dry run checks {} against the migrations", opts.schema_shown())), &[("To check it", &["reylo migrate deploy --dry-run"])]),
+        Stamp::Unreadable => note(format!("Can't check {} until the lock matches the migration files", opts.schema_shown())),
         Stamp::Unproven => then(note(format!("The lock holds no checksum of {} yet", opts.schema_shown())), &[("To write one, once the migrations match it", &["reylo migrate dev"])]),
     }
 }
@@ -4700,7 +4704,7 @@ fn unmodeled_note(heading: &str, objects: &[String], log: Log<'_>) {
 #[cfg(feature = "cli")]
 fn swept_note(server: &Server, swept: usize, log: Log<'_>) {
     if swept > 0 {
-        log(&note(format!("Dropped {swept} shadow database{} a run left behind", if swept == 1 { "" } else { "s" })));
+        log(&note(format!("Dropped {swept} leftover temporary database{}", if swept == 1 { "" } else { "s" })));
     }
     left_out_note(server, log);
 }
@@ -4737,10 +4741,10 @@ async fn deploy_on(db: &mut Db, opts: &Options, log: Log<'_>) -> Result<i32, Err
             // the reads end; one that finds no more is a fault, not a race.
             Attempt::Raced(seen) => {
                 if read.is_some_and(|before| seen <= before) {
-                    return Err(Error::new(format!("this database's history read {seen} applied migrations twice, though another run of reylo migrate was applying more: try again")));
+                    return Err(Error::new(format!("the history stayed at {seen} applied migrations while another reylo migrate run was applying more: try again")));
                 }
                 read = Some(seen);
-                log(&note("Another run of reylo migrate applied migrations meanwhile: reading the database again"));
+                log(&note("Another reylo migrate run applied migrations: reading the database again"));
             }
         }
     }
@@ -4905,11 +4909,11 @@ fn applied_line(n: usize) -> String {
 /// may be in place.
 fn failed(rows: &mut Rows, m: &Migration, e: &Error, d: Dialect, log: Log<'_>) {
     let partly = may_leave_part(&m.sql, d);
-    rows.row(log, &paint("bold red", "✗"), &m.name, if partly { "failed" } else { "failed, and nothing of it was applied" });
+    rows.row(log, &paint("bold red", "✗"), &m.name, if partly { "failed" } else { "failed (nothing applied)" });
     log(&format!("      {e}"));
     if partly && d == Dialect::Mysql {
-        log("  MySQL commits each statement, so its first statements may be in place");
-        log(&steps(4, &[("See which are", &["reylo migrate deploy --dry-run"])]));
+        log("  MySQL commits each statement, so some may already be applied");
+        log(&steps(4, &[("See which were applied", &["reylo migrate deploy --dry-run"])]));
     }
 }
 
@@ -5358,10 +5362,10 @@ async fn partway_lines(db: &mut Db, ran: &[&HistoryRow], pending: &[&Migration])
             continue;
         }
         let rest: Vec<String> = std::iter::once(f.name.clone()).chain(after).collect();
-        out.push(note(format!("This database ran part of one change: {}, and not {}", before.join(", "), rest.join(", "))));
+        out.push(note(format!("Only part of a multi-step change has run: {} applied, {} pending", before.join(", "), rest.join(", "))));
         let unchecked = unchecked_by(db, f).await;
         for (table, name) in &unchecked {
-            out.push(note(format!("Until it runs, rows written to {table} are held to {name}, and the rows already there aren't")));
+            out.push(note(format!("Until it runs, {name} isn't validated against the rows already in {table}")));
         }
         let dropped: Vec<Dropped> = ran.iter().filter(|r| before.contains(&r.name)).flat_map(|r| dropped_by(&r.sql, db.dialect())).collect();
         let dropped = absent(db, dropped).await;
@@ -5477,8 +5481,8 @@ async fn rows_failure(db: &mut Db, opts: &Options, m: &Migration, f: &Failure, r
     let added = texts.iter().any(|sql| sql.contains(&b.name));
     if unchecked {
         problem = problem.note(match &earlier {
-            Some(earlier) if added => format!("{earlier} added {} without checking the rows already in {table}: rows written from now on are held to it, and those aren't.", b.name),
-            _ => format!("The constraint {} is in place without checking the rows already in {table}: rows written from now on are held to it, and those aren't.", b.name),
+            Some(earlier) if added => format!("{earlier} added {} without checking the rows already in {table}.", b.name),
+            _ => format!("The constraint {} is in place without checking the rows already in {table}.", b.name),
         });
     } else if let Some(earlier) = &earlier {
         let dropped = absent(db, texts.iter().flat_map(|sql| dropped_by(sql, d)).collect()).await;
@@ -5511,17 +5515,17 @@ fn deploy_failure(m: &Migration, e: &Error, d: Dialect, started: bool, undone: b
     let problem = Problem::new("migration-failed", format!("The migration {} failed", m.name)).note(&e.message);
     if started {
         return problem
-            .note("A run before this one was cut off here, so its change may be in place.")
-            .fix("See whether it is", &["reylo migrate deploy --dry-run"])
-            .fix("Record it if it is, running nothing", &["reylo migrate history push"]);
+            .note("An earlier deploy was interrupted here, so this migration may already be applied.")
+            .fix("Check whether it was applied", &["reylo migrate deploy --dry-run"])
+            .fix("If it was, record it without running it", &["reylo migrate history push"]);
     }
     if !undone {
-        let why = if d == Dialect::Mysql { "MySQL commits each statement, so its first statements may be in place" } else { "It runs outside a transaction, so its change may be in place" };
-        return problem.note(format!("{why}.")).fix("See what is", &["reylo migrate deploy --dry-run"]);
+        let why = if d == Dialect::Mysql { "MySQL commits each statement, so some may already be applied" } else { "It runs outside a transaction, so part of it may already be applied" };
+        return problem.note(format!("{why}.")).fix("See what was applied", &["reylo migrate deploy --dry-run"]);
     }
     Problem { title: format!("The migration {} failed and was rolled back", m.name), ..problem }
         .note("Nothing was recorded, so the next deploy runs it again.")
-        .fix("Fix the file, lock the fix and deploy again", &["reylo migrate dev", "reylo migrate deploy"])
+        .fix("Fix the file, update the lock, then deploy again", &["reylo migrate dev", "reylo migrate deploy"])
         .fix("If another database already ran it, write a new migration instead", &["reylo migrate new <name>"])
 }
 
@@ -5546,25 +5550,25 @@ fn started_file<'a>(row: &HistoryRow, files: &'a [Migration], d: Dialect) -> Opt
 fn cut_off_problem(row: &HistoryRow, files: &[Migration], dir: &str, running: bool, db: &Db) -> Problem {
     let d = db.dialect();
     if running {
-        return Problem::new("migrate-running", "Another run of reylo migrate holds this database").note(format!("It may be a deploy running {} now: look again once it finishes.", row.name));
+        return Problem::new("migrate-running", "Another reylo migrate run is using this database").note(format!("It may be applying {} now: try again once it finishes.", row.name));
     }
     let file = started_file(row, files, d);
     let path = file.map(|f| shown(&f.path)).unwrap_or_else(|| format!("{dir}/{}", row.name));
     let mut problem = if db.is_dsql() {
         // DSQL has no lock a deploy holds, so a row marked started may be another deploy's, running now.
-        Problem::new("cut-off-unsettled", format!("A deploy is running {0}, or one was cut off while it ran it", row.name))
-            .note("Aurora DSQL commits each statement of a migration before its history row is finished, so it may have run.")
-            .note("If another deploy may be running, look again once it finishes.")
+        Problem::new("cut-off-unsettled", format!("Migration {0} is either still running or was interrupted", row.name))
+            .note("Aurora DSQL commits each statement before recording the migration, so it may already be applied.")
+            .note("If a deploy is still running, try again when it finishes.")
     } else {
-        Problem::new("cut-off-unsettled", format!("A deploy was cut off while it ran {}", row.name)).note("MySQL commits a migration's change before its history row is finished, so it may have run.")
+        Problem::new("cut-off-unsettled", format!("A deploy was interrupted while running {}", row.name)).note("MySQL commits changes before recording the migration, so it may already be applied.")
     };
     if file.is_none() {
-        problem = problem.note(format!("No file reads as it did when it started. Write this back to {path} first:")).sql(&row.sql);
+        problem = problem.note(format!("Its file changed or is missing. Restore this SQL to {path} first:")).sql(&row.sql);
     }
     problem
-        .fix("If it's a change the schema can't show, such as a truncate, and it didn't run, run it by hand first", &[&format!("reylo run --url <url> --file {}", shell_word(&path))])
-        .fix("Then settle it from the schema, running nothing", &["reylo migrate history push --url <url>"])
-        .note("That records it where its change is in place, or the schema can't show it, and takes it out to run again where it never ran.")
+        .fix("If it's a data change, such as a truncate, and it didn't run, run it first", &[&format!("reylo run --url <url> --file {}", shell_word(&path))])
+        .fix("Then record it from the schema without running it", &["reylo migrate history push --url <url>"])
+        .note("This records it if its change is in the schema or is a data change, and otherwise clears it so the next deploy runs it.")
 }
 
 /// Whether the database commits each DDL statement on its own: MySQL, and Aurora DSQL, which runs
@@ -5593,7 +5597,7 @@ async fn deploy_running(db: &mut Db) -> bool {
 
 /// What a command says where the fingerprint its last run stored can't be compared.
 fn uncompared_line() -> String {
-    then(note("This database can't be compared here with what its last migration left"), &[("To compare it with a dry run", &["reylo migrate deploy --dry-run"])])
+    then(note("Couldn't check whether this database still matches its migrations"), &[("To check with a dry run", &["reylo migrate deploy --dry-run"])])
 }
 
 /// `reylo migrate deploy --dry-run`: everything `deploy` checks, the database against a replay of its
@@ -5710,29 +5714,29 @@ async fn dry_run_on(opts: &Options, command: Option<&[String]>, made: &mut Vec<P
     if !plan.ahead.is_empty() {
         log(&ahead_line(&plan.ahead));
     } else if !plan.ran.is_empty() {
-        log(&format!("{} This database is as its migrations left it", paint("green", "✓")));
+        log(&format!("{} This database matches its migrations", paint("green", "✓")));
     }
     if plan.unchanged == Some(false) {
-        log(&then(format!("{} Deploys refuse this database until its fingerprint is stored again", paint("yellow", "!")), &[("Store it, running nothing", &["reylo migrate history push"])]));
+        log(&then(format!("{} Deploys are blocked until this database's fingerprint is recorded", paint("yellow", "!")), &[("Record it", &["reylo migrate history push"])]));
     }
     log(&schema_line(opts));
     for x in &plan.leftovers {
-        log(&then(format!("{} A cut-off run of {} left {} invalid", paint("yellow", "!"), x.migration, x.index), &[("Drop it and run the migration again", &["reylo migrate deploy"])]));
+        log(&then(format!("{} An interrupted run of {} left {} invalid", paint("yellow", "!"), x.migration, x.index), &[("Drop it and run the migration again", &["reylo migrate deploy"])]));
     }
     for name in &plan.landed {
-        log(&then(format!("{} A cut-off run of {name} left its change in place", paint("yellow", "!")), &[("Record it, running nothing", &["reylo migrate history push"])]));
+        log(&then(format!("{} An interrupted run of {name} already applied its change", paint("yellow", "!")), &[("Record it without running it", &["reylo migrate history push"])]));
     }
     match plan.pending.len() {
         0 => log(&format!("{} Nothing is pending", paint("green", "✓"))),
         n => {
-            log(&format!("{} Tried {} on a shadow database:", paint("green", "✓"), if n == 1 { "the pending migration".to_string() } else { format!("each of {n} pending migrations") }));
+            log(&format!("{} Tested {}:", paint("green", "✓"), if n == 1 { "1 pending migration".to_string() } else { format!("{n} pending migrations") }));
             for m in &plan.pending {
                 log(&format!("    {} {}", paint("dim", "·"), m.name));
                 for (_, f) in findings.iter().filter(|(name, _)| *name == m.name) {
                     let mark = if f.fails { paint("red", "✗") } else { paint("yellow", "!") };
                     log(&format!("      {mark} It {}", f.what));
                     if let Some(query) = &f.query {
-                        log(&steps(8, &[("List them", &[query.as_str()])]));
+                        log(&steps(8, &[("List the rows", &[query.as_str()])]));
                     }
                 }
             }
@@ -5743,8 +5747,8 @@ async fn dry_run_on(opts: &Options, command: Option<&[String]>, made: &mut Vec<P
     }
     if findings.iter().any(|(_, f)| f.fails) {
         log(&then(
-            format!("\n{} The deploy would fail on rows this database holds", paint("red", "✗")),
-            &[("Fix the rows, or the migration where no database has run it yet, then try again", &["reylo migrate deploy --dry-run"])],
+            format!("\n{} The deploy would fail on rows in this database", paint("red", "✗")),
+            &[("Fix the rows, or the migration if no database has run it, then try again", &["reylo migrate deploy --dry-run"])],
         ));
         server.close().await;
         return Ok(1);
@@ -5753,7 +5757,7 @@ async fn dry_run_on(opts: &Options, command: Option<&[String]>, made: &mut Vec<P
         None => Ok(0),
         // The deploy after the build would refuse this database: nothing is built for it.
         Some(_) if plan.unchanged == Some(false) => {
-            log(&note("The command didn't run, since the deploy after it would refuse this database"));
+            log(&note("The command didn't run, since the deploy would refuse this database"));
             Ok(1)
         }
         Some(command) => {
@@ -5809,14 +5813,14 @@ async fn build_on_shadow(server: &mut Server, opts: &Options, plan: &Plan, live:
         if let Some(live) = live {
             let lines = catalog(shadows.db(lane)).await?;
             if !crate::catalog::same_schema(live, &lines) {
-                let problem = Problem::new("ahead-replay-differs", "This database's migrations make another schema on a shadow database")
+                let problem = Problem::new("ahead-replay-differs", "This database's migrations make a different schema when run from scratch")
                     .lines(changed_lines(&lines, live, shadows.server.dialect()))
-                    .note("So no shadow has the schema this deploy leaves, and the command didn't run.");
+                    .note("So Reylo can't make the schema this deploy leaves, and the command didn't run.");
                 return Ok(Err(Unbuilt::Refused(ahead_note(problem, &plan.ahead))));
             }
         }
         if shadows.server.dialect() == Dialect::Sqlite {
-            std::fs::OpenOptions::new().write(true).create_new(true).open(&file).map_err(|e| Error::new(format!("cannot make {}: {e}", file.display())))?;
+            std::fs::OpenOptions::new().write(true).create_new(true).open(&file).map_err(|e| Error::new(format!("can't create {}: {e}", file.display())))?;
             made_file = true;
         }
         shadows.url(lane, &file).await.map(Ok)
@@ -5825,7 +5829,7 @@ async fn build_on_shadow(server: &mut Server, opts: &Options, plan: &Plan, live:
     shadows.taint(lane);
     let code = match opened {
         Ok(Ok(url)) => {
-            log(&format!("{} Running {} on a shadow database of the schema this deploy leaves", paint("green", "✓"), paint("cyan", &command.join(" "))));
+            log(&format!("{} Running on a temporary database with the schema this deploy leaves:\n  {}", paint("green", "✓"), paint("cyan", &command.join(" "))));
             crate::terminal::set_spinner(false);
             let signals = Signals::new();
             let mut child = tokio::process::Command::new(program(&command[0]));
@@ -7621,7 +7625,7 @@ pub async fn db_wipe(opts: &Options, in_ci: bool, log: Log<'_>) -> Result<i32, E
         n => format!(" ({n} had rows)"),
     };
     log(&format!("{} Deleted every row of {} table{} on {}{had}", paint("green", "✓"), tables, if tables == 1 { "" } else { "s" }, shown_url(&opts.url)));
-    log(&note("The schema and the history stay"));
+    log(&note("The schema and migration history stay"));
     Ok(0)
 }
 
@@ -7782,7 +7786,7 @@ async fn history_push_on(db: &mut Db, server: &mut Server, opts: &Options, init:
     if commits_each_statement(db) {
         if let Some(r) = before_rows.iter().find(|r| !r.applied && !started_file(r, &files, d).is_some_and(listed)) {
             let problem = match started_file(r, &files, d) {
-                Some(f) => Problem::new("cut-off-unlocked", format!("The lock doesn't list {}, which a deploy cut off here started", f.name)).note("History push records only what the lock lists, so it keeps the run's row until the lock lists that file."),
+                Some(f) => Problem::new("cut-off-unlocked", format!("An interrupted deploy started {}, which the lock doesn't list", f.name)).note("History push records only what the lock lists, so it leaves this run's row until the lock lists that file."),
                 None => cut_off_problem(r, &files, &shown(&opts.dir), false, db),
             };
             return Ok(refuse(&[problem], log));
@@ -7811,7 +7815,7 @@ async fn history_push_on(db: &mut Db, server: &mut Server, opts: &Options, init:
             Some(sql) => schema_problems(&mut shadows, all, &made, sql, &opts.schema_shown()).await,
             None => Ok(vec![]),
         },
-        Ok(Err((m, error))) => Ok(vec![Problem::new("replay-fails", format!("Replaying {m} in a shadow database fails")).note(error)]),
+        Ok(Err((m, error))) => Ok(vec![Problem::new("replay-fails", format!("Migration {m} fails when the migrations run from scratch")).note(error)]),
         Err(e) => Err(e),
     };
     let agreement = match agreement {
@@ -7833,8 +7837,8 @@ async fn history_push_on(db: &mut Db, server: &mut Server, opts: &Options, init:
     // that changes no schema leaves the run before it just as close.
     let replayed = async {
         let lane = shadows.lane();
-        if let Err((_, e)) = shadows.open(lane).await? {
-            return Ok(Err(e));
+        if let Err(failed) = shadows.open(lane).await? {
+            return Ok(Err(failed));
         }
         shadows.taint(lane);
         let mut matches: Vec<usize> = Vec::new();
@@ -7859,7 +7863,7 @@ async fn history_push_on(db: &mut Db, server: &mut Server, opts: &Options, init:
                 break;
             }
             if let Err(e) = shadows.run(lane, &order[k]).await {
-                return Ok(Err(format!("{} fails when replayed in a shadow database: {e}", order[k].name)));
+                return Ok(Err((order[k].name.clone(), e.message)));
             }
         }
         if let (Some(k), Some((distance, lines))) = (history_run, at_history) {
@@ -7872,9 +7876,9 @@ async fn history_push_on(db: &mut Db, server: &mut Server, opts: &Options, init:
     .await;
     let (matches, closest, stages) = match replayed {
         Ok(Ok(found)) => found,
-        Ok(Err(e)) => {
+        Ok(Err((m, e))) => {
             shadows.finish().await;
-            return Ok(refuse(&[Problem::new("replay-fails", "The migrations can't be replayed").note(e)], log));
+            return Ok(refuse(&[Problem::new("replay-fails", format!("Migration {m} fails when the migrations run from scratch")).note(e)], log));
         }
         Err(e) => {
             shadows.finish().await;
@@ -7969,7 +7973,7 @@ async fn history_push_on(db: &mut Db, server: &mut Server, opts: &Options, init:
         }
         shadows.finish().await;
         let closest = if k == 0 { "The closest is with no migration run, which differs by:".to_string() } else { format!("The closest is after {}, which differs by:", order[k - 1].name) };
-        let problem = Problem::new("history-push-no-match", "No run of the migrations makes this database's schema").note(closest);
+        let problem = Problem::new("history-push-no-match", "This database's schema matches no point in the migrations").note(closest);
         let problem = match sql {
             Some(sql) => problem.sql(&sql),
             None => problem.lines(changed_lines(&lines, &live, d)),
@@ -7982,11 +7986,11 @@ async fn history_push_on(db: &mut Db, server: &mut Server, opts: &Options, init:
             return Ok(refuse(&[problem], log));
         }
         let mut problem = match schema_sql {
-            Some(_) => problem.fix(format!("To keep it, write it into {}, then its migration", opts.schema_shown()), &["reylo migrate new <name>"]),
-            None => problem.fix("To keep it, write it as a migration", &["reylo migrate new <name>"]),
+            Some(_) => problem.fix(format!("To keep it, add these changes to {}, then create a migration", opts.schema_shown()), &["reylo migrate new <name>"]),
+            None => problem.fix("Write these changes as a migration", &["reylo migrate new <name>"]),
         };
         if k == 0 {
-            problem = problem.fix("To start a new project from it instead, in a directory of its own", &["reylo migrate init"]);
+            problem = problem.fix("To start a new project from this database instead, in a separate directory", &["reylo migrate init"]);
         }
         return Ok(refuse(&[problem], log));
     };
@@ -8023,7 +8027,7 @@ async fn history_push_on(db: &mut Db, server: &mut Server, opts: &Options, init:
         // was read, as a deploy marking a migration started changes it, nothing is written. A row
         // written after this transaction began is outside what it reads, and so what it deletes.
         if db.is_dsql() && read_history(db).await?.iter().map(|r| (&r.name, r.applied)).ne(before.iter().map(|r| (&r.name, r.applied))) {
-            return Err(Error::new("another run changed this database's history while history push read it: look again once it finishes".into()));
+            return Err(Error::new("another run changed the history meanwhile: try again once it finishes".into()));
         }
         let names: Vec<String> = recorded[..kept].iter().map(|f| crate::db::literal(&f.name)).collect();
         if names.is_empty() {
@@ -8055,11 +8059,11 @@ async fn history_push_on(db: &mut Db, server: &mut Server, opts: &Options, init:
         if data.is_empty() {
             rows.row(log, &paint("green", "+"), &f.name, "recorded: already in place");
         } else {
-            rows.row(log, &paint("green", "+"), &f.name, &format!("recorded: {}", paint("yellow", &format!("its data statements ({}) may not have run here", data.join(", ")))));
+            rows.row(log, &paint("green", "+"), &f.name, &format!("recorded: {}", paint("yellow", &format!("data statements ({}) may not have run here", data.join(", ")))));
         }
     }
     for r in &taken {
-        rows.row(log, &paint("red", "-"), &r.name, "taken out of the history");
+        rows.row(log, &paint("red", "-"), &r.name, "removed from the history");
     }
     let count = |n: usize| format!("{n} migration{}", if n == 1 { "" } else { "s" });
     if added.is_empty() && taken.is_empty() && kept < recorded.len() {
@@ -8069,13 +8073,13 @@ async fn history_push_on(db: &mut Db, server: &mut Server, opts: &Options, init:
     } else if added.is_empty() {
         log(&format!("{} The history now lists {}", paint("green", "✓"), count(recorded.len())));
     } else {
-        log(&format!("{} Recorded {}, running nothing", paint("green", "✓"), count(added.len())));
+        log(&format!("{} Recorded {} without running {}", paint("green", "✓"), count(added.len()), if added.len() == 1 { "it" } else { "them" }));
     }
     // A development database that ran them in the old order has what the new one makes: its history
     // takes the new order with no rewind, which would drop what they made, rows included.
     if let (Some((written, first)), true) = (&moved, relocked) {
         log(&format!("{} Wrote {}: {written}", paint("green", "✓"), shown(&opts.lock)));
-        log(&then(note(format!("Development databases ran {first} first")), &[("To record the lock's new order on one, running nothing", &["reylo migrate history push"])]));
+        log(&then(note(format!("Development databases ran {first} first")), &[("To record the new order on one without running them", &["reylo migrate history push"])]));
     }
     let pending = &order[n..];
     if !pending.is_empty() {
@@ -8227,11 +8231,11 @@ async fn status_on(db: &mut Db, opts: &Options, log: Log<'_>) -> Result<i32, Err
         let wrong = |rows: &mut Rows, log: Log<'_>, what: &str| rows.row(log, &paint("bold red", "✗"), &r.name, what);
         let state = match (r.applied, files.iter().find(|f| f.name == r.name)) {
             (false, _) if running => {
-                rows.row(log, &paint("yellow", "!"), &r.name, "started, while another run holds this database");
+                rows.row(log, &paint("yellow", "!"), &r.name, "started (another run is active)");
                 "running"
             }
             (false, _) => {
-                wrong(&mut rows, log, "cut off before it finished");
+                wrong(&mut rows, log, "interrupted before it finished");
                 // On MySQL the dry run gives the whole refusal: the text it started with where its file
                 // changed, and the order to settle it in.
                 let lead = if d == Dialect::Mysql { "See how to settle it" } else { "See whether it landed" };
@@ -8240,12 +8244,12 @@ async fn status_on(db: &mut Db, opts: &Options, log: Log<'_>) -> Result<i32, Err
             }
             (true, None) => {
                 wrong(&mut rows, log, &format!("{at}, and deleted since"));
-                log(&steps(6, &[("Write it back as it ran", &["reylo migrate history pull"])]));
+                log(&steps(6, &[("Restore the file as it ran", &["reylo migrate history pull"])]));
                 "missing"
             }
             (true, Some(f)) if !same_statements(&f.sql, &r.sql, d) => {
                 wrong(&mut rows, log, &format!("{at}, and edited since"));
-                log(&steps(6, &[("Take back the text it ran", &["reylo migrate history pull"])]));
+                log(&steps(6, &[("Restore the file as it ran", &["reylo migrate history pull"])]));
                 "edited"
             }
             (true, Some(_)) => {
@@ -8276,15 +8280,15 @@ async fn status_on(db: &mut Db, opts: &Options, log: Log<'_>) -> Result<i32, Err
         match stored.as_deref() {
             Some(_) if resumed => {
                 database = "unchanged";
-                said.push(format!("{} Unchanged since a run was cut off after its last migration", paint("green", "✓")));
+                said.push(format!("{} Unchanged since an interrupted run applied its last migration", paint("green", "✓")));
             }
             Some(stored) if is_pending(stored) => {
                 database = "cut-off";
                 problems.push(
-                    Problem::new("fingerprint-cut-off", format!("A run was cut off after {} applied, before it stored this database's fingerprint", history.iter().rfind(|r| r.applied).map(|r| r.name.as_str()).unwrap_or_default()))
-                        .note("So nothing shows that its schema is as that migration left it.")
-                        .fix("See whether it is as its migrations make it", &["reylo migrate deploy --dry-run"])
-                        .fix("Then store its fingerprint, running nothing", &["reylo migrate history push"]),
+                    Problem::new("fingerprint-cut-off", format!("A run was interrupted after applying {}, before storing this database's fingerprint", history.iter().rfind(|r| r.applied).map(|r| r.name.as_str()).unwrap_or_default()))
+                        .note("So Reylo can't tell whether the schema still matches that migration.")
+                        .fix("Check whether the database matches its migrations", &["reylo migrate deploy --dry-run"])
+                        .fix("Then record its fingerprint", &["reylo migrate history push"]),
                 );
             }
             Some(stored) => {
@@ -8312,7 +8316,7 @@ async fn status_on(db: &mut Db, opts: &Options, log: Log<'_>) -> Result<i32, Err
                     }
                     let problem = problem
                         .fix("On a development database, see how to keep it or undo it", &["reylo migrate dev"])
-                        .fix("Elsewhere, see which migrations make it", &["reylo migrate deploy --dry-run"]);
+                        .fix("Elsewhere, see which migrations make the change", &["reylo migrate deploy --dry-run"]);
                     problems.push(if added { left_out_fix(problem) } else { problem });
                 }
             }
@@ -8348,7 +8352,7 @@ async fn status_on(db: &mut Db, opts: &Options, log: Log<'_>) -> Result<i32, Err
     problems.extend(misordered);
     match stamped {
         // A draft written from schema.sql makes the change the checksum doesn't hold yet, until development locks it.
-        Stamp::Changed if drafts => said.push(then(note(format!("Until the drafts are locked, {} isn't held to the lock", opts.schema_shown())), &[("To lock them", &["reylo migrate dev"])])),
+        Stamp::Changed if drafts => said.push(then(note(format!("Until the draft migrations are locked, {} isn't checked against the lock", opts.schema_shown())), &[("To lock them", &["reylo migrate dev"])])),
         Stamp::Changed => problems.push(stamp_problem(opts)),
         Stamp::Unproven => problems.push(unproven_problem(opts)),
         _ => said.push(stamp_line(opts, stamped)),
@@ -8366,7 +8370,7 @@ async fn status_on(db: &mut Db, opts: &Options, log: Log<'_>) -> Result<i32, Err
     // A project with nothing in it yet has nothing to say but how to start.
     if names.is_empty() && problems.is_empty() {
         let lead = if schema_sql.is_some() { format!("To write the first, once {} declares tables", opts.schema_shown()) } else { "To write the first from this database".to_string() };
-        log(&then(note("There are no migrations yet"), &[(lead.as_str(), &["reylo migrate new <name>"])]));
+        log(&then(note("No migrations yet"), &[(lead.as_str(), &["reylo migrate new <name>"])]));
         return Ok(0);
     }
     for line in &said {
@@ -8392,7 +8396,7 @@ async fn status_on(db: &mut Db, opts: &Options, log: Log<'_>) -> Result<i32, Err
 fn unproven_problem(opts: &Options) -> Problem {
     Problem::new("schema-sql-unproven", format!("The lock holds no checksum of {}", opts.schema_shown()))
         .note(format!("The migrations didn't match {} when the lock was written.", opts.schema_shown()))
-        .fix("Write what they don't make as a migration, and run it in development, which writes the checksum", &["reylo migrate new <name>", "reylo migrate dev"])
+        .fix("Create the missing migration and run it in development to save the checksum", &["reylo migrate new <name>", "reylo migrate dev"])
 }
 
 /// When each applied migration ran, by name, in UTC: ISO 8601 to the second.
@@ -8420,7 +8424,7 @@ async fn applied_times(db: &mut Db) -> Result<std::collections::HashMap<String, 
 /// What a command says in a project with no lock: the order is the files' names', and nothing
 /// holds every database to one.
 fn no_lock_line() -> String {
-    then(note("With no lock, migrations run in name order"), &[("To write one", &["reylo migrate lock"])])
+    then(note("With no lock, migrations run in filename order"), &[("To write one", &["reylo migrate lock"])])
 }
 
 /// What `status` says of a lock that agrees with the files.
@@ -8456,7 +8460,7 @@ async fn lock_from_history_on(db: &mut Db, server: &mut Server, opts: &Options, 
     let d = db.dialect();
     // A lock lists what other databases ran too: written over from this one's history, they'd lose it.
     if !lock_free(opts) {
-        return Ok(refuse(&[Problem::new("lock-exists", format!("A lock exists already: {}", shown(&opts.lock))).note("It lists what every database runs, which this one may not have run yet.").fix("To write it again from this database's history, delete it, then", &["reylo migrate lock"])], log));
+        return Ok(refuse(&[Problem::new("lock-exists", format!("A lock already exists: {}", shown(&opts.lock))).note("It may list migrations this database hasn't run yet.").fix("Delete it, then write it again from this database's history", &["reylo migrate lock"])], log));
     }
     let _held = lock(db, opts).await?;
     let (files, _) = opts.migrations()?;
@@ -8468,7 +8472,7 @@ async fn lock_from_history_on(db: &mut Db, server: &mut Server, opts: &Options, 
         problems.push(if commits_each_statement(db) {
             cut_off_problem(r, &files, &shown(&opts.dir), false, db)
         } else {
-            Problem::new("run-cut-off", "A run on this database was cut off before it finished").fix("Finish it first", &["reylo migrate dev"])
+            Problem::new("run-cut-off", "A migration run on this database was interrupted").fix("Finish it first", &["reylo migrate dev"])
         });
     }
     problems.extend(replay_problems(opts, &files, schema_sql.as_deref(), d));
@@ -8485,7 +8489,7 @@ async fn lock_from_history_on(db: &mut Db, server: &mut Server, opts: &Options, 
         Some(next) => {
             lock::write(&opts.lock, &next)?;
             if ran == 0 {
-                log(&format!("{} Wrote {}: this database has run no migrations, so it lists none yet", paint("green", "✓"), shown(&opts.lock)));
+                log(&format!("{} Wrote {}: this database has run no migrations yet", paint("green", "✓"), shown(&opts.lock)));
             } else {
                 log(&format!("{} Wrote {}: {ran} migration{}, in the order this database ran them", paint("green", "✓"), shown(&opts.lock), if ran == 1 { "" } else { "s" }));
             }
@@ -8561,7 +8565,7 @@ async fn emptied(db: &mut Db, server: &mut Server, opts: &Options, log: Log<'_>)
     let lane = shadows.lane();
     let empty = async {
         if let Err((_, e)) = shadows.open(lane).await? {
-            return Err(Error::new(format!("An empty shadow database can't be made: {e}")));
+            return Err(Error::new(format!("Couldn't create an empty shadow database: {e}")));
         }
         let lines = catalog(shadows.db(lane)).await?;
         let target = read_target(shadows.db(lane), None).await?;
@@ -8574,11 +8578,11 @@ async fn emptied(db: &mut Db, server: &mut Server, opts: &Options, log: Log<'_>)
     if !shared.is_empty() {
         let mut problem = Problem::new("reset-shared-schema", "This database's schemas hold objects Reylo leaves out");
         for schema in &shared {
-            problem = problem.note(format!("schema {schema} holds another tool's objects, or what migrate.exclude in .reylo.yaml names"));
+            problem = problem.note(format!("Schema {schema} contains objects from another tool or listed under migrate.exclude in .reylo.yaml."));
         }
         let problem = problem
-            .note("A reset drops every schema of the project's and the migrations make it again, which Postgres refuses while it holds them.")
-            .fix("Move them to a schema of their own that no migration makes, name it under migrate.exclude.schemas, then reset again", &["reylo db reset"]);
+            .note("A reset drops the project's schemas, which Postgres refuses while they hold those objects.")
+            .fix("Move them to a schema no migration makes, list it under migrate.exclude.schemas, then reset again", &["reylo db reset"]);
         return Ok(refuse(&[problem], log));
     }
     let counts = table_rows(db).await?;
@@ -8611,16 +8615,16 @@ async fn emptied(db: &mut Db, server: &mut Server, opts: &Options, log: Log<'_>)
             if !commits_each_statement(db) {
                 return Ok(refuse(&[problem], log));
             }
-            print_problems(&[problem.note(format!("{}, so it is part of the way there, and its history is empty.", commits_each_statement_note(db))).fix("Run every migration again", &["reylo migrate dev"])], log);
+            print_problems(&[problem.note(format!("{}, so the reset stopped partway, and the migration history is empty.", commits_each_statement_note(db))).fix("Run every migration again", &["reylo migrate dev"])], log);
             return Ok(1);
         }
         Ok((_, plan)) => {
             log(&format!("Resetting {}", shown_url(&opts.url)));
             let dropped = dropped_items(&plan, &counts);
             match (dropped, had_history) {
-                (Some(dropped), true) => log(&format!("  {} {dropped} and emptied the history", paint("yellow", "!"))),
+                (Some(dropped), true) => log(&format!("  {} {dropped} and cleared the migration history", paint("yellow", "!"))),
                 (Some(dropped), false) => log(&format!("  {} {dropped}", paint("yellow", "!"))),
-                (None, true) => log(&format!("  {} Emptied the history", paint("yellow", "!"))),
+                (None, true) => log(&format!("  {} Cleared the migration history", paint("yellow", "!"))),
                 (None, false) => {}
             }
         }
@@ -8650,7 +8654,7 @@ async fn history_as_it_stands(db: &mut Db, server: &mut Server, opts: &Options) 
         Ok(Ok(made)) => made,
         Ok(Err((m, error))) => {
             shadows.finish().await;
-            return Ok((history, vec![Problem::new("history-replay-fails", format!("Replaying {m} in a shadow database, as this database ran it, fails")).note(error)]));
+            return Ok((history, vec![Problem::new("history-replay-fails", format!("Migration {m} fails when this database's history runs from scratch")).note(error)]));
         }
         Err(e) => {
             shadows.finish().await;
@@ -8676,7 +8680,7 @@ async fn history_as_it_stands(db: &mut Db, server: &mut Server, opts: &Options) 
         Some(sql) => problem.sql(&sql),
         None => problem.lines(changed_lines(&made, &live, db.dialect())),
     };
-    let problem = problem.note("Files written from its history wouldn't make it either.");
+    let problem = problem.note("Files generated from its history wouldn't reproduce it either.");
     let schema = opts.schema_exists().then(|| opts.schema_shown());
     let problem = keep_fixes(problem, schema.as_deref(), only_live.is_empty(), only_history.is_empty());
     Ok((history, vec![if excludable(&only_live, &only_history, db.dialect()) { left_out_fix(problem) } else { problem }]))
@@ -8719,7 +8723,7 @@ pub async fn create(opts: &Options, name: &str, choices: &Choices, log: Log<'_>)
             }
         }
         let like = like.trim_matches('_');
-        return Err(Error::new(if like.is_empty() { "a migration's name is a-z, 0-9 and _".to_string() } else { format!("a migration's name is a-z, 0-9 and _, as {like}") }));
+        return Err(Error::new(if like.is_empty() { "a migration's name uses only a-z, 0-9 and _".to_string() } else { format!("a migration's name uses only a-z, 0-9 and _: try {like}") }));
     }
     let (files, _) = opts.migrations()?;
     // The migrations replay in the lock's order, then its drafts; a lock that can't be read is
@@ -8775,11 +8779,11 @@ pub async fn create(opts: &Options, name: &str, choices: &Choices, log: Log<'_>)
         // none, it is as much for a schema change written by hand.
         [one] if drafted.empty && drafted.target != THIS_DATABASE => {
             log(&format!("{} Wrote {one}", paint("green", "✓")));
-            log(&note(format!("Empty: {} has nothing new, so it's for a change to data", drafted.target)));
+            log(&note(format!("Empty file for data changes ({} has nothing new)", drafted.target)));
         }
         [one] if drafted.empty => {
             log(&format!("{} Wrote {one}", paint("green", "✓")));
-            log(&note(format!("Empty, to write by hand: {} has nothing new", drafted.target)));
+            log(&note(format!("Empty file to write by hand ({} has nothing new)", drafted.target)));
         }
         // Each file on a line of its own, one or several.
         files => {
@@ -8817,8 +8821,8 @@ async fn as_its_migrations_leave_it(opts: &Options, files: &[Migration]) -> Resu
         if !pending.is_empty() {
             let one = pending.len() == 1;
             problems.push(
-                Problem::new("migrations-unapplied", format!("This database hasn't applied {}", pending.join(", ")))
-                    .note(format!("With no {}, a migration is what this database has beyond the migrations, so it must have run them all.", opts.schema_shown()))
+                Problem::new("migrations-unapplied", format!("This database hasn't run {}", pending.join(", ")))
+                    .note(format!("Without {}, Reylo compares this database to the migrations, so it must run them all first.", opts.schema_shown()))
                     .fix(format!("Run {} first", if one { "it" } else { "them" }), &["reylo migrate dev"]),
             );
         }
@@ -9705,10 +9709,10 @@ fn guess_problem(guesses: &[Guess], drops: &[(String, String, Option<String>)], 
     // change says.
     let others: Vec<(String, String)> = drops.iter().filter(|(_, n, _)| !guessed(n) && outside.contains(n)).map(|(k, n, _)| (k.clone(), n.clone())).collect();
     if !others.is_empty() {
-        problem = problem.note(if others.len() == 1 { format!("It also drops {} and its data.", drop_phrase(&others)) } else { format!("It also drops {}, with their data.", drop_phrase(&others)) });
+        problem = problem.note(if others.len() == 1 { format!("It also drops {} and its data.", drop_phrase(&others)) } else { format!("It also drops {} and their data.", drop_phrase(&others)) });
     }
     for (name, why, _) in narrowed {
-        problem = problem.note(if guessed(name) { format!("As a rename, {name} {why}.") } else { format!("{name} {why}.") });
+        problem = problem.note(if guessed(name) { format!("If renamed, column {name} {why}.") } else { format!("Column {name} {why}.") });
     }
     // Each name --drop may need, with the id of the guessed table it belongs to, if any.
     let owned: Vec<(String, Option<String>)> = drops.iter().map(|(_, n, o)| (n.clone(), o.clone())).chain(narrowed.iter().map(|(n, _, o)| (n.clone(), o.clone()))).collect();
@@ -9790,12 +9794,12 @@ fn lock_problem(hazards: &[crate::locks::Hazard], asked: &Asked, choices: &Choic
     if hazards.len() > 1 {
         problem = problem.lines(hazards.iter().map(|h| format!("    It {}", h.what)));
     }
-    problem = problem.note("On a table with many rows, the app's writes wait for as long as that takes.");
+    problem = problem.note("On a large table, writes wait until it finishes.");
     if hazards.iter().any(|h| h.what.starts_with("rewrites ")) {
-        problem = problem.note("To change a column without copying its table, add a column, fill it in batches, then swap the two, each step a migration of its own.");
+        problem = problem.note("To avoid copying the table, add a new column, fill it in batches, then swap the two, each in its own migration.");
     }
     let blocking = Choices { blocking: true, ..choices.clone() };
-    problem.fix("Where the table is small enough to wait for", &[&create_command(asked, &blocking, &[], &[])])
+    problem.fix("Allow blocking writes if the table is small", &[&create_command(asked, &blocking, &[], &[])])
 }
 
 /// The problems with what `choices` states about the tables and columns a plan drops (`lost`, as
@@ -9811,7 +9815,7 @@ fn drop_problems(lost: &[String], shown: &[String], narrowed: &[(String, String,
     if asked.offers_force && !problems.is_empty() && problems.iter().all(|p| DESTRUCTIVE.contains(&p.code)) {
         let stated = Choices { drop: vec![], rename: choices.rename.clone(), strict_checks: choices.strict_checks, ..Default::default() };
         let last = problems.pop().expect("a problem");
-        problems.push(last.fix("To accept every destructive change", &[&command_line(asked, &stated, &[], &[], true)]));
+        problems.push(last.fix("Accept all destructive changes", &[&command_line(asked, &stated, &[], &[], true)]));
     }
     problems
 }
@@ -9830,8 +9834,8 @@ fn drop_problems_of(lost: &[String], shown: &[String], narrowed: &[(String, Stri
         match resolve(&all, w) {
             Ok(hits) if hits.is_empty() => {
                 let columns: Vec<String> = lost.iter().filter(|l| l.starts_with("column ") && split_name(&shown_id(l)).last() == split_name(w).last() && split_name(w).len() == 1).map(&display).collect();
-                problems.push(Problem::new("drop-name-unknown", format!("The --drop flag names {w}, which this {subject} doesn't drop")).note(if !columns.is_empty() {
-                    format!("A column is named with its table: {}.", columns.join(", "))
+                problems.push(Problem::new("drop-name-unknown", format!("Invalid --drop {w}: this {subject} doesn't drop it")).note(if !columns.is_empty() {
+                    format!("Name a column with its table: {}.", columns.join(", "))
                 } else if lost.is_empty() {
                     "It drops no table or column.".to_string()
                 } else {
@@ -9843,9 +9847,9 @@ fn drop_problems_of(lost: &[String], shown: &[String], narrowed: &[(String, Stri
                 stated.drop.push(w.clone());
             }
             Err(could) if could.iter().filter_map(|c| c.split(' ').next()).collect::<std::collections::BTreeSet<_>>().len() > 1 => {
-                problems.push(Problem::new("drop-name-ambiguous", format!("The --drop flag names {w}, which is both {}", and_list(&could.iter().map(|c| described(c)).collect::<Vec<_>>()))).note("Make one of the changes in schema.sql and write its migration, then the other."))
+                problems.push(Problem::new("drop-name-ambiguous", format!("Ambiguous --drop {w}: matches both {}", and_list(&could.iter().map(|c| described(c)).collect::<Vec<_>>()))).note("Make one change in schema.sql, write its migration, then make the other."))
             }
-            Err(could) => problems.push(Problem::new("drop-name-ambiguous", format!("The --drop flag names {w}, which could be any of {}", could.iter().map(&display).collect::<Vec<_>>().join(", "))).note("Name each with its table, and its schema where two share a name.")),
+            Err(could) => problems.push(Problem::new("drop-name-ambiguous", format!("Ambiguous --drop {w}: matches {}", could.iter().map(&display).collect::<Vec<_>>().join(", "))).note("Include the table name, and the schema if two share a name.")),
         }
     }
     let mut unstated: Vec<&String> = lost.iter().filter(|l| !named.contains(l)).collect();
@@ -9870,7 +9874,7 @@ fn drop_problems_of(lost: &[String], shown: &[String], narrowed: &[(String, Stri
             problem = problem.note(why);
         }
         if subject == "migration" {
-            problem = problem.note("To keep the rows, add these lines to the migration it writes:").sql(&r.keep);
+            problem = problem.note("To keep the rows, add this SQL to the generated migration:").sql(&r.keep);
             // The blank line that closes the statements is the one before what follows.
             if problem.lines.last().is_some_and(|l| l.is_empty()) {
                 problem.lines.pop();
@@ -9908,7 +9912,7 @@ fn drop_problems_of(lost: &[String], shown: &[String], narrowed: &[(String, Stri
             [] => problem.offer(if list.len() == 1 { "To drop it" } else { "To drop them" }, asked, r),
             [(a, name), (b, _), ..] => {
                 ambiguous = true;
-                problem.note(format!("A {a} and a {b} share the name {name}: make one of the changes in schema.sql and write its migration, then the other."))
+                problem.note(format!("A {a} and a {b} share the name {name}. Make one change in schema.sql, write its migration, then make the other."))
             }
             [_] => unreachable!("a name shared by one"),
         };
@@ -9938,7 +9942,7 @@ fn drop_problems_of(lost: &[String], shown: &[String], narrowed: &[(String, Stri
     // last follows with the command that accepts them all, as one run needs them.
     if let [(_, name, why)] = unnamed.as_slice() {
         let r = reading(&stated, std::slice::from_ref(name), &[]);
-        problems.push(asked.hazards(&r).iter().fold(Problem::new("loses-data", format!("Column {name} {why}")), |p, w| p.note(format!("It also {w}."))).offer("To accept that", asked, r));
+        problems.push(asked.hazards(&r).iter().fold(Problem::new("loses-data", format!("Column {name} {why}")), |p, w| p.note(format!("It also {w}."))).offer("Accept this change", asked, r));
     } else if !unnamed.is_empty() {
         // Each named as --drop takes it for that one alone: as shown, else by as much of its whole
         // name as tells it apart; where none does, no one command can accept them all.
@@ -9957,9 +9961,9 @@ fn drop_problems_of(lost: &[String], shown: &[String], narrowed: &[(String, Stri
         let all = reading(&stated, &names, &[]);
         for (k, (_, name, why)) in unnamed.iter().enumerate() {
             let flag = spelled[unstated.len() + k].clone().unwrap_or_else(|| name.clone());
-            let mut problem = Problem::new("loses-data", format!("Column {name} {why}")).hint("To accept that", &format!("--drop {}", shell_word(&flag)));
+            let mut problem = Problem::new("loses-data", format!("Column {name} {why}")).hint("Accept this change", &format!("--drop {}", shell_word(&flag)));
             if k + 1 == unnamed.len() && apart {
-                problem = asked.hazards(&all).iter().fold(problem, |p, w| p.note(format!("It also {w}."))).offer("To accept every change", asked, all.clone());
+                problem = asked.hazards(&all).iter().fold(problem, |p, w| p.note(format!("It also {w}."))).offer("Accept all changes", asked, all.clone());
             }
             problems.push(problem);
         }
@@ -9983,11 +9987,11 @@ fn stated_renames(from: &crate::diff::Schema, to: &crate::diff::Schema, choices:
         let old_id = match resolve(&gone, old) {
             Ok(hits) if hits.len() == 1 => hits[0].clone(),
             Ok(_) => {
-                problems.push(Problem::new("rename-name-unknown", format!("The --rename flag names {old}, which isn't a table or column this {subject} removes")).note("A column is named with its table, --rename users.full_name=name, and a table by its name, --rename users=accounts."));
+                problems.push(Problem::new("rename-name-unknown", format!("Invalid --rename {old}: this {subject} doesn't remove that table or column")).note("Use --rename users.full_name=name for a column, or --rename users=accounts for a table."));
                 continue;
             }
             Err(could) => {
-                problems.push(Problem::new("rename-name-ambiguous", format!("The --rename flag names {old}, which could be any of {}", could.iter().map(|c| shown_id(c)).collect::<Vec<_>>().join(", "))).note("Name it with its schema."));
+                problems.push(Problem::new("rename-name-ambiguous", format!("Ambiguous --rename {old}: matches {}", could.iter().map(|c| shown_id(c)).collect::<Vec<_>>().join(", "))).note("Include the schema name."));
                 continue;
             }
         };
@@ -9998,8 +10002,8 @@ fn stated_renames(from: &crate::diff::Schema, to: &crate::diff::Schema, choices:
         let found = if exact.is_empty() { added.iter().filter(|(_, n)| n.eq_ignore_ascii_case(&wanted)).map(|(id, _)| *id).collect() } else { exact };
         match found.as_slice() {
             [new_id] => out.push((old_id, (*new_id).clone())),
-            [] => problems.push(Problem::new("rename-target-unknown", format!("The --rename flag gives {old} the name {new}, which isn't a column this {subject} adds to its table"))),
-            many => problems.push(Problem::new("rename-target-ambiguous", format!("The --rename flag gives {old} the name {new}, which could be any of {}", many.iter().map(|c| shown_id(c)).collect::<Vec<_>>().join(", "))).note("Quote the name as it is written: --rename 'users.n=\"Total\"'.")),
+            [] => problems.push(Problem::new("rename-target-unknown", format!("Invalid --rename {old}={new}: this {subject} doesn't add that column to its table"))),
+            many => problems.push(Problem::new("rename-target-ambiguous", format!("Ambiguous --rename {old}={new}: matches {}", many.iter().map(|c| shown_id(c)).collect::<Vec<_>>().join(", "))).note("Quote the exact name: --rename 'users.n=\"Total\"'.")),
         }
     }
     if problems.is_empty() { Ok(out) } else { Err(problems) }
@@ -10041,9 +10045,9 @@ async fn settle(db: &mut Db, mut current: crate::diff::Schema, target: &Target, 
         match resolve(&gone_tables, old) {
             Ok(hits) if hits.len() == 1 => match resolve(&come_tables, new) {
                 Ok(to) if to.len() == 1 => stated_tables.push((hits[0].clone(), to[0].clone())),
-                _ => problems.push(Problem::new("rename-target-unknown", format!("The --rename flag gives the table {old} the name {new}, which isn't a table this {subject} creates"))),
+                _ => problems.push(Problem::new("rename-target-unknown", format!("Invalid --rename {old}={new}: this {subject} doesn't create that table"))),
             },
-            Err(could) => problems.push(Problem::new("rename-name-ambiguous", format!("The --rename flag names {old}, which could be any of {}", could.iter().map(|c| shown_id(c)).collect::<Vec<_>>().join(", "))).note("Name it with its schema.")),
+            Err(could) => problems.push(Problem::new("rename-name-ambiguous", format!("Ambiguous --rename {old}: matches {}", could.iter().map(|c| shown_id(c)).collect::<Vec<_>>().join(", "))).note("Include the schema name.")),
             _ => column_renames.push((old.clone(), new.clone())),
         }
     }
@@ -10109,7 +10113,7 @@ async fn settle(db: &mut Db, mut current: crate::diff::Schema, target: &Target, 
         let mut plan = crate::diff::plan_with(&current, &target.schema, alterer.as_ref(), &stated, &dropped);
         // What no statement can make again is refused whatever the flags say, before anything runs.
         if !plan.unmakeable.is_empty() {
-            let problems = plan.unmakeable.iter().map(|(id, why)| Problem::new("unmakeable", format!("Reylo can't make {} again", described(id))).note(format!("{why}.")).note("Write the conversion in schema.sql as a call to the function it converts by, which no cast changes.")).collect();
+            let problems = plan.unmakeable.iter().map(|(id, why)| Problem::new("unmakeable", format!("Reylo can't recreate {}", described(id))).note(format!("{why}.")).note("In schema.sql, call the conversion function directly instead of using a cast.")).collect();
             return Ok(Err(problems));
         }
         let lost = plan.losses.clone();
@@ -10457,7 +10461,7 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
         shadows.push(c, files.iter().map(Step::of));
         shadows.mark(c);
         if let Err((m, e)) = shadows.open(c).await? {
-            return Ok(Err(vec![Problem::new("replay-fails", format!("Replaying {m} in a shadow database fails")).note(e)]));
+            return Ok(Err(vec![Problem::new("replay-fails", format!("Migration {m} fails when the migrations run from scratch")).note(e)]));
         }
         shadows.taint(c);
         // What the migrations make, for the summary of what the new one changes.
@@ -10467,7 +10471,7 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
         let mut target = match crate::diff::read(shadows.db(a)).await {
             Ok(schema) => schema,
             Err(e) => {
-                let empty = format!("  {} The migration is empty, to write the change to {target_name} by hand: {e}", paint("yellow", "!"));
+                let empty = format!("  {} The migration is empty: Reylo couldn't read {target_name} ({e}). Write its change in the file by hand", paint("yellow", "!"));
                 return Ok(Ok(drafted(vec![String::new()], 0, vec![empty], false)));
             }
         };
@@ -10571,7 +10575,7 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
                 let c2 = shadows.lane();
                 shadows.push(c2, files.iter().map(Step::of));
                 if let Err((m, e)) = shadows.open(c2).await? {
-                    return Ok(Err(vec![Problem::new("replay-fails", format!("Replaying {m} in a shadow database fails")).note(e)]));
+                    return Ok(Err(vec![Problem::new("replay-fails", format!("Migration {m} fails when the migrations run from scratch")).note(e)]));
                 }
                 shadows.taint(c2);
                 if !moves.is_empty() {
@@ -10583,9 +10587,9 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
                 failed = shadows.after(c2, pg_cron, failed.map_or(Ok(()), |e| Err(Error::new(e)))).await?.err().map(|e| e.message);
                 reached = catalog(shadows.db(c2)).await?;
                 let note = match (&shape, commits) {
-                    (Some(_), _) => format!("  {} Drops each index it replaces before it builds the new one: built first, the new ones didn't reach {target_name}", paint("yellow", "!")),
-                    (None, 0) => format!("  {} Written as one file: split so that none blocks writes while it reads every row, it didn't reach {target_name}", paint("yellow", "!")),
-                    (None, _) => format!("  {} Split only after each new enum value: split so that none blocks writes while it reads every row, it didn't reach {target_name}", paint("yellow", "!")),
+                    (Some(_), _) => format!("  {} Drops replaced indexes before creating new ones: creating them first didn't match {target_name}", paint("yellow", "!")),
+                    (None, 0) => format!("  {} Written as one file: splitting to avoid blocking writes didn't match {target_name}", paint("yellow", "!")),
+                    (None, _) => format!("  {} Split only after new enum values: splitting to avoid blocking writes didn't match {target_name}", paint("yellow", "!")),
                 };
                 let last = shape.is_none();
                 split = shape;
@@ -10638,12 +10642,12 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
                 (_, true) if one => "If they're different columns",
                 _ => "Where any aren't renames",
             };
-            notes.push(paint("dim", &format!("    {unasked}, delete the file, then:")));
+            notes.push(paint("dim", &format!("    {unasked}, delete the file and run:")));
             notes.push(format!("      {}", paint("cyan", &create_command(&asked, choices, &names, &[]))));
         }
         if failed.is_none() && reached == wanted {
             if d == Dialect::Postgres && !dsql && crate::locks::has_unvalidated_check(&texts, &existing) {
-                notes.push(note("Backfill existing rows before add constraint … not valid: Postgres enforces a not valid check on every row update (even unrelated columns), and it stays applied if validation fails"));
+                notes.push(note("Backfill existing rows before add constraint … not valid. Postgres checks it on every row update, even of other columns, and keeps it if validation fails."));
             }
             let steps = Steps { dialect: d, before: &before, moved: moved.as_deref(), renamed: renamed.as_deref(), columns: after_columns.as_deref(), after: &reached };
             return Ok(Ok(Drafted { changes: summary_lines(&steps, &tables, &plan.renamed, &plan.losses), ..drafted(texts, 0, notes, false) }));
@@ -10655,7 +10659,7 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
         let (only_a, only_b) = difference(&reached, &wanted);
         remaining.extend(only_a.iter().map(|l| format!("- {l}")));
         remaining.extend(only_b.iter().map(|l| format!("+ {l}")));
-        notes.push(paint("bold red", &format!("✗ The migration doesn't reach {target_name}: what remains is written at its top, to finish by hand")));
+        notes.push(paint("bold red", &format!("✗ The migration doesn't match {target_name}: finish by hand what's listed at its top")));
         notes.extend(remaining.iter().map(|r| format!("  {r}")));
         texts[0] = format!("-- This plan does not reach {target_name} yet. What remains:\n{}\n{}", remaining.iter().map(|r| format!("--   {}", r.replace('\n', " "))).collect::<Vec<_>>().join("\n"), texts[0]);
         Ok(Ok(drafted(texts, 1, notes, false)))
@@ -10681,7 +10685,7 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
                     drafted.empty = false;
                 }
                 Ok(Ok(_)) => {}
-                Ok(Err(why)) | Err(Error { message: why, .. }) => drafted.notes.push(format!("  {} It may leave out a grant {target_name} states to the Data API's roles: {why}", paint("yellow", "!"))),
+                Ok(Err(why)) | Err(Error { message: why, .. }) => drafted.notes.push(format!("  {} The migration may be missing Data API role grants from {target_name}: {why}", paint("yellow", "!"))),
             }
             Ok(Ok(drafted))
         }
@@ -10824,7 +10828,7 @@ async fn schema_as_sql_on(db: &mut Db, opts: &Options, schemas: &[String], shado
     };
     // pg_dump sets what DSQL refuses (standard_conforming_strings), so it reads no DSQL schema.
     if db.is_dsql() {
-        return Ok(Err(Problem::new("dsql-not-own", "Reylo can't write this Aurora DSQL database's schema as SQL of its own").lines(why).note("pg_dump, which Reylo writes it with elsewhere, can't read an Aurora DSQL database.")));
+        return Ok(Err(Problem::new("dsql-not-own", "Reylo can't export this Aurora DSQL schema as SQL").lines(why).note("Its fallback, pg_dump, can't read Aurora DSQL.")));
     }
     let version: i64 = db.rows("select current_setting('server_version_num') as v").await?.first().and_then(|r| r.first()?.parse().ok()).unwrap_or(0);
     if let Err(missing) = crate::db::find_pg_dump(version / 10000) {
@@ -10845,10 +10849,10 @@ fn no_shadow(e: &Error) -> Vec<String> {
 /// The refusal where no shadow database can be made on the server `shadow_url` names.
 #[cfg(feature = "cli")]
 fn shadow_url_problem(e: &Error) -> Problem {
-    Problem::new("shadow-url-unusable", "No shadow database can be made on the server shadow_url names")
+    Problem::new("shadow-url-unusable", "Reylo can't create a shadow database on shadow_url's server")
         .lines([format!("  {e}")])
-        .note("Reylo's own SQL is checked on a shadow database before it's printed.")
-        .note("Make sure that server is running and its role can create a database, or set shadow_url in .reylo.yaml to one that can.")
+        .note("Reylo checks its SQL on a shadow database before printing it.")
+        .note("Check that the server is running and its role can create databases, or point shadow_url in .reylo.yaml at one that can.")
 }
 
 /// What --schema (`schemas`, where it names any) leaves out: each schema of the project's it doesn't
@@ -10874,7 +10878,7 @@ async fn with_referenced(db: &mut Db, schemas: &[String], log: Log<'_>) -> Resul
     // tables and schemas of its own, which have to be made before it.
     let published: Vec<String> = published_schemas(db).await?.into_iter().filter(|s| project.contains(s) && !named.contains(s)).collect();
     if !published.is_empty() {
-        log(&note(format!("Reading {} too, which a publication names", and_list(&published))));
+        log(&note(format!("Also reading {}, referenced by a publication", and_list(&published))));
         named.extend(published);
     }
     let before = named.len();
@@ -10886,7 +10890,7 @@ async fn with_referenced(db: &mut Db, schemas: &[String], log: Log<'_>) -> Resul
         named.extend(more);
     }
     if named.len() > before {
-        log(&note(format!("Reading {} too, which {} refers to", and_list(&named[before..]), and_list(&named[..before]))));
+        log(&note(format!("Also reading {}, referenced by {}", and_list(&named[before..]), and_list(&named[..before]))));
     }
     Ok(named)
 }
@@ -10978,9 +10982,9 @@ fn as_made(live: &[String], made: &[String]) -> Vec<String> {
 #[cfg(feature = "cli")]
 fn schemas_left_out(schemas: &[String], left: &[String]) -> Problem {
     let flags: Vec<String> = schemas.iter().chain(left).map(|s| format!("--schema {}", shell_word(s))).collect();
-    Problem::new("schemas-left-out", format!("This database's schema is in {} too, which --schema leaves out", and_list(left)))
-        .note("The whole schema has to be in init.sql, to record it as run here.")
-        .fix("Name every schema it's in", &[format!("reylo migrate init {}", flags.join(" ")).as_str()])
+    Problem::new("schemas-left-out", format!("This database also has objects in {}, excluded by --schema", and_list(left)))
+        .note("To be recorded as run here, init.sql has to hold the whole schema.")
+        .fix("Include all schemas", &[format!("reylo migrate init {}", flags.join(" ")).as_str()])
 }
 
 /// The extensions of the project's a Postgres database has, by name, lowercase: none a new database
@@ -11066,14 +11070,14 @@ async fn own_sql(db: &mut Db, opts: &Options) -> Result<Result<String, NotOwn>, 
 #[cfg(feature = "cli")]
 fn pg_dump_problem(missing: &crate::db::NoPgDump, why: Vec<String>) -> Problem {
     let major = missing.major;
-    let mut problem = Problem::new("pg-dump-missing", format!("Writing this schema as SQL needs pg_dump {major} or newer")).lines(why);
+    let mut problem = Problem::new("pg-dump-missing", format!("Exporting this schema requires pg_dump {major} or newer")).lines(why);
     for (path, version) in &missing.older {
-        problem = problem.note(format!("The pg_dump at {path} is version {version}, which can't read Postgres {major}"));
+        problem = problem.note(format!("The pg_dump at {path} is version {version}, too old for Postgres {major}."));
     }
-    problem = problem.note("Reylo looks for it in PGBIN, then where Postgres installs it, then on PATH.");
+    problem = problem.note("Reylo looks in PGBIN, then Postgres's install directories, then PATH.");
     match install_pg_dump(major) {
-        Some(command) => problem.fix(format!("Install pg_dump {major}, then run it again"), &[command.as_str()]),
-        None => problem.note(format!("Run it again where pg_dump {major} or newer is installed.")),
+        Some(command) => problem.fix(format!("Install pg_dump {major} and try again"), &[command.as_str()]),
+        None => problem.note(format!("Install pg_dump {major} or newer and try again.")),
     }
 }
 
@@ -11775,8 +11779,8 @@ async fn init_in(opts: &Options, schemas: &[String], log: Log<'_>) -> Result<i32
     // A schema `migrate.schema` declares is the project's to keep: init writes no schema.sql beside it.
     let started = if opts.declared.is_none() && opts.schema_exists() { Some(opts.schema_shown()) } else if !opts.migrations()?.0.is_empty() { Some(shown(&opts.dir)) } else { None };
     if let Some(what) = started {
-        let problem = Problem::new("project-started", format!("This project has started already ({what} {})", if what.ends_with(".sql") { "exists" } else { "holds migrations" }))
-            .fix("To see this database's schema as SQL", &["reylo db introspect"]);
+        let problem = Problem::new("project-started", format!("This project is already initialized ({what} {})", if what.ends_with(".sql") { "exists" } else { "has migrations" }))
+            .fix("Print this database's schema as SQL", &["reylo db introspect"]);
         return Ok(refuse(&[problem], log));
     }
     let home = opts.schema.parent().map(|p| format!("{}/", shown(p))).unwrap_or_default();
@@ -11817,9 +11821,9 @@ async fn init_in(opts: &Options, schemas: &[String], log: Log<'_>) -> Result<i32
         let (tables, with) = tables;
         let create = format!("create publication {name}{}{with}", if tables.is_empty() { String::new() } else { format!(" for table {}", tables.join(", ")) });
         let republish = format!("reylo run {} {}", shell_word(&format!("drop publication {name}")), shell_word(&create));
-        let problem = Problem::new("platform-publication-all-tables", format!("This database's {name} publishes every table, which no migration can make it do"))
-            .note(format!("Every Supabase database has {name} publishing none, and alter publication can't make it publish all tables. Name the tables it publishes instead: a table made later joins it when a migration adds it."))
-            .fix("Publish this database's tables by name, then start again", &[republish.as_str(), "reylo migrate init"]);
+        let problem = Problem::new("platform-publication-all-tables", format!("This database's {name} publishes all tables, which no migration can do"))
+            .note(format!("Supabase creates {name} publishing nothing, and alter publication can't make it publish all tables. Name its tables instead: a migration adds each new one."))
+            .fix("Publish tables by name, then run init again", &[republish.as_str(), "reylo migrate init"]);
         return Ok(refuse(&[problem], log));
     }
     let left = left?;
@@ -11839,14 +11843,14 @@ async fn init_in(opts: &Options, schemas: &[String], log: Log<'_>) -> Result<i32
             }
         };
         lock::write(&opts.lock, &lock::Lock { schema, entries: vec![] })?;
-        log(&format!("{} Started {home} for an empty database", paint("green", "✓")));
+        log(&format!("{} Initialized {home} for an empty database", paint("green", "✓")));
         log(&format!("  {home}"));
         if opts.declared.is_none() {
             log(&entry(branch(false), &file_name(&opts.schema), "empty: declare your tables here"));
         }
         log(&entry(branch(false), &dir_name, ""));
         log(&entry(branch(true), &file_name(&opts.lock), ""));
-        log(&then(note("There are no migrations yet"), &[("To write the first", &["reylo migrate new <name>"])]));
+        log(&then(note("No migrations yet"), &[("To write the first migration", &["reylo migrate new <name>"])]));
         return Ok(0);
     }
     let sql = schema_as_sql(opts, schemas).await?;
@@ -11896,22 +11900,22 @@ async fn init_in(opts: &Options, schemas: &[String], log: Log<'_>) -> Result<i32
         }
         Err(e) => return Err(e),
     };
-    log(&format!("{} Started {home} from {}", paint("green", "✓"), shown_url(&opts.url)));
+    log(&format!("{} Initialized {home} from {}", paint("green", "✓"), shown_url(&opts.url)));
     log(&format!("  {home}"));
     if opts.declared.is_none() {
         log(&entry(branch(false), &file_name(&opts.schema), "this database's schema"));
     }
     log(&entry(branch(false), &dir_name, ""));
-    log(&entry(&format!("│   {}", branch(true)), INIT, "the same, recorded as run here"));
+    log(&entry(&format!("│   {}", branch(true)), INIT, "same schema, recorded as run here"));
     log(&entry(branch(true), &file_name(&opts.lock), "the order the migrations run in"));
     // The schema the project file declares wasn't read: a project adopting a database often
     // declares more than it has yet.
     if opts.declared.is_some() {
-        log(&then(note(format!("{DECLARED} isn't held to {INIT} yet")), &[("To write what it declares beyond this database, then lock the migrations to it", &["reylo migrate new <name>", "reylo migrate dev"])]));
+        log(&then(note(format!("The schema {DECLARED} names isn't checked against {INIT} yet")), &[("To migrate what it adds and update the lock", &["reylo migrate new <name>", "reylo migrate dev"])]));
     }
     if !roles.is_empty() {
         let named = if roles.len() == 1 { format!("the role {}", roles[0]) } else { format!("the roles {}", and_list(&roles)) };
-        log(&note(format!("{INIT} names {named}: make {} on each new server before it runs there, since a migration may not", if roles.len() == 1 { "it" } else { "them" })));
+        log(&note(format!("Migration {INIT} uses {named}: create {} on each new server first, since a migration may not", if roles.len() == 1 { "it" } else { "them" })));
     }
     Ok(code)
 }
@@ -11989,7 +11993,7 @@ pub async fn db_introspect(opts: &Options, schemas: &[String], log: Log<'_>) -> 
             // The dump is SQL of another kind than Reylo's own, so a run that saves it over
             // schema.sql is told so, on stderr, beside the SQL.
             if !dumped.is_empty() {
-                log(&note(if d == Dialect::Postgres { "Printing pg_dump's output, not Reylo's own SQL" } else { "Printing the database's own dump, not Reylo's own SQL" }));
+                log(&note(if d == Dialect::Postgres { "Using pg_dump output instead of Reylo's SQL" } else { "Using the database's dump instead of Reylo's SQL" }));
                 for line in &dumped {
                     log(line);
                 }
@@ -12145,9 +12149,9 @@ async fn unreadable_grants(db: &mut Db, opts: &Options, files: &[Migration], sch
     let grants: Vec<String> = ["tables_priv", "columns_priv", "procs_priv"].iter().map(|t| format!("grant select on mysql.{t} to {account};")).collect();
     let grants: Vec<&str> = grants.iter().map(String::as_str).collect();
     Ok(Some(
-        Problem::new("grants-unreadable", format!("Can't plan the grants in {name}"))
-            .note(format!("MySQL shows {account} its own privileges alone, and Reylo Migrate reads every account's from mysql.tables_priv, mysql.columns_priv and mysql.procs_priv"))
-            .fix("Let it read them, as an administrator", &grants),
+        Problem::new("grants-unreadable", format!("Can't compare grants in {name}"))
+            .note(format!("MySQL only shows {account} its own privileges. Reylo reads every account's from mysql.tables_priv, mysql.columns_priv and mysql.procs_priv."))
+            .fix("Grant read access as an administrator", &grants),
     ))
 }
 
@@ -12170,7 +12174,7 @@ async fn plan_between(from: &mut Db, to: &mut Db, declared: Option<&str>) -> Res
 /// The refusal of a development command where CI is set: nothing it does is wanted there, and what
 /// it would write (the lock) would go uncommitted.
 pub fn refused_in_ci(command: &str, log: Log<'_>) -> i32 {
-    let problem = Problem::new("refused-in-ci", format!("CI is set, and {command} is for development databases")).fix("In CI, try the migrations", &["reylo migrate deploy --dry-run"]).fix("In CI, run the migrations", &["reylo migrate deploy"]);
+    let problem = Problem::new("refused-in-ci", format!("CI is set, and {command} is for development databases")).fix("Test the migrations in CI", &["reylo migrate deploy --dry-run"]).fix("Run the migrations in CI", &["reylo migrate deploy"]);
     refuse(&[problem], log)
 }
 
@@ -12208,7 +12212,7 @@ fn stray_problem(opts: &Options, files: &[Migration], strays: &[String]) -> Opti
         [one] => format!("A file in {dir} isn't a migration: {one}"),
         many => format!("Files in {dir} that aren't migrations: {}", many.join(", ")),
     };
-    let mut problem = Problem::new("not-a-migration", title).note(format!("A file in {dir} is init.sql or <YYYYMMDDHHMMSS>_<name>.sql, the name in a-z, 0-9 and _."));
+    let mut problem = Problem::new("not-a-migration", title).note(format!("Migrations in {dir} are named init.sql or <YYYYMMDDHHMMSS>_<name>.sql, with <name> in a-z, 0-9 and _."));
     for note in stray_renames(files, strays, time::now_seconds()) {
         problem = problem.note(note);
     }
@@ -12283,13 +12287,13 @@ fn file_problems(opts: &Options, files: &[Migration], strays: &[String], schema_
     let mut problems = Vec::new();
     for (path, sql) in files.iter().map(|f| (shown(&f.path), f.sql.as_str())).chain(schema_sql.map(|s| (opts.schema_shown(), s))) {
         if lock::conflicted(sql) {
-            problems.push(Problem::new("merge-conflict-markers", format!("A merge's conflict markers are still in {path}")).note("Resolve the conflict first."));
+            problems.push(Problem::new("merge-conflict-markers", format!("Merge conflict markers in {path}")).note("Resolve the conflict first."));
         }
     }
     problems.extend(stray_problem(opts, files, strays));
     for f in files.iter().filter(|f| f.name != INIT) {
         if let Some(why) = atomicity_problem(&f.sql, d) {
-            problems.push(Problem::new("not-atomic", format!("Migration {} can't run atomically", f.name)).note(why));
+            problems.push(Problem::new("not-atomic", format!("Migration {} can't run in a single transaction", f.name)).note(why));
         }
     }
     problems.extend(replay_problems(opts, files, schema_sql, d));
@@ -12355,7 +12359,7 @@ fn replay_problem(file: &str, sql: &str, d: Dialect) -> Option<Problem> {
     if let Some(first) = why.get_mut(..1) {
         first.make_ascii_uppercase();
     }
-    let problem = Problem::new("not-replayable", format!("{file} can't be replayed in a shadow database")).sql(&u.statement).note(format!("{why}."));
+    let problem = Problem::new("not-replayable", format!("{file} holds a statement Reylo can't check")).sql(&u.statement).note(format!("{why}."));
     Some(match u.instead {
         Some(instead) => problem.note(instead),
         None => problem,
@@ -12531,9 +12535,9 @@ fn dev_lock_notes(opts: &Options, files: &[Migration], history: &[HistoryRow]) -
             Link::Edited => notes.push(format!("Locked again as it now reads: {}\nA database that ran the old text refuses it: if one did, put the change in a new migration instead.", e.name)),
             Link::Moved { .. } if ran_here(&e.name) => notes.push(format!("The lock was merged out of order at {}: it now lists them in the order they ran here", e.name)),
             Link::Moved { after } => {
-                return Err(Problem::new("lock-out-of-order", format!("The lock was merged out of order at {}, which this database never ran", e.name))
-                    .note(format!("It came from another branch, and was locked {}. In {path}, keep main's lines, in main's order, and delete this branch's.", after.map_or("first".to_string(), |a| format!("right after {a}"))))
-                    .fix("Then run this branch's migrations after main's, which locks them again", &["reylo migrate dev"]))
+                return Err(Problem::new("lock-out-of-order", format!("The lock was merged out of order at {}, which hasn't run here", e.name))
+                    .note(format!("It came from another branch and was locked {}. In {path}, keep main's lines in main's order and remove this branch's.", after.map_or("first".to_string(), |a| format!("right after {a}"))))
+                    .fix("Then run this branch's migrations after main's, locking them again", &["reylo migrate dev"]))
             }
         }
     }
@@ -12550,11 +12554,11 @@ async fn relock(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, files: &
     // What schema.sql is against the migrations, after a run that finished.
     match reach.filter(|_| whole) {
         Some(Reach::SchemaAhead) => log(&then(note("The schema is ahead of the migrations"), &[("To write the changes to a migration file", &["reylo migrate new <name>"])])),
-        Some(Reach::MigrationsAhead) => log(&format!("{} The migrations make what {schema} doesn't declare: add it there, or take it out of the migration", paint("yellow", "!"))),
+        Some(Reach::MigrationsAhead) => log(&format!("{} The migrations are ahead of {schema}: add what they make there, or take it out of the migration", paint("yellow", "!"))),
         // Either may be what's wanted, schema.sql edited or a migration written by hand, so the lead
         // says what the migration would hold. A dry run would stop at what db push made.
-        Some(Reach::Differ) => log(&then(format!("{} The migrations and {schema} disagree", paint("yellow", "!")), &[(&format!("To write what {schema} has to a migration file"), &["reylo migrate new <name>"])])),
-        Some(Reach::SchemaFails(e)) => log(&format!("{} On an empty database, {schema} fails: {}", paint("yellow", "!"), e.lines().next().unwrap_or_default())),
+        Some(Reach::Differ) => log(&then(format!("{} The migrations and {schema} disagree", paint("yellow", "!")), &[(&format!("Write a migration to match {schema}"), &["reylo migrate new <name>"])])),
+        Some(Reach::SchemaFails(e)) => log(&format!("{} Failed to run {schema} on an empty database: {}", paint("yellow", "!"), e.lines().next().unwrap_or_default())),
         Some(Reach::Same) | None => {}
     }
     // A project with no lock keeps none: reylo migrate lock writes one.
@@ -12694,7 +12698,7 @@ async fn unexplained(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, kep
         Ok(lines) => lines,
         // Nothing can say what changed this database, so nothing is undone: refused, as a history that
         // doesn't replay is everywhere.
-        Err((m, e)) => return Ok(Some(Problem::new("history-replay-fails", format!("Replaying {m} in a shadow database, as this database ran it, fails")).note(e).note("So nothing can tell what else changed this database, and nothing is rewound.").fix("Rebuild this database from the migrations", &["reylo db reset"]))),
+        Err((m, e)) => return Ok(Some(Problem::new("history-replay-fails", format!("Migration {m} fails when this database's history runs from scratch")).note(e).note("So Reylo can't tell what else changed this database, and rewinds nothing.").fix("Rebuild this database from the migrations", &["reylo db reset"]))),
     };
     let at_ran = crate::catalog::without_comments(&crate::catalog::without_missing_children(&at_ran, live));
     let here = crate::catalog::without_comments(&crate::catalog::without_extra_children(live, &at_ran));
@@ -12782,7 +12786,7 @@ async fn unexplained(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, kep
         };
         problem = problem.fix(keep, &["reylo migrate new <name>"]);
     } else if pending.is_empty() {
-        problem = problem.fix("To keep it, write it as a migration", &["reylo migrate new <name>"]);
+        problem = problem.fix("To keep it as a migration", &["reylo migrate new <name>"]);
     }
     problem = match undo {
         Some(statements) => problem.fix("To undo it", &[&format!("reylo run {}", shell_word(&statements.join(" ")))]),
@@ -12866,7 +12870,7 @@ async fn dev_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, 
     shadows.push(k_lane, kept.iter().map(Step::of));
     let at_kept = match shadows.lines(k_lane).await? {
         Ok(lines) => lines,
-        Err((m, e)) => return fail(&format!("Replaying {m} in a shadow database fails"), e, log),
+        Err((m, e)) => return fail(&format!("Migration {m} fails when the migrations run from scratch"), e, log),
     };
     // Children of a table made at run time are data: never compared, never rewound. Comments are
     // written by what runs, and aren't compared with this database either.
@@ -12890,8 +12894,8 @@ async fn dev_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, 
     let (commits, committed_note) = (commits_each_statement(db), commits_each_statement_note(db));
     let refused = |what: &str, lines: Vec<String>, log: Log<'_>| {
         let problem = Problem::new("rewind-incomplete", what.to_string()).lines(lines);
-        let problem = if commits { problem.note(format!("{committed_note}, so it is part of the way there.")) } else { problem.note("That step changed nothing.") };
-        print_problems(&[problem.fix("To rebuild this database from the migrations, losing its rows", &["reylo db reset"])], log);
+        let problem = if commits { problem.note(format!("{committed_note}, so part of it already ran.")) } else { problem.note("That step changed nothing.") };
+        print_problems(&[problem.fix("Rebuild this database from the migrations, losing its rows", &["reylo db reset"])], log);
         Ok(1)
     };
     if let Some(problem) = unexplained(shadows, db, opts, kept, &rewind_rows, &pending, &at_kept, live).await? {
@@ -12911,7 +12915,7 @@ async fn dev_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, 
             }
         }
         if let Err((_, e)) = shadows.open(k_lane).await? {
-            return fail("The history fails when replayed in a shadow database", e, log);
+            return fail("This database's history fails when it runs from scratch", e, log);
         }
         let k_target = read_target(shadows.db(k_lane), None).await?;
         // What the rewound migrations made, as this database recorded them, is undone, and nothing
@@ -12966,7 +12970,7 @@ async fn dev_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, 
             rows.row(log, &paint("yellow", "↺"), &r.name, &why);
             let data = data_statements(&r.sql, d);
             if !data.is_empty() {
-                log(&format!("    {} Its rows stay ({}): a rewind undoes the schema, not the data", paint("yellow", "!"), data.join(", ")));
+                log(&format!("    {} Rows kept ({}): a rewind undoes only schema changes", paint("yellow", "!"), data.join(", ")));
                 log(&steps(6, &[("To delete every row", &["reylo db wipe"])]));
             }
         }
@@ -13023,17 +13027,17 @@ async fn dev_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, 
             let clean = shadows.lane();
             shadows.push(clean, kept.iter().chain(&records).chain(&pending).map(Step::of));
             if let Err((m, e)) = shadows.lines(clean).await? {
-                return fail(&format!("Replaying {m} in a shadow database fails"), e, log);
+                return fail(&format!("Migration {m} fails when the migrations run from scratch"), e, log);
             }
             // Undone, to what the migrations kept and recorded make: the recorded ones' change stays.
             let lane = shadows.lane();
             shadows.push(lane, kept.iter().chain(&records).map(Step::of));
             let expect = match shadows.lines(lane).await? {
                 Ok(lines) => lines,
-                Err((m, e)) => return fail(&format!("Replaying {m} in a shadow database fails"), e, log),
+                Err((m, e)) => return fail(&format!("Migration {m} fails when the migrations run from scratch"), e, log),
             };
             if let Err((_, e)) = shadows.open(lane).await? {
-                return fail("The history fails when replayed in a shadow database", e, log);
+                return fail("This database's history fails when it runs from scratch", e, log);
             }
             let target = read_target(shadows.db(lane), None).await?;
             match take_to(db, &target, &[], &expect, None).await {
@@ -13042,7 +13046,7 @@ async fn dev_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, 
                 Ok(Err(Unreached::Differs(now, expect))) => return refused("Undoing changes no migration made wouldn't reach what the migrations make", describe_diff("this database", &now, "the migrations", &expect), log),
                 Ok(Ok((_, plan))) => {
                     rows.open(log);
-                    log(&format!("  {} Undid what no migration made, so that {} runs on what the migrations make", paint("yellow", "↺"), pending[0].name));
+                    log(&format!("  {} Undid changes no migration made, before running {}", paint("yellow", "↺"), pending[0].name));
                     dropped_row(&plan, &counts, log);
                 }
             }
@@ -13136,7 +13140,7 @@ pub async fn db_push_watch(opts: &Options, in_ci: bool, push: &Push, runs: Optio
     };
     let migrations = |snap: &[(PathBuf, Option<std::time::SystemTime>, u64)]| snap.iter().filter(|(p, ..)| p.starts_with(&opts.dir)).cloned().collect::<Vec<_>>();
     let watched = if scans() { format!("the project's files, for {DECLARED}'s command,") } else { opts.schema_shown() };
-    log(&paint("dim", &format!("Watching {watched} and {}: each save pushes again (Ctrl-C stops)", shown(&opts.dir))));
+    log(&paint("dim", &format!("Watching {watched} and {} (pushes on save, Ctrl-C to stop)", shown(&opts.dir))));
     let mut made = 0;
     let mut last = Vec::new();
     let mut before = snapshot();
@@ -13160,7 +13164,7 @@ pub async fn db_push_watch(opts: &Options, in_ci: bool, push: &Push, runs: Optio
         let pushed = lines.iter().any(|l| l.starts_with("Pushing "));
         let quiet = code == 0 && !pushed && lines.len() <= 2;
         if quiet && !last.is_empty() {
-            log(&paint("dim", &format!("{at} · nothing to push")));
+            log(&paint("dim", &format!("Nothing to push · {at}")));
         } else {
             log("");
             log(&paint("dim", &format!("{at}")));
@@ -13243,13 +13247,13 @@ async fn db_push_on(db: &mut Db, server: &mut Server, swept: usize, opts: &Optio
     problems.extend(unreadable_grants(db, opts, &files, schema_sql.as_deref()).await?);
     if schema_sql.as_deref().is_some_and(|sql| crate::sql::is_blank(sql, d)) {
         problems.push(
-            Problem::new("schema-sql-empty", format!("Nothing is declared in {}", opts.schema_shown()))
-                .note("Synchronizing this database with it would drop every table, with its rows.")
-                .fix("To rebuild this database from its migrations instead", &["reylo db reset"]),
+            Problem::new("schema-sql-empty", format!("Schema file {} declares nothing", opts.schema_shown()))
+                .note("Pushing it would drop every table and its rows.")
+                .fix("Rebuild this database from its migrations instead", &["reylo db reset"]),
         );
     }
     if schema_sql.is_none() {
-        problems.push(Problem::new("schema-sql-missing", format!("There's no {} to push", opts.schema_shown())).note("This project keeps its schema in its migrations.").fix("Run them", &["reylo migrate dev"]));
+        problems.push(Problem::new("schema-sql-missing", format!("No {} to push", opts.schema_shown())).note("This project keeps its schema in its migrations.").fix("Run the migrations", &["reylo migrate dev"]));
     }
     // The database is at its migrations, as `dev` leaves it: every migration applied, each
     // with the text on disk, and nothing else.
@@ -13310,7 +13314,7 @@ async fn db_push_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Optio
             return Ok(1);
         }
         if commits {
-            print_problems(&[problem.note(format!("{committed_note}, so part of the push may be in place."))], log);
+            print_problems(&[problem.note(format!("{committed_note}, so some changes may already be applied."))], log);
             return Ok(1);
         }
         Ok(refuse(&[problem], log))
@@ -13331,11 +13335,11 @@ async fn db_push_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Optio
             Err(e) => return fail(if commits { "reylo db push failed partway" } else { "reylo db push failed" }, e.message, log),
             Ok(Err(Unreached::Refused(problems))) => return Ok(refuse(&problems, log)),
             Ok(Err(Unreached::Differs(now, expect))) => {
-                let problem = Problem::new("db-push-incomplete", format!("Reylo can't fully synchronize this database with {}", opts.schema_shown())).lines(describe_diff("this database", &now, &opts.schema_shown(), &expect)).fix("Write the change as a migration, finishing by hand what it leaves out", &["reylo migrate new <name>"]);
+                let problem = Problem::new("db-push-incomplete", format!("Reylo can't fully sync this database with {}", opts.schema_shown())).lines(describe_diff("this database", &now, &opts.schema_shown(), &expect)).fix("Write a migration and finish the rest by hand", &["reylo migrate new <name>"]);
                 if !commits {
                     return Ok(refuse(&[problem], log));
                 }
-                print_problems(&[problem.note(format!("{committed_note}, so part of the push may be in place."))], log);
+                print_problems(&[problem.note(format!("{committed_note}, so some changes may already be applied."))], log);
                 return Ok(1);
             }
             Ok(Ok(done)) => done,
@@ -13821,7 +13825,7 @@ mod tests {
         assert_eq!(problems.len(), 2);
         assert!(problems[0].lines.iter().any(|l| l == "    --drop events.price"), "{:?}", problems[0].lines);
         assert!(problems[0].json().get("fixes").is_none(), "{}", problems[0].json());
-        assert_eq!(problems[1].json()["fixes"], serde_json::json!([{ "what": "To accept every change", "commands": ["reylo migrate new narrow --drop events.price,events.starts"] }]));
+        assert_eq!(problems[1].json()["fixes"], serde_json::json!([{ "what": "Accept all changes", "commands": ["reylo migrate new narrow --drop events.price,events.starts"] }]));
         assert!(!problems.iter().flat_map(|p| &p.lines).any(String::is_empty), "no empty line in a refusal");
         // Beside two drops --drop can't tell apart, no command is offered that would name them.
         let (lost, shown) = (["column t.p1".to_string(), "partition t.p1".to_string()], ["column t.p1".to_string(), "partition t.p1".to_string()]);
@@ -13836,7 +13840,7 @@ mod tests {
         let (lost, shown) = (["table archive.events".to_string()], ["table archive.events".to_string()]);
         let narrowed: Vec<(String, String, String)> = ["events", "starts"].iter().map(|c| (format!("column public.archive.{c}"), format!("column archive.{c}"), "loses".to_string())).collect();
         let problems = drop_problems(&lost, &shown, &narrowed, &[], &none, &nothing, &[], &Choices::default(), &Asked::migration("narrow", &[]));
-        let fix = problems.iter().find_map(|p| p.json()["fixes"].as_array().and_then(|f| f.iter().find(|f| f["what"] == "To accept every change").cloned())).expect("the command for every change");
+        let fix = problems.iter().find_map(|p| p.json()["fixes"].as_array().and_then(|f| f.iter().find(|f| f["what"] == "Accept all changes").cloned())).expect("the command for every change");
         let command = fix["commands"][0].as_str().unwrap().to_string();
         let drops = command.split("--drop ").nth(1).unwrap().split(' ').next().unwrap().split(',').map(String::from).collect::<Vec<_>>();
         let ids: Vec<String> = lost.iter().cloned().chain(narrowed.iter().map(|(id, _, _)| id.clone())).collect();

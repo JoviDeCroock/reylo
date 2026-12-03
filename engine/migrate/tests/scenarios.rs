@@ -422,7 +422,7 @@ impl P {
 /// carry, and the shadows a run sweeps, which another killed run left on the test server.
 fn same_run(out: &str) -> String {
     let named = regex::Regex::new(r"reylo_shadow_[0-9a-f]+").unwrap().replace_all(out, "reylo_shadow_…").into_owned();
-    named.lines().filter(|l| !has(l, r"^» Dropped \d+ shadow databases? a run left behind$")).collect::<Vec<_>>().join("\n")
+    named.lines().filter(|l| !has(l, r"^» Dropped \d+ leftover temporary databases?$")).collect::<Vec<_>>().join("\n")
 }
 
 /// Drops the replay caches only this test's target used, which would otherwise stay on the test
@@ -705,7 +705,7 @@ async fn migrate_lock_refuses_a_lock_that_exists(mut p: P) {
     assert_eq!(p.dev().await, 0, "{}", p.peek());
     p.output();
     assert_eq!(p.run(async |o, log| reylo_migrate::lock_from_history(o, log).await).await, 1);
-    assert_has!(p.output(), r"✗ A lock exists already: \S*reylo\.lock");
+    assert_has!(p.output(), r"✗ A lock already exists: \S*reylo\.lock");
     assert_eq!(p.locked(), ["20261027100000_a.sql"]);
 }
 
@@ -786,7 +786,7 @@ async fn without_a_lock_a_late_migration_runs_where_both_orders_agree(mut p: P) 
     assert_eq!(p.dev().await, 0, "{}", p.peek());
     assert!(!p.dir.join(reylo_migrate::lock::LOCK).exists(), "dev writes no lock where there is none");
     assert_eq!(p.status().await, 0, "{}", p.peek());
-    assert_has!(p.output(), r"» With no lock, migrations run in name order\n  To write one:\n    reylo migrate lock");
+    assert_has!(p.output(), r"» With no lock, migrations run in filename order\n  To write one:\n    reylo migrate lock");
     let other = P::new(p.d).await.unwrap();
     // Another database deploys them; then one that sorts between them arrives, as from a merge.
     let deploy_on = async |p: &mut P, url: &str| {
@@ -811,10 +811,10 @@ async fn without_a_lock_a_late_migration_runs_where_both_orders_agree(mut p: P) 
     p.output();
     assert_eq!(p.dev().await, 1);
     let out = p.output();
-    assert_has!(&out, r"✗ Migration 20261027130000_e\.sql sorts before 20261027140000_d\.sql, which this database already ran\n  Run in name order, as on a fresh database, the migrations end differently:\n    --- this database\n    \+\+\+ a fresh database\n(?:    [-+] [^\n]+\n)*    - column e\.x [^\n]+\n(?:    [-+] [^\n]+\n)*  Give it a later name");
+    assert_has!(&out, r"✗ Migration 20261027130000_e\.sql comes before 20261027140000_d\.sql, which this database already ran\n  A fresh database, which runs them in name order, ends with a different schema:\n    --- this database\n    \+\+\+ a fresh database\n(?:    [-+] [^\n]+\n)*    - column e\.x [^\n]+\n(?:    [-+] [^\n]+\n)*  Give it a later name");
     assert_has!(&out, r"\n  Give it a later name, so that every database runs it after 20261027140000_d\.sql:\n    mv \S+/20261027130000_e\.sql \S+/\d{14}_e\.sql\n");
     assert_eq!(deploy_on(&mut p, &other.url).await, 1);
-    assert_has!(p.output(), r"sorts before 20261027140000_d\.sql");
+    assert_has!(p.output(), r"comes before 20261027140000_d\.sql");
     // Renamed as the refusal says, to sort last, it runs.
     let line = out.lines().find(|l| l.trim_start().starts_with("mv ")).unwrap().trim().to_string();
     let words: Vec<&str> = line.split(' ').collect();
@@ -882,7 +882,7 @@ async fn without_a_lock_a_late_migration_is_not_moved_past_what_needs_it_or_what
     // No name is both after what it may need and before what needs it: no move is printed.
     assert_eq!(p.dry_run().await, 1);
     let out = p.output();
-    assert_has!(&out, r"No name sorts both after 20990101040000_g\.sql, which a run cut off already applied, and before 20990101030000_f\.sql, which is pending: put these migrations in the order they need by hand\.");
+    assert_has!(&out, r"No name sorts both after 20990101040000_g\.sql, which an interrupted run already applied, and before 20990101030000_f\.sql, which is pending: put these migrations in the order they need by hand\.");
     assert!(!out.contains("mv "), "{out}");
 }
 
@@ -991,13 +991,13 @@ async fn db_reset_refuses_what_dev_refuses_before_it_drops_anything(mut p: P) {
     let kept = |p: &mut P| {
         let out = p.output();
         assert_has!(&out, r"Nothing was changed\.");
-        assert!(!has(&out, r"Resetting|Emptied the history"), "{out}");
+        assert!(!has(&out, r"Resetting|Cleared the migration history"), "{out}");
     };
     // A migration left with a merge's conflict markers in it.
     p.file("20261027110000_tags.sql", &format!("<<<<<<< HEAD\ncreate table tags (id {int});\n=======\ncreate table labels (id {int});\n>>>>>>> main\n"));
     p.output();
     assert_eq!(p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await, 1);
-    assert_has!(p.peek(), r"A merge's conflict markers are still in \S*20261027110000_tags\.sql");
+    assert_has!(p.peek(), r"Merge conflict markers in \S*20261027110000_tags\.sql");
     kept(&mut p);
     assert_eq!(p.rows("select name from users").await.len(), 1);
     assert_eq!(p.history().await, ["20261027100000_users.sql"]);
@@ -1016,7 +1016,7 @@ async fn db_reset_refuses_what_dev_refuses_before_it_drops_anything(mut p: P) {
     let (dir, away) = (p.dir.join("migrations"), p.dir.join("migrations-away"));
     std::fs::rename(&dir, &away).unwrap();
     assert_eq!(p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await, 1);
-    assert_has!(p.peek(), r"There's no migrations directory at \S*migrations\n  This database ran 1 migration from it");
+    assert_has!(p.peek(), r"No migrations directory at \S*migrations\n  This database ran 1 migration from it");
     kept(&mut p);
     assert_eq!(p.rows("select name from users").await.len(), 1);
     std::fs::rename(&away, &dir).unwrap();
@@ -1035,7 +1035,7 @@ async fn db_push_refuses_a_schema_that_declares_nothing(mut p: P) {
     p.schema("-- emptied\n\n");
     p.output();
     assert_eq!(p.db_push().await, 1);
-    assert_has!(p.output(), r"✗ Nothing is declared in \S*schema\.sql\n  Synchronizing this database with it would drop every table, with its rows\.");
+    assert_has!(p.output(), r"✗ Schema file \S*schema\.sql declares nothing\n  Pushing it would drop every table and its rows\.");
     assert_eq!(p.rows("select name from users").await.len(), 1);
 }
 
@@ -1044,13 +1044,13 @@ async fn a_merge_conflict_left_in_a_file_is_refused(mut p: P) {
     p.schema(&format!("create table a (id {int});\n<<<<<<< HEAD\ncreate table b (id {int});\n=======\ncreate table c (id {int});\n>>>>>>> main\n"));
     p.file("20261027100000_a.sql", &format!("create table a (id {int});"));
     assert_eq!(p.dev().await, 1);
-    assert_has!(p.output(), r"A merge's conflict markers are still in \S*schema\.sql");
+    assert_has!(p.output(), r"Merge conflict markers in \S*schema\.sql");
     assert_eq!(p.status().await, 1);
-    assert_has!(p.output(), r"✗ A merge's conflict markers are still in \S*schema\.sql");
+    assert_has!(p.output(), r"✗ Merge conflict markers in \S*schema\.sql");
     // jj's, lengthened past a comment of dashes in the file.
     p.schema(&format!("--------------------\ncreate table a (id {int});\n<<<<<<<<<<<<<<<<<<<<<<<< conflict 1 of 1\n%%%%%%%%%%%%%%%%%%%%%%%% diff from: base\n+create table b (id {int});\n++++++++++++++++++++++++ side #2\ncreate table c (id {int});\n>>>>>>>>>>>>>>>>>>>>>>>> conflict 1 of 1 ends\n"));
     assert_eq!(p.status().await, 1);
-    assert_has!(p.output(), r"✗ A merge's conflict markers are still in \S*schema\.sql");
+    assert_has!(p.output(), r"✗ Merge conflict markers in \S*schema\.sql");
 }
 
 async fn new_without_schema_sql_writes_what_the_database_has(mut p: P) {
@@ -1075,7 +1075,7 @@ async fn new_without_schema_sql_writes_what_the_database_has(mut p: P) {
     // With nothing changed, the migration is empty, to write by hand: a change of data or of schema.
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "backfill", &Default::default(), log).await).await, 0, "{}", p.peek());
     let out = p.output();
-    assert_has!(&out, r"✓ Wrote \S*_backfill\.sql\n» Empty, to write by hand: this database has nothing new");
+    assert_has!(&out, r"✓ Wrote \S*_backfill\.sql\n» Empty file to write by hand \(this database has nothing new\)");
     assert!(!out.contains("change to data"), "{out}");
 }
 
@@ -1120,7 +1120,7 @@ async fn a_change_by_hand_before_dev_without_schema_sql_is_refused(mut p: P) {
     p.exec(&format!("alter table users add column nickname {text}")).await;
     p.output();
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "nickname", &Default::default(), log).await).await, 1);
-    assert_has!(p.output(), r"This database hasn't applied 20261027110000_orders\.sql");
+    assert_has!(p.output(), r"This database hasn't run 20261027110000_orders\.sql");
     assert_eq!(p.dev().await, 1);
     let out = p.output();
     assert_has!(&out, r"✗ This database has a change no migration makes yet");
@@ -1146,10 +1146,10 @@ async fn a_database_ahead_of_its_migrations_runs_nothing_and_says_so(mut p: P) {
     p.lock(&["20261201100000_users.sql"]);
     p.output();
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
-    assert_has!(p.output(), r"! This database ran a migration these files don't have, so nothing here runs: 20261201110000_display_name\.sql");
+    assert_has!(p.output(), r"! This database ran a migration these files don't have \(20261201110000_display_name\.sql\), so nothing will run");
     assert_eq!(p.history().await, ["20261201100000_users.sql", "20261201110000_display_name.sql"]);
     assert_eq!(p.dry_run().await, 0, "{}", p.peek());
-    assert_has!(p.output(), r"! This database ran a migration these files don't have, so nothing here runs: 20261201110000_display_name\.sql");
+    assert_has!(p.output(), r"! This database ran a migration these files don't have \(20261201110000_display_name\.sql\), so nothing will run");
     assert_ne!(p.status().await, 0, "status reports a database ahead of its files");
     // A build before the deploy types against what the deploy leaves: the column as renamed, from the text the history kept.
     let dir = p.dir.display().to_string();
@@ -1207,11 +1207,11 @@ async fn a_build_ahead_of_the_files_holds_its_shadow_to_the_database(mut p: P) {
     p.output();
     let ran = p.dir.join("ran.txt");
     assert_eq!(dry_run_then(&mut p, &format!("touch '{}'", ran.display())).await, 1, "{}", p.peek());
-    assert_has!(p.output(), r"✗ This database's migrations make another schema on a shadow database[\s\S]*display_name[\s\S]*This database also ran 20261201110000_display_name\.sql, which these files don't have");
+    assert_has!(p.output(), r"✗ This database's migrations make a different schema when run from scratch[\s\S]*display_name[\s\S]*This database also ran 20261201110000_display_name\.sql, which these files don't have");
     assert!(!ran.exists(), "the command ran on a shadow without the database's schema");
     // The deploy itself still runs nothing, and says so.
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
-    assert_has!(p.output(), r"! This database ran a migration these files don't have, so nothing here runs: 20261201110000_display_name\.sql");
+    assert_has!(p.output(), r"! This database ran a migration these files don't have \(20261201110000_display_name\.sql\), so nothing will run");
     // Rolled forward past one that fails without the rows the database holds: on a rollback, its
     // replay fails on the empty shadow, and nothing is built.
     p.file("20261201110000_display_name.sql", "do $$ begin if exists (select from users) then alter table users rename column name to display_name; end if; end $$;");
@@ -1244,7 +1244,7 @@ async fn refuses_migrations_that_do_not_add_up(mut p: P) {
     p.file("20261027100000_users.sql", &format!("create table users (id {}, email {} not null);", p.t.id, p.t.text));
     // check holds the migrations against schema.sql, and runs nothing.
     assert_eq!(p.dry_run().await, 1);
-    assert_has!(p.output(), r"The schema is ahead of the migrations\n    alter table users add column name [^\n]+;\n  To write the changes to a migration file:\n    reylo migrate new <name>");
+    assert_has!(p.output(), r"The schema is ahead of the migrations\n    alter table users add column name [^\n]+;\n  Write the changes to a migration:\n    reylo migrate new <name>");
     assert!(p.try_rows("select 1 from users").await.is_err(), "nothing was applied");
     // apply moves the migrations into the database and never reads schema.sql.
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
@@ -1254,7 +1254,7 @@ async fn refuses_migrations_that_do_not_add_up(mut p: P) {
     p.file("20261027110000_tags.sql", &format!("create table tags (id {});", p.t.int));
     p.output();
     assert_eq!(p.dry_run().await, 1);
-    assert_has!(p.output(), r"The migrations make what \S*schema\.sql doesn't declare[\s\S]*tags");
+    assert_has!(p.output(), r"The migrations are ahead of \S*schema\.sql[\s\S]*tags");
 }
 
 async fn column_order_is_not_compared(mut p: P) {
@@ -1277,7 +1277,7 @@ async fn refuses_drift(mut p: P) {
     assert_eq!(p.dry_run().await, 1);
     let out = p.output();
     assert_has!(&out, r"✗ This database was changed outside its migrations\n    alter table users add column hotfix [^\n]+;\n");
-    assert_has!(&out, r"To keep it, add it to \S*schema\.sql and write its migration in development:\n    reylo migrate new <name>\n    reylo migrate dev\n  Then record it here, running nothing:\n    reylo migrate history push");
+    assert_has!(&out, r"To keep it, add it to \S*schema\.sql and write its migration in development:\n    reylo migrate new <name>\n    reylo migrate dev\n  Then record it here without running it:\n    reylo migrate history push");
     // A column is its table's, which no list leaves out alone.
     assert!(!has(&out, "migrate.exclude"), "{out}");
     assert_eq!(p.history().await, ["20261027100000_users.sql"]);
@@ -1298,7 +1298,7 @@ async fn an_edited_migration_is_refused(mut p: P) {
     p.schema(&format!("create table users (id {int}, email {text});"));
     assert_eq!(p.migrate().await, 1);
     let out = p.output();
-    assert_has!(&out, r"✗ Migration 20261027100000_users\.sql changed after this database applied it\n    --- as applied\n    \+\+\+ on disk\n    - create table users \(id [^\n]+\);\n    \+ create table users \(id [^\n]+, email [^\n]+\);\n  Write the change as a new migration\.\n  Take back the text this database ran:\n    reylo migrate history pull\n  On a development database, run it again as it now reads:\n    reylo migrate dev");
+    assert_has!(&out, r"✗ Migration 20261027100000_users\.sql changed after this database applied it\n    --- as applied\n    \+\+\+ on disk\n    - create table users \(id [^\n]+\);\n    \+ create table users \(id [^\n]+, email [^\n]+\);\n  Write the change as a new migration\.\n  Restore the file as this database ran it:\n    reylo migrate history pull\n  On a development database, run it again as edited:\n    reylo migrate dev");
     p.exec(&format!("alter table users add column email {text}")).await;
     assert_eq!(p.migrate().await, 1, "a database that matches the edit records nothing without being told: {}", p.peek());
     assert_has!(p.output(), "changed after this database applied it");
@@ -1312,7 +1312,7 @@ async fn an_edited_migration_is_refused(mut p: P) {
     // A deleted one is written again; a draft is left as it is.
     std::fs::remove_file(p.dir.join("migrations").join("20261027100000_users.sql")).unwrap();
     assert_eq!(p.migrate().await, 1);
-    assert_has!(p.output(), r"This database applied 20261027100000_users\.sql, which isn't in [^\n]*migrations\n    create table users \(id [^\n]+\);\n  Write it back as it ran:\n    reylo migrate history pull\n  On a development database, undo it instead:\n    reylo migrate dev");
+    assert_has!(p.output(), r"This database applied 20261027100000_users\.sql, which isn't in [^\n]*migrations\n    create table users \(id [^\n]+\);\n  Restore the file as it ran:\n    reylo migrate history pull\n  On a development database, undo it instead:\n    reylo migrate dev");
     p.file("20261027110000_draft.sql", "select 1;");
     assert_eq!(p.run(async |o, log| reylo_migrate::history_pull(o, log).await).await, 0, "{}", p.peek());
     assert_has!(p.output(), r"↓ 20261027100000_users\.sql  written: it wasn't here\nNot run on this database, and left as they are: 20261027110000_draft\.sql");
@@ -1433,9 +1433,9 @@ async fn ddl_run_by_hand_then_written_is_recorded(mut p: P) {
     assert_eq!(p.migrate().await, 1);
     p.output();
     assert_eq!(p.dry_run().await, 1);
-    assert_has!(p.output(), r"20261027110000_nick\.sql makes exactly this change: record it here, running nothing:\n    reylo migrate history push");
+    assert_has!(p.output(), r"Migration 20261027110000_nick\.sql makes exactly this change: record it here without running it:\n    reylo migrate history push");
     assert_eq!(p.history_push().await, 0, "{}", p.peek());
-    assert_has!(p.output(), r"\+ 20261027110000_nick\.sql +recorded: already in place[\s\S]*✓ Recorded 1 migration, running nothing");
+    assert_has!(p.output(), r"\+ 20261027110000_nick\.sql +recorded: already in place[\s\S]*✓ Recorded 1 migration without running it");
     assert_eq!(p.history().await, ["20261027100000_users.sql", "20261027110000_nick.sql"]);
     // One that also changes data is recorded where the schema needs it, and says its data never ran
     // (MySQL keeps a DDL statement in a file of its own).
@@ -1445,7 +1445,7 @@ async fn ddl_run_by_hand_then_written_is_recorded(mut p: P) {
     p.schema(&format!("create table users (id {int}, nick {text}, score {int});"));
     assert_eq!(p.history_push().await, 0, "{}", p.peek());
     if p.d != Dialect::Mysql {
-        assert_has!(p.output(), r"\+ 20261027120000_score\.sql +recorded: its data statements \([^)]*\) may not have run here");
+        assert_has!(p.output(), r"\+ 20261027120000_score\.sql +recorded: data statements \([^)]*\) may not have run here");
     }
     // One that only changes data, at the end, can't be told to have run: it stays pending, to run.
     p.file("20261027130000_seed.sql", "insert into users (id) values (1);");
@@ -1583,7 +1583,7 @@ async fn a_migration_the_lock_lacks_is_a_draft(mut p: P) {
     p.linear();
     p.lock(&["20261027100000_a.sql", "20261027120000_c.sql"]);
     assert_eq!(p.migrate().await, 1);
-    assert_has!(p.output(), r"The lock doesn't list 20261027110000_b\.sql yet\n  Run it in development, which locks it:\n    reylo migrate dev");
+    assert_has!(p.output(), r"The lock doesn't list 20261027110000_b\.sql yet\n  Run it in development to lock it:\n    reylo migrate dev");
 }
 
 async fn status_reports_a_history_out_of_the_locks_order(mut p: P) {
@@ -1599,7 +1599,7 @@ async fn status_reports_a_history_out_of_the_locks_order(mut p: P) {
     p.file(tags, &format!("alter table a add column tags {int};"));
     p.lock(&[a, tags, status]);
     p.output();
-    let refusal = r"✗ This database applied 20261027120000_status\.sql where \S*reylo\.lock lists 20261027110000_tags\.sql\n  Every database runs the migrations in the lock's order, and this one ran 20261027120000_status\.sql without 20261027110000_tags\.sql, which the lock runs first\.";
+    let refusal = r"✗ This database applied 20261027120000_status\.sql where \S*reylo\.lock lists 20261027110000_tags\.sql\n  Every database must run the lock's order, and this one ran 20261027120000_status\.sql without 20261027110000_tags\.sql, which the lock runs first\.";
     assert_eq!(p.migrate().await, 1);
     assert_has!(p.output(), refusal);
     // Status says the same, and doesn't offer the deploy that refuses.
@@ -1682,7 +1682,7 @@ async fn a_hotfix_by_hand_is_recorded_once_it_is_a_migration(mut p: P) {
     p.file("20261027110000_hotfix.sql", "create index users_email on users (email);");
     // Recorded once schema.sql has it too: everything agrees but the history it writes.
     assert_eq!(p.history_push().await, 1);
-    assert_has!(p.output(), r"The migrations make what \S*schema\.sql doesn't declare[\s\S]*users_email[\s\S]*Nothing was changed\.");
+    assert_has!(p.output(), r"The migrations are ahead of \S*schema\.sql[\s\S]*users_email[\s\S]*Nothing was changed\.");
     assert_eq!(p.history().await, ["20261027100000_users.sql"]);
     p.schema(&format!("create table users (id {int}, email {text}); create index users_email on users (email);"));
     assert_eq!(p.dry_run().await, 1, "recorded only when told");
@@ -1709,7 +1709,7 @@ async fn a_hotfix_behind_a_pending_migration_moves_ahead_of_it(mut p: P) {
     // The run named is the one this database ran, which the data migration ends: as close as the
     // run before it, which leaves the same schema.
     assert_eq!(p.history_push().await, 1);
-    assert_has!(p.output(), r"✗ No run of the migrations makes this database's schema\n  The closest is after 20261027110000_backfill\.sql, which differs by:\n    [^\n]*users_email");
+    assert_has!(p.output(), r"✗ This database's schema matches no point in the migrations\n  The closest is after 20261027110000_backfill\.sql, which differs by:\n    [^\n]*users_email");
     // Development moves on, and the change made by hand is written into schema.sql and its migration,
     // which the lock runs after the one this database hasn't run.
     p.file(nick, "create index users_nick on users (nick);");
@@ -1717,12 +1717,12 @@ async fn a_hotfix_behind_a_pending_migration_moves_ahead_of_it(mut p: P) {
     p.file(email, "create index users_email on users (email);");
     p.lock(&[users, backfill, nick, email]);
     assert_eq!(p.dry_run().await, 1);
-    assert_has!(p.output(), r"✗ This database was changed outside its migrations\n(?:    [^\n]*\n)*    [^\n]*users_email[^\n]*\n(?:    [^\n]*\n)*  Migration 20261027130000_email_index\.sql makes exactly this change: record it here, running nothing, and deploy runs 20261027120000_nick_index\.sql after it:\n    reylo migrate history push");
+    assert_has!(p.output(), r"✗ This database was changed outside its migrations\n(?:    [^\n]*\n)*    [^\n]*users_email[^\n]*\n(?:    [^\n]*\n)*  Migration 20261027130000_email_index\.sql makes exactly this change: record it here without running it, and deploy runs 20261027120000_nick_index\.sql after it:\n    reylo migrate history push");
     // Recorded where this database ran it, ahead of the one it hasn't run, which the lock now runs
     // after it. Nothing is undone, and deploy runs the rest.
     assert_eq!(p.history_push().await, 0, "{}", p.peek());
     let out = p.output();
-    assert_has!(&out, r"\+ 20261027130000_email_index\.sql +recorded: already in place\n✓ Recorded 1 migration, running nothing\n✓ Wrote \S*reylo\.lock: 20261027130000_email_index\.sql now runs before 20261027120000_nick_index\.sql, as it did here\n» Development databases ran 20261027120000_nick_index\.sql first\n  To record the lock's new order on one, running nothing:\n    reylo migrate history push\n» This database hasn't run 20261027120000_nick_index\.sql\n  To run it:\n    reylo migrate deploy");
+    assert_has!(&out, r"\+ 20261027130000_email_index\.sql +recorded: already in place\n✓ Recorded 1 migration without running it\n✓ Wrote \S*reylo\.lock: 20261027130000_email_index\.sql now runs before 20261027120000_nick_index\.sql, as it did here\n» Development databases ran 20261027120000_nick_index\.sql first\n  To record the new order on one without running them:\n    reylo migrate history push\n» This database hasn't run 20261027120000_nick_index\.sql\n  To run it:\n    reylo migrate deploy");
     assert_eq!(p.locked(), [users, backfill, email, nick]);
     assert_eq!(p.history().await, [users, backfill, email]);
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
@@ -1792,7 +1792,7 @@ async fn a_database_that_skipped_a_migration_runs_it_after_the_rest(mut p: P) {
     p.output();
     assert_eq!(p.history_push().await, 0, "{}", p.peek());
     let out = p.output();
-    assert_has!(&out, r"\+ 20261027100000_a\.sql +recorded: already in place\n *\+ 20261027120000_c\.sql +recorded: already in place\n✓ Recorded 2 migrations, running nothing\n✓ Wrote \S*reylo\.lock: 20261027110000_a_index\.sql now runs after 20261027120000_c\.sql, which this database ran without it\n» Development databases ran 20261027110000_a_index\.sql first\n  To record the lock's new order on one, running nothing:\n    reylo migrate history push\n» This database hasn't run 20261027110000_a_index\.sql, 20261027130000_c_row\.sql\n  To run them:\n    reylo migrate deploy");
+    assert_has!(&out, r"\+ 20261027100000_a\.sql +recorded: already in place\n *\+ 20261027120000_c\.sql +recorded: already in place\n✓ Recorded 2 migrations without running them\n✓ Wrote \S*reylo\.lock: 20261027110000_a_index\.sql now runs after 20261027120000_c\.sql, which this database ran without it\n» Development databases ran 20261027110000_a_index\.sql first\n  To record the new order on one without running them:\n    reylo migrate history push\n» This database hasn't run 20261027110000_a_index\.sql, 20261027130000_c_row\.sql\n  To run them:\n    reylo migrate deploy");
     assert_eq!(p.locked(), [a, c, index, row]);
     assert_eq!(p.history().await, [a, c]);
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
@@ -1804,7 +1804,7 @@ async fn a_database_that_skipped_a_migration_runs_it_after_the_rest(mut p: P) {
     p.lock(&[a, index, c, row]);
     p.output();
     assert_eq!(p.migrate().await, 1);
-    assert_has!(p.output(), r"✗ This database applied 20261027120000_c\.sql where \S*reylo\.lock lists 20261027110000_a_index\.sql\n  Every database runs the migrations in the lock's order, and this one ran the same migrations in another\.\n  On a development database, record the lock's order, running nothing:\n    reylo migrate history push\n  On any other, do the same:\n    reylo migrate history push --url <url>");
+    assert_has!(p.output(), r"✗ This database applied 20261027120000_c\.sql where \S*reylo\.lock lists 20261027110000_a_index\.sql\n  Every database must run the lock's order, and this one ran the same migrations in another\.\n  On a development database, record the lock's order without running them:\n    reylo migrate history push\n  On any other, do the same:\n    reylo migrate history push --url <url>");
     assert_eq!(p.history_push().await, 0, "{}", p.peek());
     assert_eq!(p.history().await, [a, index, c, row]);
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
@@ -1825,7 +1825,7 @@ async fn a_skipped_migration_moves_past_no_data_change(mut p: P) {
     p.exec(&format!("create table a (id {int}, n {int}); create table c (id {int});")).await;
     p.output();
     assert_eq!(p.history_push().await, 1);
-    assert_has!(p.output(), r"✗ This database has what the migrations make without 20261027110000_a_index\.sql\n  It ran 20261027120000_fill\.sql and 20261027130000_c\.sql without it\. Migration 20261027120000_fill\.sql changes data, which can run differently without it, so it can't move after them\.\n  Make the change 20261027110000_a_index\.sql makes here, then redo what 20261027120000_fill\.sql wrote or built as it would after it, and record them all, running nothing:\n    reylo migrate history push --url <url>");
+    assert_has!(p.output(), r"✗ This database has every change the migrations make except 20261027110000_a_index\.sql's\n  It ran 20261027120000_fill\.sql and 20261027130000_c\.sql without it\. Migration 20261027120000_fill\.sql changes data, which can run differently without it, so it can't move after them\.\n  Make 20261027110000_a_index\.sql's change here, redo what 20261027120000_fill\.sql wrote or built as it would after it, then record them all without running them:\n    reylo migrate history push --url <url>");
     assert_eq!(p.locked(), [a, index, fill, c]);
     assert!(p.history().await.is_empty());
     p.exec("create index a_id on a (id)").await;
@@ -1860,7 +1860,7 @@ async fn a_hotfix_whose_migration_changes_data_is_undone_then_deployed(mut p: P)
     assert_has!(&out, refused);
     // The undo takes back the index alone: what the update wrote, where it ran here too, is the
     // operator's to take back, or deploy writes it again.
-    assert_has!(&out, r"  The undo reverses the schema alone: where update users set… also ran here, reverse what it wrote first, or deploy writes it again\.\n  Give both commands");
+    assert_has!(&out, r"  The undo reverts only the schema: if update users set… also ran here, undo what it wrote first, or deploy writes it again\.\n  Give both commands");
     assert_eq!(p.dry_run().await, 1);
     assert_has!(p.output(), refused);
     p.exec(&undo_on(&out)).await;
@@ -1908,11 +1908,11 @@ async fn a_hotfix_moves_past_no_table_made_from_a_query_and_is_none(mut p: P) {
     assert_eq!(p.history_push().await, 1);
     let out = p.output();
     assert_has!(&out, r"✗ Migration 20261027140000_copy\.sql makes this change, but runs after 20261027130000_b\.sql, which this database hasn't run\n  Its data statements can't be told to have run here, so it isn't recorded without running\.");
-    assert_has!(&out, r"The undo reverses the schema alone: where create table copy… also ran here");
+    assert_has!(&out, r"The undo reverts only the schema: if create table copy… also ran here");
     // SQLite's undo drops a table, which reylo run, with foreign keys on, would do otherwise than a
     // migration: it is left to do by hand.
     if p.d == Dialect::Sqlite {
-        assert_has!(&out, r"  Undo it on \S+ by hand, then give deploy the same URL as this command\.\n  Then deploy, which runs 20261027130000_b\.sql first, and then 20261027140000_copy\.sql:\n    reylo migrate deploy --url <url>");
+        assert_has!(&out, r"  Undo it on \S+ by hand\.\n  Then deploy with this database's URL, which runs 20261027130000_b\.sql first, and then 20261027140000_copy\.sql:\n    reylo migrate deploy --url <url>");
         p.exec("drop table copy").await;
     } else {
         p.exec(&undo_on(&out)).await;
@@ -1954,7 +1954,7 @@ async fn a_server_that_ran_what_a_hotfix_moved_ahead_of_takes_its_change(mut p: 
     p.file(email, "create index users_email on users (email);");
     p.lock(&[users, email, nick]);
     p.output();
-    let refused = r"✗ This database applied 20261027120000_nick_index\.sql where \S*reylo\.lock lists 20261027130000_email_index\.sql\n  Every database runs the migrations in the lock's order, and this one ran 20261027120000_nick_index\.sql without 20261027130000_email_index\.sql, which the lock runs first\.\n  On a development database, apply them in the lock's order:\n    reylo migrate dev\n  On any other, make its change there too, then record both, running nothing:\n    reylo run --url <url> --file \S+20261027130000_email_index\.sql\n    reylo migrate history push --url <url>";
+    let refused = r"✗ This database applied 20261027120000_nick_index\.sql where \S*reylo\.lock lists 20261027130000_email_index\.sql\n  Every database must run the lock's order, and this one ran 20261027120000_nick_index\.sql without 20261027130000_email_index\.sql, which the lock runs first\.\n  On a development database, apply them in the lock's order:\n    reylo migrate dev\n  On any other, make its change there too, then record both without running them:\n    reylo run --url <url> --file \S+20261027130000_email_index\.sql\n    reylo migrate history push --url <url>";
     assert_eq!(p.migrate().await, 1);
     assert_has!(p.output(), refused);
     assert_eq!(p.status().await, 1);
@@ -1988,9 +1988,9 @@ async fn a_hotfix_that_cannot_move_ahead_is_undone_then_deployed(mut p: P) {
     let out = p.output();
     assert_has!(&out, title);
     if p.d == Dialect::Sqlite {
-        assert_has!(&out, r"  Undoing it loses what \S*t holds\.\n  Undo it on \S+ by hand, then give deploy the same URL as this command\.\n  Then deploy, which runs 20261027110000_t\.sql first, and then 20261027120000_wider\.sql:\n    reylo migrate deploy --url <url>\n\nNothing was changed\.");
+        assert_has!(&out, r"  Undoing it loses the data in \S*t\.\n  Undo it on \S+ by hand\.\n  Then deploy with this database's URL, which runs 20261027110000_t\.sql first, and then 20261027120000_wider\.sql:\n    reylo migrate deploy --url <url>\n\nNothing was changed\.");
     } else {
-        assert_has!(&out, r"  Undoing it loses what \S*t holds\.\n  Give both commands the same URL as this one\.\n  Undo it on \S+, so that deploy runs 20261027110000_t\.sql first, and then 20261027120000_wider\.sql:\n    reylo run --url <url> '[^\n]*'\n    reylo migrate deploy --url <url>\n\nNothing was changed\.");
+        assert_has!(&out, r"  Undoing it loses the data in \S*t\.\n  Give both commands this database's URL\.\n  Undo it on \S+, so deploy runs 20261027110000_t\.sql first, and then 20261027120000_wider\.sql:\n    reylo run --url <url> '[^\n]*'\n    reylo migrate deploy --url <url>\n\nNothing was changed\.");
     }
     // The lead names this database, which a command without --url may not reach, as every command
     // shows one: with no credential or option, which a log keeps.
@@ -2028,14 +2028,14 @@ async fn history_push_follows_a_renamed_migration(mut p: P) {
     assert_eq!(p.history_push().await, 0, "{}", p.peek());
     let out = p.output();
     assert_has!(&out, r"\+ 20261027130000_mine\.sql +recorded: already in place");
-    assert_has!(&out, r"- 20261027110000_mine\.sql +taken out of the history");
+    assert_has!(&out, r"- 20261027110000_mine\.sql +removed from the history");
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
     assert_has!(p.output(), "Up to date");
     assert_eq!(p.rows("select * from a").await.len(), 1);
     // A database whose schema no run of the migrations makes is refused, and nothing changes.
     p.exec(&format!("create table stray (id {int})")).await;
     assert_eq!(p.history_push().await, 1);
-    assert_has!(p.output(), r"✗ No run of the migrations makes this database's schema\n  The closest is after 20261027130000_mine\.sql, which differs by:[\s\S]*stray[\s\S]*Nothing was changed\.");
+    assert_has!(p.output(), r"✗ This database's schema matches no point in the migrations\n  The closest is after 20261027130000_mine\.sql, which differs by:[\s\S]*stray[\s\S]*Nothing was changed\.");
     assert_eq!(p.history().await, ["20261027100000_a.sql", "20261027130000_mine.sql"]);
 }
 
@@ -2094,9 +2094,9 @@ async fn a_run_cut_off_before_its_fingerprint_is_refused(mut p: P) {
     p.exec("update __reylo_migrations set fingerprint = 'pending'").await;
     p.output();
     assert_eq!(p.migrate().await, 1);
-    assert_has!(p.output(), r"✗ A run was cut off after 20261027100000_a\.sql applied, before it stored this database's fingerprint[\s\S]*reylo migrate deploy --dry-run[\s\S]*reylo migrate history push[\s\S]*Nothing was changed\.");
+    assert_has!(p.output(), r"✗ A run was interrupted after applying 20261027100000_a\.sql, before storing this database's fingerprint[\s\S]*reylo migrate deploy --dry-run[\s\S]*reylo migrate history push[\s\S]*Nothing was changed\.");
     assert_eq!(p.dry_run().await, 0, "{}", p.peek());
-    assert_has!(p.output(), r"! Deploys refuse this database until its fingerprint is stored again\n  Store it, running nothing:\n    reylo migrate history push");
+    assert_has!(p.output(), r"! Deploys are blocked until this database's fingerprint is recorded\n  Record it:\n    reylo migrate history push");
     assert_eq!(p.history_push().await, 0, "{}", p.peek());
     p.output();
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
@@ -2123,7 +2123,7 @@ async fn a_failed_migration_leaves_nothing(mut p: P) {
     if p.d == Dialect::Postgres {
         assert_has!(p.output(), r"  ✗ 20261027110000_b\.sql  failed\n\n✗ The migration 20261027110000_b\.sql failed on rows with nulls in a\.id\n  [^\n]+\n  Nothing was recorded, so the next deploy runs it again\.\n  List the rows that break it:\n    select \* from a where id is null;\n  Fix them here, then deploy again:\n    reylo migrate deploy\n  If the rows are right and only development ran 20261027110000_b\.sql, change a\.id in [^\n]*schema\.sql and delete it, then take it off development and write the replacement:\n    reylo migrate dev\n    reylo migrate new <name>\n    reylo migrate dev$");
     } else {
-        assert_has!(p.output(), r"  ✗ 20261027110000_b\.sql  failed\n\n✗ The migration 20261027110000_b\.sql failed and was rolled back\n  [^\n]+\n  Nothing was recorded, so the next deploy runs it again\.\n  Fix the file, lock the fix and deploy again:\n    reylo migrate dev\n    reylo migrate deploy\n  If another database already ran it, write a new migration instead:\n    reylo migrate new <name>$");
+        assert_has!(p.output(), r"  ✗ 20261027110000_b\.sql  failed\n\n✗ The migration 20261027110000_b\.sql failed and was rolled back\n  [^\n]+\n  Nothing was recorded, so the next deploy runs it again\.\n  Fix the file, update the lock, then deploy again:\n    reylo migrate dev\n    reylo migrate deploy\n  If another database already ran it, write a new migration instead:\n    reylo migrate new <name>$");
     }
     assert!(p.try_rows("select 1 from b").await.is_err(), "b rolled back with the file");
     assert_eq!(p.history().await, ["20261027100000_a.sql"]);
@@ -2162,11 +2162,11 @@ async fn a_check_the_rows_break_stops_its_change_partway(mut p: P) {
     assert_eq!(p.migrate().await, 1, "{}", p.peek());
     let out = p.output();
     if p.d == Dialect::Postgres {
-        assert_has!(&out, r"  ✓ 20261027110000_remove_ok\.sql +applied[^\n]*\n  ✗ 20261027110001_remove_ok_2\.sql +failed\n\n✗ The migration 20261027110001_remove_ok_2\.sql failed on rows that break people_mood\n  check constraint .people_mood. of relation .people. is violated by some row\n  The migration before it, 20261027110000_remove_ok\.sql, added people_mood without checking the rows already in people: rows written from now on are held to it, and those aren't\.\n  Nothing was recorded, so the next deploy runs it again\.\n  List the rows that break it:\n    select \* from people where not \([^\n]+\);\n  Fix them here, then deploy again:\n    reylo migrate deploy\n  If the rows are right and only development ran 20261027110001_remove_ok_2\.sql, change people_mood in [^\n]*schema\.sql and delete it, then take it off development and write the replacement:\n    reylo migrate dev\n    reylo migrate new <name>\n    reylo migrate dev$");
+        assert_has!(&out, r"  ✓ 20261027110000_remove_ok\.sql +applied[^\n]*\n  ✗ 20261027110001_remove_ok_2\.sql +failed\n\n✗ The migration 20261027110001_remove_ok_2\.sql failed on rows that break people_mood\n  check constraint .people_mood. of relation .people. is violated by some row\n  The migration before it, 20261027110000_remove_ok\.sql, added people_mood without checking the rows already in people\.\n  Nothing was recorded, so the next deploy runs it again\.\n  List the rows that break it:\n    select \* from people where not \([^\n]+\);\n  Fix them here, then deploy again:\n    reylo migrate deploy\n  If the rows are right and only development ran 20261027110001_remove_ok_2\.sql, change people_mood in [^\n]*schema\.sql and delete it, then take it off development and write the replacement:\n    reylo migrate dev\n    reylo migrate new <name>\n    reylo migrate dev$");
         // The first half holds new writes already.
         assert!(p.try_rows("insert into people values (3, 'ok') returning id").await.is_err());
         assert_eq!(p.status().await, 1);
-        assert_has!(p.output(), r"» This database ran part of one change: 20261027110000_remove_ok\.sql, and not 20261027110001_remove_ok_2\.sql\n» Until it runs, rows written to people are held to people_mood, and the rows already there aren't\n» This database hasn't run 20261027110001_remove_ok_2\.sql\n");
+        assert_has!(p.output(), r"» Only part of a multi-step change has run: 20261027110000_remove_ok\.sql applied, 20261027110001_remove_ok_2\.sql pending\n» Until it runs, people_mood isn't validated against the rows already in people\n» This database hasn't run 20261027110001_remove_ok_2\.sql\n");
     } else {
         assert_has!(&out, r"  ✗ 20261027110000_remove_ok\.sql +failed\n\n✗ The migration 20261027110000_remove_ok\.sql failed on rows that break people_mood\n  Check constraint 'people_mood' is violated\.\n  Nothing was recorded, so the next deploy runs it again\.\n  List the rows that break it:\n    select \* from people where not \(mood in \('happy', 'sad'\)\);\n  Fix them here, then deploy again:\n    reylo migrate deploy\n  If the rows are right and only development ran 20261027110000_remove_ok\.sql, change people_mood in [^\n]*schema\.sql and delete it, then take it off development and write the replacement:\n    reylo migrate dev\n    reylo migrate new <name>\n");
         // Undone whole: the old check still takes 'ok'.
@@ -2231,7 +2231,7 @@ async fn rows_failures_on_postgres_say_only_what_they_know(mut p: P) {
     p.file("20261027110001_extra_2.sql", "alter table people validate constraint people_extra;\n");
     p.output();
     assert_eq!(p.migrate().await, 1, "{}", p.peek());
-    assert_has!(p.output(), r"  The constraint people_extra is in place without checking the rows already in people: rows written from now on are held to it, and those aren't\.\n");
+    assert_has!(p.output(), r"  The constraint people_extra is in place without checking the rows already in people\.\n");
     p.exec("update people set extra = 1 where id = 1").await;
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
 
@@ -2241,7 +2241,7 @@ async fn rows_failures_on_postgres_say_only_what_they_know(mut p: P) {
     p.output();
     assert_eq!(p.migrate().await, 1, "{}", p.peek());
     assert_eq!(p.status().await, 1);
-    assert_has!(p.output(), r"» Until it runs, rows written to people are held to people_a, and the rows already there aren't\n» Until it runs, rows written to people are held to people_b, and the rows already there aren't\n");
+    assert_has!(p.output(), r"» Until it runs, people_a isn't validated against the rows already in people\n» Until it runs, people_b isn't validated against the rows already in people\n");
     p.exec("update people set a = 1, b = 1 where id = 1").await;
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
 
@@ -2408,7 +2408,7 @@ async fn a_publications_sequences_and_exceptions_are_its_own(mut p: P) {
         Ok(Ok(text)) => text,
         other => panic!("introspect: {:?}\n{}", other.map_err(|e| e.message), said.join("\n")),
     };
-    assert_eq!(said.first().map(String::as_str), Some("» Reading other too, which a publication names"), "{}", said.join("\n"));
+    assert_eq!(said.first().map(String::as_str), Some("» Also reading other, referenced by a publication"), "{}", said.join("\n"));
     assert!(text.contains("CREATE PUBLICATION p FOR ALL TABLES EXCEPT (TABLE ONLY other.x, TABLE ONLY public.a), ALL SEQUENCES"), "{text}");
     let q = P::new(p.d).await.unwrap();
     q.exec(&text).await;
@@ -2434,7 +2434,7 @@ async fn a_change_split_across_tables_is_said_partway(mut p: P) {
     assert_eq!(p.migrate().await, 1, "{}", p.peek());
     assert_has!(p.output(), r"  The migration before it, 20261027110000_unique_x\.sql, of the same change is applied\.\n[\s\S]*only development ran 20261027110001_unique_x_2\.sql, change b_x in ");
     assert_eq!(p.status().await, 1);
-    assert_has!(p.output(), r"» This database ran part of one change: 20261027110000_unique_x\.sql, and not 20261027110001_unique_x_2\.sql\n");
+    assert_has!(p.output(), r"» Only part of a multi-step change has run: 20261027110000_unique_x\.sql applied, 20261027110001_unique_x_2\.sql pending\n");
 
     // An index a migration of the same name dropped, which a later one made again, isn't said to
     // be dropped.
@@ -2514,7 +2514,7 @@ async fn a_foreign_key_the_rows_break_stops_its_change_partway(mut p: P) {
     assert_eq!(p.migrate().await, 1, "{}", p.peek());
     let out = p.output();
     let before = if p.d == Dialect::Postgres {
-        r"The migration before it, 20261027110000_team\.sql, added people_team without checking the rows already in people: rows written from now on are held to it, and those aren't\."
+        r"The migration before it, 20261027110000_team\.sql, added people_team without checking the rows already in people\."
     } else {
         r"The migration before it, 20261027110000_team\.sql, of the same change is applied\."
     };
@@ -2523,7 +2523,7 @@ async fn a_foreign_key_the_rows_break_stops_its_change_partway(mut p: P) {
     assert_eq!(ids, ["2"]);
     if p.d == Dialect::Postgres {
         assert_eq!(p.status().await, 1);
-        assert_has!(p.output(), r"» This database ran part of one change: 20261027110000_team\.sql, and not 20261027110001_team_2\.sql\n» Until it runs, rows written to people are held to people_team, and the rows already there aren't\n");
+        assert_has!(p.output(), r"» Only part of a multi-step change has run: 20261027110000_team\.sql applied, 20261027110001_team_2\.sql pending\n» Until it runs, people_team isn't validated against the rows already in people\n");
     }
     p.exec("update people set team_id = 1 where id = 2").await;
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
@@ -2623,15 +2623,15 @@ async fn a_lone_statement_cut_off(mut p: P, landed: bool) {
         // the schema to say it ran: deploy and the dry run refuse, running nothing, and history push
         // settles it from the schema where it can.
         assert_eq!(p.migrate().await, 1);
-        assert_has!(p.output(), r"✗ A deploy was cut off while it ran 20261027110000_index\.sql\n[\s\S]*  If it's a change the schema can't show, such as a truncate, and it didn't run, run it by hand first:\n    reylo run --url <url> --file \S*20261027110000_index\.sql\n  Then settle it from the schema, running nothing:\n    reylo migrate history push --url <url>");
+        assert_has!(p.output(), r"✗ A deploy was interrupted while running 20261027110000_index\.sql\n[\s\S]*  If it's a data change, such as a truncate, and it didn't run, run it first:\n    reylo run --url <url> --file \S*20261027110000_index\.sql\n  Then record it from the schema without running it:\n    reylo migrate history push --url <url>");
         assert_eq!(p.dry_run().await, 1);
-        assert_has!(p.output(), r"A deploy was cut off while it ran 20261027110000_index\.sql");
+        assert_has!(p.output(), r"A deploy was interrupted while running 20261027110000_index\.sql");
         assert_eq!(p.history_push().await, 0, "{}", p.peek());
         let out = p.output();
         if landed {
             assert_has!(&out, r"\+ 20261027110000_index\.sql +recorded");
         } else {
-            assert_has!(&out, r"20261027110000_index\.sql +taken out of the history");
+            assert_has!(&out, r"20261027110000_index\.sql +removed from the history");
             assert_eq!(p.migrate().await, 0, "{}", p.peek());
             assert_has!(p.output(), r"✓ 20261027110000_index\.sql +applied");
         }
@@ -2641,7 +2641,7 @@ async fn a_lone_statement_cut_off(mut p: P, landed: bool) {
         assert_eq!(p.migrate().await, 1);
         assert_has!(p.output(), "was changed outside its migrations");
         assert_eq!(p.dry_run().await, 0, "{}", p.peek());
-        assert_has!(p.output(), r"! A cut-off run of 20261027110000_index\.sql left its change in place\n  Record it, running nothing:\n    reylo migrate history push");
+        assert_has!(p.output(), r"! An interrupted run of 20261027110000_index\.sql already applied its change\n  Record it without running it:\n    reylo migrate history push");
         assert_eq!(p.history_push().await, 0, "{}", p.peek());
         let out = p.output();
         assert_has!(&out, r"\+ 20261027110000_index\.sql +recorded");
@@ -2693,7 +2693,7 @@ async fn an_unnamed_index_cut_off_drops_only_its_own(mut p: P) {
     // With the other one gone, deploy drops the build's own and runs it again.
     p.exec("drop index a_n_idx").await;
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
-    assert_has!(p.output(), r"Dropped public\.a_id_idx, which 20261027110000_index\.sql left invalid");
+    assert_has!(p.output(), r"Dropped index public\.a_id_idx, left invalid by an interrupted run of 20261027110000_index\.sql");
     assert_eq!(p.rows("select 1 from pg_index where indexrelid = 'a_id_idx'::regclass and indisvalid").await.len(), 1);
 }
 
@@ -2718,7 +2718,7 @@ async fn a_lone_statement_cut_off_with_no_fingerprint_to_compare(mut p: P) {
     if p.d == Dialect::Mysql {
         // A MySQL deploy refuses before it runs anything, fingerprint or none.
         assert_eq!(p.migrate().await, 1);
-        assert_has!(p.output(), r"✗ A deploy was cut off while it ran 20261027110000_index\.sql");
+        assert_has!(p.output(), r"✗ A deploy was interrupted while running 20261027110000_index\.sql");
         assert_eq!(p.history_push().await, 0, "{}", p.peek());
         assert_has!(p.output(), r"\+ 20261027110000_index\.sql +recorded");
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
@@ -2727,7 +2727,7 @@ async fn a_lone_statement_cut_off_with_no_fingerprint_to_compare(mut p: P) {
     }
     // Run again, it fails where it landed, and says how to find out.
     assert_eq!(p.migrate().await, 1);
-    assert_has!(p.output(), r"✗ 20261027110000_index\.sql  failed\n[\s\S]*A run before this one was cut off here, so its change may be in place\.\n  See whether it is:\n    reylo migrate deploy --dry-run\n  Record it if it is, running nothing:\n    reylo migrate history push");
+    assert_has!(p.output(), r"✗ 20261027110000_index\.sql  failed\n[\s\S]*An earlier deploy was interrupted here, so this migration may already be applied\.\n  Check whether it was applied:\n    reylo migrate deploy --dry-run\n  If it was, record it without running it:\n    reylo migrate history push");
     assert_eq!(p.dry_run().await, 1);
     assert_has!(p.output(), r"20261027110000_index\.sql makes exactly this change[^\n]*\n    reylo migrate history push");
     assert_eq!(p.history_push().await, 0, "{}", p.peek());
@@ -2752,12 +2752,12 @@ async fn a_mysql_truncate_cut_off_is_never_run_again_by_itself() {
     p.exec("insert into t values (10), (11)").await;
     p.output();
     assert_eq!(p.migrate().await, 1);
-    assert_has!(p.output(), r"✗ A deploy was cut off while it ran 20261027110000_empty\.sql");
+    assert_has!(p.output(), r"✗ A deploy was interrupted while running 20261027110000_empty\.sql");
     assert_eq!(p.rows("select id from t").await.len(), 2, "nothing ran");
     assert_eq!(p.dry_run().await, 1);
-    assert_has!(p.output(), r"A deploy was cut off while it ran 20261027110000_empty\.sql");
+    assert_has!(p.output(), r"A deploy was interrupted while running 20261027110000_empty\.sql");
     assert_eq!(p.status().await, 1);
-    assert_has!(p.output(), r"20261027110000_empty\.sql +cut off before it finished\n +See how to settle it:\n +reylo migrate deploy --dry-run");
+    assert_has!(p.output(), r"20261027110000_empty\.sql +interrupted before it finished\n +See how to settle it:\n +reylo migrate deploy --dry-run");
     assert_eq!(p.history_push().await, 0, "{}", p.peek());
     assert_has!(p.output(), r"\+ 20261027110000_empty\.sql +recorded: [^\n]*may not have run here");
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
@@ -2776,10 +2776,10 @@ async fn a_mysql_cut_off_run_whose_file_was_edited_gives_its_text_back() {
     p.exec("insert into __reylo_migrations (name, `sql`, applied_at) values ('20261027110000_empty.sql', 'truncate table t;', null)").await;
     p.output();
     assert_eq!(p.migrate().await, 1);
-    assert_has!(p.output(), r"No file reads as it did when it started\. Write this back to \S*20261027110000_empty\.sql first:\n    truncate table t;");
+    assert_has!(p.output(), r"Its file changed or is missing\. Restore this SQL to \S*20261027110000_empty\.sql first:\n    truncate table t;");
     // History push keeps the row, the only record that the truncate may have run.
     assert_eq!(p.history_push().await, 1);
-    assert_has!(p.output(), r"No file reads as it did when it started");
+    assert_has!(p.output(), r"Its file changed or is missing");
     assert_eq!(p.rows("select name from __reylo_migrations where applied_at is null").await.len(), 1);
 }
 
@@ -2796,7 +2796,7 @@ async fn a_mysql_cut_off_run_the_lock_doesnt_list_is_kept() {
     p.exec("insert into __reylo_migrations (name, `sql`, applied_at) values ('20261027110000_empty.sql', 'truncate table t;', null)").await;
     p.output();
     assert_eq!(p.history_push().await, 1);
-    assert_has!(p.output(), r"✗ The lock doesn't list 20261027110000_empty\.sql, which a deploy cut off here started");
+    assert_has!(p.output(), r"✗ An interrupted deploy started 20261027110000_empty\.sql, which the lock doesn't list");
     assert_eq!(p.rows("select name from __reylo_migrations where applied_at is null").await.len(), 1);
 }
 
@@ -2814,7 +2814,7 @@ async fn a_mysql_cut_off_run_reading_as_a_migration_already_run_is_kept() {
     p.exec("insert into __reylo_migrations (name, `sql`, applied_at) values ('20261027110000_empty.sql', 'truncate table t;', null)").await;
     p.output();
     assert_eq!(p.history_push().await, 1);
-    assert_has!(p.output(), r"No file reads as it did when it started");
+    assert_has!(p.output(), r"Its file changed or is missing");
     assert_eq!(p.rows("select name from __reylo_migrations where applied_at is null").await.len(), 1);
     assert_eq!(p.migrate().await, 1);
 }
@@ -2831,7 +2831,7 @@ async fn a_mysql_cut_off_run_matching_two_renamed_files_is_kept() {
     p.exec("insert into __reylo_migrations (name, `sql`, applied_at) values ('20261027110000_empty.sql', 'truncate table t;', null)").await;
     p.output();
     assert_eq!(p.migrate().await, 1);
-    assert_has!(p.output(), r"No file reads as it did when it started\. Write this back to \S*20261027110000_empty\.sql first:");
+    assert_has!(p.output(), r"Its file changed or is missing\. Restore this SQL to \S*20261027110000_empty\.sql first:");
     assert_eq!(p.history_push().await, 1);
     assert_eq!(p.history().await, ["20261027100000_t.sql"]);
 }
@@ -2872,15 +2872,15 @@ async fn a_mysql_run_another_session_holds_is_not_called_cut_off() {
     p.output();
     assert_eq!(p.status().await, 1);
     let out = p.output();
-    assert_has!(&out, r"20261027110000_empty\.sql +started, while another run holds this database");
+    assert_has!(&out, r"20261027110000_empty\.sql +started \(another run is active\)");
     assert!(!out.contains("reylo run"), "{out}");
     assert_eq!(p.dry_run().await, 1);
     let out = p.output();
-    assert_has!(&out, r"✗ Another run of reylo migrate holds this database\n  It may be a deploy running 20261027110000_empty\.sql now");
+    assert_has!(&out, r"✗ Another reylo migrate run is using this database\n  It may be applying 20261027110000_empty\.sql now");
     assert!(!out.contains("reylo run"), "{out}");
     held.close().await;
     assert_eq!(p.dry_run().await, 1);
-    assert_has!(p.output(), r"✗ A deploy was cut off while it ran 20261027110000_empty\.sql");
+    assert_has!(p.output(), r"✗ A deploy was interrupted while running 20261027110000_empty\.sql");
 }
 
 async fn a_shadow_left_by_a_killed_run_is_swept(mut p: P) {
@@ -2982,11 +2982,11 @@ async fn cached_and_uncached_checks_print_the_same_lines(mut p: P) {
     p.file("20261027130000_nick.sql", &format!("alter table users add column nick {text};"));
     let (code, out) = p.check_every_way().await;
     assert_eq!(code, 1);
-    assert_has!(out, r"The migrations make what \S*schema\.sql doesn't declare[\s\S]*nick");
+    assert_has!(out, r"The migrations are ahead of \S*schema\.sql[\s\S]*nick");
     p.file("20261027130000_nick.sql", &format!("alter table nobody add column nick {text};"));
     let (code, out) = p.check_every_way().await;
     assert_eq!(code, 1);
-    assert_has!(out, r"fails at 20261027130000_nick\.sql");
+    assert_has!(out, r"Migration 20261027130000_nick\.sql fails when");
     std::fs::remove_file(p.dir.join("migrations").join("20261027130000_nick.sql")).unwrap();
     // A new migration, which the replay runs in its place.
     p.file("20261027140000_posts.sql", &format!("create table posts (id {int});"));
@@ -3153,7 +3153,7 @@ async fn db_push_rewinds_what_no_longer_agrees(mut p: P) {
     p.output();
     assert_eq!(p.dev().await, 1, "{}", p.peek());
     let out = p.output();
-    assert_has!(&out, r"If another tool made it, leave it out in \.reylo\.yaml under migrate\.exclude:\n    https://reylo\.dev/docs/configuration#migrateexclude\n  To rebuild this database");
+    assert_has!(&out, r"If another tool made it, exclude it under migrate\.exclude in \.reylo\.yaml:\n    https://reylo\.dev/docs/configuration#migrateexclude\n  To rebuild this database");
     p.exec(&undo_in(&out)).await;
     assert_eq!(p.dev_then_push().await, 0, "{}", p.peek());
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
@@ -3192,7 +3192,7 @@ async fn db_push_keeps_what_no_migration_makes_yet(mut p: P) {
     p.schema(&format!("{users} {notes} create table tags (id {int}, label {text});"));
     assert_eq!(p.dev_then_push().await, 0, "{}", p.peek());
     let out = p.output();
-    assert_has!(&out, r"↺ Undid what no migration made, so that 20261027120000_tags\.sql runs on what the migrations make\n    ! Dropped tags\n");
+    assert_has!(&out, r"↺ Undid changes no migration made, before running 20261027120000_tags\.sql\n    ! Dropped tags\n");
     assert_has!(&out, r"✓ 20261027120000_tags\.sql +applied[\s\S]*This database matches \S*schema\.sql and its migrations");
     assert_eq!(p.history().await, ["20261027100000_users.sql", "20261027110000_notes.sql", "20261027120000_tags.sql"]);
     assert_eq!(p.rows("select * from notes").await.len(), 1);
@@ -3302,7 +3302,7 @@ async fn a_lock_conflict_is_resolved_by_apply_dev(mut p: P) {
     reylo_migrate::lock::write(&r.dir.join(reylo_migrate::lock::LOCK), &wrong).unwrap();
     r.output();
     assert_eq!(r.dev().await, 1);
-    assert_has!(r.output(), r"The lock was merged out of order at 20261027110000_theirs\.sql, which this database never ran\n  It came from another branch, and was locked right after 20261027100000_base\.sql");
+    assert_has!(r.output(), r"The lock was merged out of order at 20261027110000_theirs\.sql, which hasn't run here\n  It came from another branch and was locked right after 20261027100000_base\.sql");
     let main = P::new(p.d).await.unwrap();
     let mut m = P { url: main.url.clone(), ..P::sibling(&p) };
     m.strict = true;
@@ -3329,7 +3329,7 @@ async fn create_resolves_the_names_drop_gives(mut p: P) {
     let choices = reylo_migrate::Choices { drop: vec!["nick".into()], rename: vec![], ..Default::default() };
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "tidy", &choices, log).await).await, 1);
     let out = p.output();
-    assert_has!(&out, r"The --drop flag names nick, which this migration doesn't drop\n  A column is named with its table: users\.nick\.");
+    assert_has!(&out, r"Invalid --drop nick: this migration doesn't drop it\n  Name a column with its table: users\.nick\.");
     // What the suggestion runs keeps what was stated and holds.
     let choices = reylo_migrate::Choices { drop: vec!["users.nick".into()], rename: vec![], ..Default::default() };
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "tidy", &choices, log).await).await, 1);
@@ -3369,7 +3369,7 @@ async fn create_lists_every_rename_it_assumes(mut p: P) {
     let out = p.output();
     assert_has!(&out, r"\n  ~ column posts\.title → heading(?:\n|$)");
     assert_has!(&out, r"\n  ~ column users\.bio → about(?:\n|$)");
-    assert_has!(&out, r"  ! Written as renames, keeping their rows\n    Where any aren't renames, delete the file, then:\n      reylo migrate new [a-z_]+ --drop posts\.title,users\.bio");
+    assert_has!(&out, r"  ! Written as renames, keeping their rows\n    Where any aren't renames, delete the file and run:\n      reylo migrate new [a-z_]+ --drop posts\.title,users\.bio");
 }
 
 /// What a suggested `reylo migrate new` line states.
@@ -3421,7 +3421,7 @@ async fn create_settles_every_guess_with_one_command(mut p: P) {
     p.schema(&format!("create table users (id {id}, handle {long}); create table invoices (id {id}, a {text}, b {text}, c {text}, total {int}); create table posts (id {id});"));
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "tidy", &Default::default(), log).await).await, 1);
     let out = p.output();
-    assert_has!(&out, r"✗ This migration can't tell renames from new tables and columns\n    - table orders\n    \+ table invoices\n    - column orders\.legacy [^\n]+\n    \+ column invoices\.total [^\n]+\n    - column users\.nick [^\n]+\n    \+ column users\.handle [^\n]+\n  It also drops the columns posts\.old_a and posts\.old_b, with their data\.\n  For each, rename it to keep its rows, or drop it and add the new one:\n    --rename orders=invoices --drop invoices\.legacy   or   --drop orders\n    --rename users\.nick=handle                        or   --drop users\.nick\n  Add the flags you picked to:\n    reylo migrate new tidy --drop posts\.old_a,posts\.old_b\n");
+    assert_has!(&out, r"✗ This migration can't tell renames from new tables and columns\n    - table orders\n    \+ table invoices\n    - column orders\.legacy [^\n]+\n    \+ column invoices\.total [^\n]+\n    - column users\.nick [^\n]+\n    \+ column users\.handle [^\n]+\n  It also drops the columns posts\.old_a and posts\.old_b and their data\.\n  For each, rename it to keep its rows, or drop it and add the new one:\n    --rename orders=invoices --drop invoices\.legacy   or   --drop orders\n    --rename users\.nick=handle                        or   --drop users\.nick\n  Add the flags you picked to:\n    reylo migrate new tidy --drop posts\.old_a,posts\.old_b\n");
     let (keeps, drops) = (picked(&out, |_| true), picked(&out, |_| false));
     let made = |p: &P| p.files().into_iter().filter(|f| f.contains("_tidy")).collect::<Vec<_>>();
     // The second command, as printed, is one the next create takes.
@@ -3580,7 +3580,7 @@ async fn dev_says_schema_sql_is_ahead_once_a_changed_object_is_pushed(mut p: P) 
     p.output();
     p.schema(&declared("id, n"));
     assert_eq!(p.dev().await, 0, "{}", p.peek());
-    assert_has!(p.output(), r"! The migrations and \S*schema\.sql disagree\n  To write what \S*schema\.sql has to a migration file:\n    reylo migrate new <name>");
+    assert_has!(p.output(), r"! The migrations and \S*schema\.sql disagree\n  Write a migration to match \S*schema\.sql:\n    reylo migrate new <name>");
     assert_eq!(p.db_push().await, 0, "{}", p.peek());
     p.output();
     assert_eq!(p.dev().await, 0, "{}", p.peek());
@@ -3607,7 +3607,7 @@ async fn a_broken_draft_keeps_what_sync_made(mut p: P) {
     p.file("20261027110000_b.sql", "insert into nope values (1);");
     assert_eq!(p.dev().await, 1);
     let out = p.output();
-    assert_has!(&out, r"Replaying 20261027110000_b\.sql in a shadow database fails");
+    assert_has!(&out, r"Migration 20261027110000_b\.sql fails when the migrations run from scratch");
     assert!(!out.contains("Undid"), "{out}");
     assert_eq!(p.rows("select * from notes").await.len(), 1);
 }
@@ -3625,9 +3625,9 @@ async fn a_migrations_directory_that_isnt_there_is_refused(mut p: P) {
         o
     };
     assert_eq!(p.run(async |o, log| reylo_migrate::dev(&elsewhere(o), false, log).await).await, 1);
-    assert_has!(p.output(), r"There's no migrations directory at \S*reylo-typo/migrations\n  This database ran 1 migration from it");
+    assert_has!(p.output(), r"No migrations directory at \S*reylo-typo/migrations\n  This database ran 1 migration from it");
     assert_eq!(p.run(async |o, log| reylo_migrate::history_push(&elsewhere(o), log).await).await, 1);
-    assert_has!(p.output(), "There's no migrations directory at");
+    assert_has!(p.output(), "No migrations directory at");
     assert_eq!(p.rows("select * from a").await.len(), 1);
     assert_eq!(p.history().await, ["20261027100000_a.sql"]);
 }
@@ -3660,7 +3660,7 @@ async fn a_run_cut_off_goes_on_where_its_schema_is_unchanged(mut p: P) {
     assert_eq!(p.history().await, ["20261027100000_a.sql", "20261027110000_b.sql"]);
     // Nothing changed the schema since: the next run goes on, and stores the fingerprint.
     p.status().await;
-    assert_has!(p.output(), "Unchanged since a run was cut off after its last migration");
+    assert_has!(p.output(), "Unchanged since an interrupted run applied its last migration");
     p.file("20261027120000_c.sql", &format!("create table c (id {int});"));
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
     assert_has!(p.output(), "Applied 1 migration");
@@ -3671,7 +3671,7 @@ async fn a_run_cut_off_goes_on_where_its_schema_is_unchanged(mut p: P) {
     cut_off(&mut p, "20261027130000_d.sql", "20261027140000_e.sql").await;
     p.exec(&format!("create table stray (id {int})")).await;
     assert_eq!(p.migrate().await, 1);
-    assert_has!(p.output(), r"A run was cut off after 20261027130000_d\.sql applied");
+    assert_has!(p.output(), r"A run was interrupted after applying 20261027130000_d\.sql");
 }
 
 async fn a_rewind_that_fails_leaves_the_row_before_it_unverified(mut p: P) {
@@ -3694,12 +3694,12 @@ async fn a_rewind_that_fails_leaves_the_row_before_it_unverified(mut p: P) {
     p.exec(&format!("create table stray (id {int})")).await;
     p.output();
     assert_eq!(p.migrate().await, 1, "{}", p.peek());
-    assert_has!(p.output(), "cut off|changed outside");
+    assert_has!(p.output(), "interrupted|changed outside");
 }
 
 async fn init_on_an_empty_database_writes_an_empty_schema_and_lock(mut p: P) {
     assert_eq!(p.run(async |o, log| reylo_migrate::init(o, &[], log).await).await, 0, "{}", p.peek());
-    assert_has!(p.output(), r"✓ Started \S+ for an empty database\n  \S+\n  ├── schema\.sql +empty: declare your tables here");
+    assert_has!(p.output(), r"✓ Initialized \S+ for an empty database\n  \S+\n  ├── schema\.sql +empty: declare your tables here");
     assert!(p.files().is_empty(), "{:?}", p.files());
     assert_eq!(p.history().await, Vec::<String>::new());
     // Linear from the first migration: the lock is there, empty, and status passes.
@@ -3717,7 +3717,7 @@ async fn deploy_refuses_any_schema_with_no_history(mut p: P) {
     p.exec("create view v as select 1 as x").await;
     p.file("20261027100000_t.sql", &format!("create table t (id {});", p.t.int));
     assert_eq!(p.migrate().await, 1);
-    assert_has!(p.output(), "This database has a schema, and no migration history");
+    assert_has!(p.output(), "This database has a schema but no migration history");
 }
 
 async fn create_renames_a_table_keeping_its_rows(mut p: P) {
@@ -3731,7 +3731,7 @@ async fn create_renames_a_table_keeping_its_rows(mut p: P) {
     p.schema(&format!("create table accounts (id {id}, email {text}); create table posts (id {int}, user_id {int}, foreign key (user_id) references accounts (id));"));
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "accounts", &Default::default(), log).await).await, 0, "{}", p.peek());
     let out = p.output();
-    assert_has!(&out, r"✓ Wrote [^\n]+\n  ~ table users → accounts[^\n]*\n(?:  [-+~] [^\n]+\n)*\n  ! Written as a rename, keeping its rows\n    If they're different tables, delete the file, then:");
+    assert_has!(&out, r"✓ Wrote [^\n]+\n  ~ table users → accounts[^\n]*\n(?:  [-+~] [^\n]+\n)*\n  ! Written as a rename, keeping its rows\n    If they're different tables, delete the file and run:");
     assert!(!out.contains("column users.email") && !out.contains("column accounts.email"), "a column that only moves with its table isn't listed: {out}");
     let sql = sql_of(&p, "accounts");
     assert!(sql.contains("rename to accounts") && !sql.contains("drop table"), "{sql}");
@@ -3914,7 +3914,7 @@ async fn db_push_keeps_what_it_records_when_it_undoes_the_rest(mut p: P) {
     p.output();
     assert_eq!(p.dev_then_push().await, 0, "{}", p.peek());
     let out = p.output();
-    assert_has!(&out, r"↺ Undid what no migration made, so that 20261027120000_tags\.sql runs on what the migrations make\n    ! Dropped tags\n");
+    assert_has!(&out, r"↺ Undid changes no migration made, before running 20261027120000_tags\.sql\n    ! Dropped tags\n");
     assert_has!(&out, r"20261027110000_notes\.sql +recorded[\s\S]*✓ 20261027120000_tags\.sql +applied");
     assert_eq!(p.rows("select body from notes").await[0].text("body"), "kept");
     assert_eq!(p.history().await, ["20261027100000_users.sql", "20261027110000_notes.sql", "20261027120000_tags.sql"]);
@@ -3982,7 +3982,7 @@ async fn db_push_refuses_a_drop_until_drop_names_it(mut p: P) {
     p.schema(&format!("create table users (id {id}, name {text});"));
     assert_eq!(p.db_push().await, 1);
     let out = p.output();
-    assert_has!(&out, r"✗ This push drops the (table tags, and the column users\.bio|column users\.bio, and the table tags), with their data\n  To drop them:\n    reylo db push --drop (tags,users\.bio|users\.bio,tags)\n  To accept every destructive change:\n    reylo db push --force\n");
+    assert_has!(&out, r"✗ This push drops the (table tags, and the column users\.bio|column users\.bio, and the table tags), with their data\n  To drop them:\n    reylo db push --drop (tags,users\.bio|users\.bio,tags)\n  Accept all destructive changes:\n    reylo db push --force\n");
     assert_has!(&out, "Nothing was changed.");
     assert_eq!(p.rows("select * from tags").await.len(), 1);
     assert_eq!(p.rows("select bio from users").await[0].text("bio"), "hi");
@@ -3991,11 +3991,11 @@ async fn db_push_refuses_a_drop_until_drop_names_it(mut p: P) {
     assert_has!(p.output(), r"This push drops[\s\S]*reylo db push --watch --drop ");
     // One named: the other is still refused, and the fix keeps what was named.
     assert_eq!(p.db_push_with(&push(&["tags"], &[], false)).await, 1);
-    assert_has!(p.output(), r"✗ This push drops the column users\.bio and its data\n  To drop it:\n    reylo db push --drop tags,users\.bio\n  To accept every destructive change:\n    reylo db push --force\n");
+    assert_has!(p.output(), r"✗ This push drops the column users\.bio and its data\n  To drop it:\n    reylo db push --drop tags,users\.bio\n  Accept all destructive changes:\n    reylo db push --force\n");
     assert_eq!(p.rows("select * from tags").await.len(), 1);
     // A name that names nothing it drops is refused, as a typo would be.
     assert_eq!(p.db_push_with(&push(&["tags", "users.bi"], &[], false)).await, 1);
-    assert_has!(p.output(), r"The --drop flag names users\.bi, which this push doesn't drop");
+    assert_has!(p.output(), r"Invalid --drop users\.bi: this push doesn't drop it");
     // Both named: dropped, saying what they held.
     assert_eq!(p.db_push_with(&push(&["tags", "users.bio"], &[], false)).await, 0, "{}", p.peek());
     assert_has!(p.output(), r"Pushing \S*schema\.sql to [\s\S]*! Dropped [^\n]*tags \(1 row\)[\s\S]*✓ This database matches \S*schema\.sql");
@@ -4022,7 +4022,7 @@ async fn db_push_force_accepts_every_destructive_change(mut p: P) {
     assert_eq!(p.db_push().await, 1);
     let out = p.output();
     assert_has!(&out, r"✗ This push drops the column users\.bio and its data\n  To drop it:\n    reylo db push --drop users\.bio\n");
-    assert_has!(&out, &format!(r"✗ {why}[^\n]*\n  To accept that:\n    reylo db push --drop users\.stamp\n  To accept every destructive change:\n    reylo db push --force\n"));
+    assert_has!(&out, &format!(r"✗ {why}[^\n]*\n  Accept this change:\n    reylo db push --drop users\.stamp\n  Accept all destructive changes:\n    reylo db push --force\n"));
     assert_eq!(p.rows("select bio from users").await[0].text("bio"), "hi");
     // The narrowing alone, the drop named: still refused.
     assert_eq!(p.db_push_with(&push(&["users.bio"], &[], false)).await, 1);
@@ -4035,7 +4035,7 @@ async fn db_push_force_accepts_every_destructive_change(mut p: P) {
     // A name --drop gives that names nothing still stands with --force.
     p.schema(&format!("create table users (id {id});"));
     assert_eq!(p.db_push_with(&push(&["users.stam"], &[], true)).await, 1);
-    assert_has!(p.output(), r"The --drop flag names users\.stam, which this push doesn't drop");
+    assert_has!(p.output(), r"Invalid --drop users\.stam: this push doesn't drop it");
     assert!(p.try_rows("select stamp from users").await.is_ok());
 }
 
@@ -4049,7 +4049,7 @@ async fn db_push_takes_a_rename_it_is_told_of(mut p: P) {
     // Two text columns go and one comes: which, if any, was renamed is for the person to say.
     p.schema(&format!("create table users (id {id}, nickname {text});"));
     assert_eq!(p.db_push().await, 1);
-    assert_has!(p.output(), r"✗ This push drops the columns users\.legacy and users\.middle_name, with their data\n  To drop them:\n    reylo db push --drop users\.legacy,users\.middle_name\n  If any were renamed instead, as users\.nickname:\n    reylo db push \\\n      --rename users\.legacy=<new name> \\\n      --rename users\.middle_name=<new name>\n  To accept every destructive change:\n    reylo db push --force\n");
+    assert_has!(p.output(), r"✗ This push drops the columns users\.legacy and users\.middle_name, with their data\n  To drop them:\n    reylo db push --drop users\.legacy,users\.middle_name\n  If any were renamed instead, as users\.nickname:\n    reylo db push \\\n      --rename users\.legacy=<new name> \\\n      --rename users\.middle_name=<new name>\n  Accept all destructive changes:\n    reylo db push --force\n");
     // A rename named alone leaves the other column's drop refused.
     assert_eq!(p.db_push_with(&push(&[], &[("users.middle_name", "nickname")], false)).await, 1);
     assert_has!(p.output(), r"✗ This push drops the column users\.legacy and its data\n  To drop it:\n    reylo db push \\\n      --drop users\.legacy \\\n      --rename users\.middle_name=nickname\n");
@@ -4097,7 +4097,7 @@ async fn deploy_builds_no_shadow_database_and_trusts_the_fingerprint(mut p: P) {
     p.exec(&format!("create table stray (id {int})")).await;
     assert_eq!(p.migrate().await, 1);
     let out = p.output();
-    assert_has!(&out, r"✗ This database was changed outside its migrations\n  \+ table stray[^\n]*\n      id [^\n]+\n  If a migration makes this change, record it here, running nothing:\n    reylo migrate history push\n  If none does, write one and run it in development, then record it here:\n    reylo migrate new <name>\n    reylo migrate dev\n    reylo migrate history push\n  To see which migrations it matches:\n    reylo migrate deploy --dry-run\n  If another tool made it, leave it out in \.reylo\.yaml under migrate\.exclude:\n    https://reylo\.dev/docs/configuration#migrateexclude\n\nNothing was changed\.");
+    assert_has!(&out, r"✗ This database was changed outside its migrations\n  \+ table stray[^\n]*\n      id [^\n]+\n  If a migration makes this change, record it here without running it:\n    reylo migrate history push\n  If none does, write one and run it in development, then record it here:\n    reylo migrate new <name>\n    reylo migrate dev\n    reylo migrate history push\n  See which migrations it matches:\n    reylo migrate deploy --dry-run\n  If another tool made it, exclude it under migrate\.exclude in \.reylo\.yaml:\n    https://reylo\.dev/docs/configuration#migrateexclude\n\nNothing was changed\.");
     p.schema(&format!("create table users (id {id}); create table tags (id {int});"));
     assert_eq!(p.dry_run().await, 1);
     assert_has!(p.output(), "This database was changed outside its migrations");
@@ -4116,7 +4116,7 @@ async fn deploy_goes_on_where_it_has_no_fingerprint_to_compare(mut p: P) {
     // fingerprint says nothing.
     p.exec("update __reylo_migrations set fingerprint = 'old:1:abc'").await;
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
-    assert_has!(p.output(), r"» This database can't be compared here with what its last migration left\n  To compare it with a dry run:\n    reylo migrate deploy --dry-run[\s\S]*Up to date");
+    assert_has!(p.output(), r"» Couldn't check whether this database still matches its migrations\n  To check with a dry run:\n    reylo migrate deploy --dry-run[\s\S]*Up to date");
     // It is stored again, so a change after that is seen.
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
     let out = p.output();
@@ -4129,7 +4129,7 @@ async fn deploy_goes_on_where_it_has_no_fingerprint_to_compare(mut p: P) {
     p.exec("update __reylo_migrations set fingerprint = null").await;
     p.file("20261027110000_tags.sql", &format!("create table tags (id {int});"));
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
-    assert_has!(p.output(), r"can't be compared here with what its last migration left[\s\S]*applied");
+    assert_has!(p.output(), r"Couldn't check whether this database still matches its migrations[\s\S]*applied");
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
     assert_has!(p.output(), r"^✓ Up to date$");
 }
@@ -4139,7 +4139,7 @@ async fn deploy_refuses_tables_with_no_history(mut p: P) {
     p.exec(&format!("create table legacy (id {int})")).await;
     p.file("20261027100000_users.sql", &format!("create table users (id {int});"));
     assert_eq!(p.migrate().await, 1);
-    assert_has!(p.output(), r"✗ This database has a schema, and no migration history\n  Where the migrations describe it, record them, running nothing:\n    reylo migrate history push\n  Where they don't, start the project's migrations from it:\n    reylo migrate init");
+    assert_has!(p.output(), r"✗ This database has a schema but no migration history\n  If the migrations make this schema, record them without running them:\n    reylo migrate history push\n  If they don't, start the migrations from this database:\n    reylo migrate init");
     assert_eq!(p.try_rows("select name from __reylo_migrations").await.map(|r| r.len()).unwrap_or(0), 0);
 }
 
@@ -4164,8 +4164,8 @@ async fn create_accepts_several_lossy_changes_with_one_command(mut p: P) {
     } else {
         ("", r"reylo migrate new narrow --drop events\.price,events\.starts")
     };
-    assert_has!(&out, &format!(r"✗ Column events\.price changes [^\n]+\n  To accept that:\n    --drop events\.price\n\n✗ Column events\.starts changes [^\n]+\n  To accept that:\n    --drop events\.starts\n{rewrites}  To accept every change:\n    {command}\n\nNothing was changed\."));
-    let command = out.lines().skip_while(|l| !l.contains("To accept every change")).skip(1).take_while(|l| l.starts_with("    ")).collect::<Vec<_>>().join("\n");
+    assert_has!(&out, &format!(r"✗ Column events\.price changes [^\n]+\n  Accept this change:\n    --drop events\.price\n\n✗ Column events\.starts changes [^\n]+\n  Accept this change:\n    --drop events\.starts\n{rewrites}  Accept all changes:\n    {command}\n\nNothing was changed\."));
+    let command = out.lines().skip_while(|l| !l.contains("Accept all changes")).skip(1).take_while(|l| l.starts_with("    ")).collect::<Vec<_>>().join("\n");
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "narrow", &choices_of(&command), log).await).await, 0, "{}", p.peek());
 }
 
@@ -4189,7 +4189,7 @@ async fn create_names_a_type_change_that_loses_values_in_drop(mut p: P) {
         Dialect::Mysql => (r"  It also rewrites users, copying every row while it blocks writes to it\.\n", r"reylo migrate new narrow \\\n      --drop users\.stamp \\\n      --blocking\n"),
         Dialect::Sqlite => ("", r"reylo migrate new narrow --drop users\.stamp\n"),
     };
-    assert_has!(&out, &format!(r"✗ {why}[^\n]*\n{rewrites}  To accept that:\n    {accept}"));
+    assert_has!(&out, &format!(r"✗ {why}[^\n]*\n{rewrites}  Accept this change:\n    {accept}"));
     assert!(p.files().iter().all(|f| !f.contains("_narrow")), "nothing is written");
     let choices = reylo_migrate::Choices { drop: vec!["users.stamp".into()], rename: vec![], blocking: p.d != Dialect::Sqlite, ..Default::default() };
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "narrow", &choices, log).await).await, 0, "{}", p.peek());
@@ -4333,7 +4333,7 @@ async fn db_push_watch_syncs_again_when_schema_sql_changes(mut p: P) {
     assert_eq!(p.run(async |o, log| reylo_migrate::db_push_watch(o, false, &Default::default(), Some(2), log).await).await, 0, "{}", p.peek());
     saver.join().unwrap();
     let out = p.output();
-    assert_has!(&out, r"Watching \S*schema\.sql and \S*migrations: each save pushes again");
+    assert_has!(&out, r"Watching \S*schema\.sql and \S*migrations \(pushes on save");
     assert_has!(&out, r"This database matches \S*schema\.sql and its migrations[\s\S]*\d\d:\d\d:\d\d[\s\S]*Pushing \S*schema\.sql to \S+\n  \+ alter table users add column bio");
     assert!(p.try_rows("select bio from users").await.is_ok());
     assert_eq!(p.run(async |o, log| reylo_migrate::db_push_watch(o, true, &Default::default(), Some(1), log).await).await, 1);
@@ -4444,7 +4444,7 @@ async fn the_drift_advice_in_a_locked_project_locks_the_migration_first(mut p: P
     p.output();
     p.schema(&format!("create table users (id {id}, n {int});"));
     assert_eq!(p.dry_run().await, 1);
-    assert_has!(p.output(), r"To keep it, add it to \S*schema\.sql and write its migration in development:\n    reylo migrate new <name>\n    reylo migrate dev\n  Then record it here, running nothing:\n    reylo migrate history push");
+    assert_has!(p.output(), r"To keep it, add it to \S*schema\.sql and write its migration in development:\n    reylo migrate new <name>\n    reylo migrate dev\n  Then record it here without running it:\n    reylo migrate history push");
 }
 
 async fn wipe_deletes_rows_and_keeps_the_schema(mut p: P) {
@@ -4457,7 +4457,7 @@ async fn wipe_deletes_rows_and_keeps_the_schema(mut p: P) {
     p.exec("insert into users (name) values ('a'), ('b'); insert into posts values (1, 1)").await;
     p.output();
     assert_eq!(p.run(async |o, log| reylo_migrate::db_wipe(o, false, log).await).await, 0, "{}", p.peek());
-    assert_has!(p.output(), r"Deleted every row of 2 tables on \S+[^\n]*\n» The schema and the history stay");
+    assert_has!(p.output(), r"Deleted every row of 2 tables on \S+[^\n]*\n» The schema and migration history stay");
     assert!(p.rows("select * from users").await.is_empty() && p.rows("select * from posts").await.is_empty());
     assert_eq!(p.history().await, ["20261027100000_users.sql", "20261027110000_posts.sql"]);
     // Identities start again.
@@ -4490,7 +4490,7 @@ async fn create_states_what_it_drops_and_renames(mut p: P) {
     // Dropping one leaves the other alone with its definition: renamed, keeping its rows.
     let choices = create(&["users.legacy"], &[]);
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "tidy", &choices, log).await).await, 0, "{}", p.peek());
-    assert_has!(p.output(), r"  ~ column users\.middle_name → nickname[^\n]*\n(?:  [-+~] [^\n]+\n)*\n(?:  ! [^\n]+\n)*  ! Written as a rename, keeping its rows\n    If they're different columns, delete the file, then:\n      reylo migrate new tidy --drop users\.legacy,users\.middle_name");
+    assert_has!(p.output(), r"  ~ column users\.middle_name → nickname[^\n]*\n(?:  [-+~] [^\n]+\n)*\n(?:  ! [^\n]+\n)*  ! Written as a rename, keeping its rows\n    If they're different columns, delete the file and run:\n      reylo migrate new tidy --drop users\.legacy,users\.middle_name");
     let sql = made(&p).iter().map(|f| std::fs::read_to_string(p.dir.join("migrations").join(f)).unwrap()).collect::<String>();
     assert!(sql.contains("rename column middle_name to nickname") && sql.contains("drop column legacy"), "{sql}");
     take_back(&p);
@@ -4504,7 +4504,7 @@ async fn create_states_what_it_drops_and_renames(mut p: P) {
     // A name --drop gives that the change does not drop is refused, as a typo would be.
     let choices = create(&["users.legacy", "users.middle_nam"], &[]);
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "tidy", &choices, log).await).await, 1);
-    assert_has!(p.output(), r"The --drop flag names users\.middle_nam, which this migration doesn't drop");
+    assert_has!(p.output(), r"Invalid --drop users\.middle_nam: this migration doesn't drop it");
     // A stated rename, with a type change, keeps the rows; the data moves by assignment.
     let narrow = if p.d == Dialect::Sqlite { "text" } else { "varchar(40)" };
     p.schema(&format!("create table users (id {id}, nickname {narrow});"));
@@ -4929,7 +4929,7 @@ fn a_project_with_pg_cron_replays_in_shadows() {
         e.file("20261126100000_runs.sql", &format!("create table runs (id {int}); select cron.schedule('nightly', '0 3 * * *', 'delete from runs');"));
         e.schema(&format!("create table runs (id {int});"));
         assert_eq!(e.dry_run().await, 0, "{}", e.peek());
-        assert_has!(e.output(), r"Tried the pending migration on a shadow database");
+        assert_has!(e.output(), r"Tested 1 pending migration:");
         forget(&e.url).await;
 
         // On another database of the server, pg_cron refuses the target, and so each shadow refuses it too.
@@ -5031,7 +5031,7 @@ async fn a_lock_a_newer_reylo_wrote_is_refused_and_kept() {
     std::fs::write(&lock, newer).unwrap();
     p.output();
     assert_eq!(p.migrate().await, 1);
-    assert_has!(p.output(), r"✗ A newer Reylo wrote \S*reylo\.lock[\s\S]*It is a lock of version 2, and Reylo \S+ reads version 1 and older\.[\s\S]*Upgrade Reylo to read it\.");
+    assert_has!(p.output(), r"✗ A newer Reylo wrote \S*reylo\.lock[\s\S]*Its format is version 2, and Reylo \S+ reads up to version 1\.[\s\S]*Upgrade Reylo to read it\.");
     assert_eq!(p.status().await, 1);
     assert_has!(p.output(), r"✗ A newer Reylo wrote");
     assert_eq!(p.dev().await, 1);
@@ -5082,7 +5082,7 @@ async fn a_commit_a_server_reads_past_a_version_comment_is_refused() {
     p.file("20261027110000_rows.sql", "insert into t values (1);\n/*!99999 SELECT */ COMMIT;\ninsert into t values (1);");
     p.output();
     assert_eq!(p.migrate().await, 1);
-    assert_has!(p.output(), r"✗ Migration 20261027110000_rows\.sql can't run atomically\n  It has its own commit");
+    assert_has!(p.output(), r"✗ Migration 20261027110000_rows\.sql can't run in a single transaction\n  It has its own commit");
     assert!(p.rows("select id from t").await.is_empty(), "none of it ran");
     assert_eq!(p.history().await, ["20261027100000_t.sql"]);
 }
@@ -5097,7 +5097,7 @@ async fn a_commit_after_a_skipped_comment_that_holds_a_line_comment_is_refused()
     p.file("20261027110000_rows.sql", "insert into t values (1);\nSELECT 1 /*!99999 # */; COMMIT;\ninsert into t values (1);");
     p.output();
     assert_eq!(p.migrate().await, 1);
-    assert_has!(p.output(), r"✗ Migration 20261027110000_rows\.sql can't run atomically\n  It has its own commit");
+    assert_has!(p.output(), r"✗ Migration 20261027110000_rows\.sql can't run in a single transaction\n  It has its own commit");
     assert!(p.rows("select id from t").await.is_empty(), "none of it ran");
     assert_eq!(p.history().await, ["20261027100000_t.sql"]);
 }
@@ -5196,7 +5196,7 @@ async fn a_changed_trigger_is_made_again_under_a_lock_on_its_table() {
     let out = ran.lines.join("\n");
     assert_eq!(ran.code, 1, "{out}");
     assert_has!(&out, r"Unknown column 'missing' in 'NEW'");
-    assert_has!(&out, r"MySQL commits each statement, so its first statements may be in place");
+    assert_has!(&out, r"MySQL commits each statement, so some may already be applied");
     let recorded = db.rows("select count(*) as n from __reylo_migrations where name = '20991231000000_bad_trigger.sql'").await.unwrap_or_else(|e| panic!("the session's tables are still locked: {e}"));
     assert_eq!(recorded[0].text("n"), "0");
     db.close().await;
@@ -5277,11 +5277,11 @@ async fn a_dry_run_checks_new_constraints_against_this_databases_rows() {
         p.output();
         assert_eq!(p.dry_run().await, 1, "{d:?}: {}", p.peek());
         let out = p.output();
-        assert_has!(&out, r"_plan\.sql\n(      ! [^\n]*\n)*      ✗ It fails on this database: 1 row breaks users_plan\n        List them:\n          select \* from [^\n]+\n");
+        assert_has!(&out, r"_plan\.sql\n(      ! [^\n]*\n)*      ✗ It fails on this database: 1 row breaks users_plan\n        List the rows:\n          select \* from [^\n]+\n");
         assert_has!(&out, r"_email\.sql\n(      ! [^\n]*\n)*      ✗ It fails on this database: 1 value repeats in users_email\n");
         assert_has!(&out, r"_team\.sql\n(      ! [^\n]*\n)*      ✗ It fails on this database: 1 row breaks users_team\n");
         assert_has!(&out, r"_email_not_null\.sql\n(      ! [^\n]*\n)*      ✗ It fails on this database: 1 row has nulls in users\.email\n");
-        assert_has!(&out, r"✗ The deploy would fail on rows this database holds\n");
+        assert_has!(&out, r"✗ The deploy would fail on rows in this database\n");
 
         // A backfill before them: the constraints meet the rows it leaves, which no read of this
         // database can say, so the dry run says it can't check them.
@@ -5290,7 +5290,7 @@ async fn a_dry_run_checks_new_constraints_against_this_databases_rows() {
         assert_eq!(p.dry_run().await, 0, "{d:?}: {}", p.peek());
         let out = p.output();
         assert!(!out.contains("✗"), "{d:?}: the backfill changes the rows first: {out}");
-        assert_has!(&out, r"_plan\.sql\n(      ! [^\n]*\n)*      ! It holds rows to users_plan, which can't be checked here: \d+_backfill\.sql changes those rows first; 1 row breaks it as they stand\n        List them:\n          select \* from [^\n]+\n");
+        assert_has!(&out, r"_plan\.sql\n(      ! [^\n]*\n)*      ! It holds rows to users_plan, which can't be checked here: \d+_backfill\.sql changes those rows first; 1 row breaks it as they stand\n        List the rows:\n          select \* from [^\n]+\n");
         assert_has!(&out, r"_email\.sql\n(      ! [^\n]*\n)*      ! It holds rows to users_email, which can't be checked here: \d+_backfill\.sql changes those rows first; 1 value repeats as they stand\n");
         assert_has!(&out, r"_team\.sql\n(      ! [^\n]*\n)*      ! It holds rows to users_team, which can't be checked here: \d+_backfill\.sql changes those rows first; 1 row breaks it as they stand\n");
         assert_has!(&out, r"_email_not_null\.sql\n(      ! [^\n]*\n)*      ! It holds rows to the NOT NULL on users\.email, which can't be checked here: \d+_backfill\.sql changes those rows first; 1 row has a null as they stand\n");
@@ -5321,7 +5321,7 @@ async fn a_dry_run_checks_constraints_a_data_change_before_them_cant_reach() {
         assert_eq!(p.dry_run().await, 1, "{d:?}: {}", p.peek());
         let out = p.output();
         assert_has!(&out, r"_plan_validate\.sql\n(      ! [^\n]*\n)*      ✗ It fails on this database: 1 row breaks t_plan\n");
-        assert_has!(&out, r"✗ The deploy would fail on rows this database holds\n");
+        assert_has!(&out, r"✗ The deploy would fail on rows in this database\n");
 
         // A change whose words don't say what it writes may reach the rows the check reads.
         p.file("20261027110000_fill_n.sql", "with s as (select 1 as x) update t set n = (select x from s) where n is null;");
@@ -5622,7 +5622,7 @@ async fn a_dry_run_reads_postgres_tables_by_schema_and_partition() {
     let out = p.output();
     assert_has!(&out, r"_reset_billing_logs\.sql\n(      ! [^\n]*\n)*      ! It drops the table billing\.logs and its 2 rows on this database\n");
     assert!(!out.contains("analytics.logs"), "{out}");
-    assert_has!(&out, r"_plan_free\.sql\n(      ! [^\n]*\n)*      ✗ It fails on this database: 1 row breaks users_plan_free\n        List them:\n          select \* from only users ");
+    assert_has!(&out, r"_plan_free\.sql\n(      ! [^\n]*\n)*      ✗ It fails on this database: 1 row breaks users_plan_free\n        List the rows:\n          select \* from only users ");
     assert!(!out.contains("nulls in m.v"), "the detached partition's rows aren't m's: {out}");
 }
 
@@ -5733,12 +5733,12 @@ async fn a_drop_that_names_a_column_and_a_partition_alike_is_refused() {
     p.output();
     let drop = reylo_migrate::Choices { drop: vec!["t.p1".into()], ..Default::default() };
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "both", &drop, log).await).await, 1);
-    assert_has!(p.output(), r"✗ The --drop flag names t\.p1, which is both the partition t\.p1 and the column t\.p1\n  Make one of the changes in schema\.sql and write its migration, then the other\.");
+    assert_has!(p.output(), r"✗ Ambiguous --drop t\.p1: matches both the partition t\.p1 and the column t\.p1\n  Make one change in schema\.sql, write its migration, then make the other\.");
     // Nor does the refusal of the drop offer a command that names them alike.
     let drop = reylo_migrate::Choices::default();
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "both", &drop, log).await).await, 1);
     let out = p.output();
-    assert_has!(&out, r"✗ This migration drops the partition t\.p1, and the column t\.p1, with their data\n  A partition and a column share the name t\.p1: make one of the changes in schema\.sql and write its migration, then the other\.");
+    assert_has!(&out, r"✗ This migration drops the partition t\.p1, and the column t\.p1, with their data\n  A partition and a column share the name t\.p1\. Make one change in schema\.sql, write its migration, then make the other\.");
     assert!(!out.contains("--drop t.p1"), "{out}");
     assert_eq!(p.rows("select count(*) as n from t").await[0].text("n"), "2");
 }
@@ -5763,7 +5763,7 @@ async fn a_mysql_change_that_copies_its_table_is_refused_until_blocking() {
         p.schema(&table(labels, n, parts));
         p.output();
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, name, &Default::default(), log).await).await, 1, "{name}: {}", p.peek());
-        assert_has!(p.output(), &format!(r"✗ This migration {what}\n[^✗]*Where the table is small enough to wait for:\n    reylo migrate new {name} --blocking"));
+        assert_has!(p.output(), &format!(r"✗ This migration {what}\n[^✗]*Allow blocking writes if the table is small:\n    reylo migrate new {name} --blocking"));
         assert!(p.files().iter().all(|f| !f.contains(name)), "{name}: nothing is written");
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, name, &blocking, log).await).await, 0, "{name}: {}", p.peek());
         assert_has!(p.output(), &format!("! It {what}"));
@@ -6543,8 +6543,8 @@ mod adversarial {
         p.schema("create table users (id integer primary key, label text); create table posts (id integer primary key, heading varchar(200)); create table events (id integer primary key, starts_at date);");
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "dates", &Default::default(), log).await).await, 1);
         let out = p.output();
-        assert_has!(&out, r"  To accept that:\n    reylo migrate new dates \\\n      --drop events\.starts_at \\\n      --blocking\n");
-        let command = out.lines().skip_while(|l| !l.contains("To accept that")).skip(1).take_while(|l| l.starts_with("    ")).collect::<Vec<_>>().join("\n");
+        assert_has!(&out, r"  Accept this change:\n    reylo migrate new dates \\\n      --drop events\.starts_at \\\n      --blocking\n");
+        let command = out.lines().skip_while(|l| !l.contains("Accept this change")).skip(1).take_while(|l| l.starts_with("    ")).collect::<Vec<_>>().join("\n");
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "dates", &choices_of(&command), log).await).await, 0, "{}", p.peek());
     }
 
@@ -6803,7 +6803,7 @@ mod adversarial {
         p.exec("create table t (id int primary key, n int); alter table t alter column n set default 2;").await;
         p.output();
         assert_eq!(p.history_push().await, 1);
-        assert_has!(p.output(), r"✗ No run of the migrations makes this database's schema\n[\s\S]*It has what they make without 20261027110000_b\.sql\. Run after 20261027120000_c\.sql, the migrations end differently, so it can't move there\.");
+        assert_has!(p.output(), r"✗ This database's schema matches no point in the migrations\n[\s\S]*It has what they make without 20261027110000_b\.sql\. Run after 20261027120000_c\.sql, the migrations end differently, so it can't move there\.");
         assert_eq!(p.locked(), [a, b, c, d, e]);
     }
 
@@ -6819,7 +6819,7 @@ mod adversarial {
         p.exec("create table t (id int primary key); create function f() returns int language sql immutable as $$ select 1 $$; insert into t values (1); alter table t add column v int default f();").await;
         p.output();
         assert_eq!(p.history_push().await, 1);
-        assert_has!(p.output(), r"✗ This database has what the migrations make without 20261027110000_f\.sql\n  It ran 20261027120000_v\.sql without it\. Migration 20261027120000_v\.sql changes data, which can run differently without it, so it can't move after it\.\n  Make the change 20261027110000_f\.sql makes here, then redo what 20261027120000_v\.sql wrote or built as it would after it, and record them all, running nothing:\n    reylo migrate history push --url <url>");
+        assert_has!(p.output(), r"✗ This database has every change the migrations make except 20261027110000_f\.sql's\n  It ran 20261027120000_v\.sql without it\. Migration 20261027120000_v\.sql changes data, which can run differently without it, so it can't move after it\.\n  Make 20261027110000_f\.sql's change here, redo what 20261027120000_v\.sql wrote or built as it would after it, then record them all without running them:\n    reylo migrate history push --url <url>");
         assert_eq!(p.locked(), [a, b, c]);
         p.exec("create or replace function f() returns int language sql immutable as $$ select 2 $$; update t set v = f();").await;
         assert_eq!(p.history_push().await, 0, "{}", p.peek());
@@ -6857,7 +6857,7 @@ mod adversarial {
         p.exec(&format!("{made} alter table items alter column n set default 0; create index items_expr on items (idx_key(id));")).await;
         p.output();
         assert_eq!(p.history_push().await, 1);
-        assert_has!(p.output(), r"✗ This database has what the migrations make without 20261027110000_key\.sql\n  It ran 20261027120000_index\.sql without it\. Migration 20261027120000_index\.sql changes data[^\n]*\n  Make the change 20261027110000_key\.sql makes here, then redo what 20261027120000_index\.sql wrote or built as it would after it");
+        assert_has!(p.output(), r"✗ This database has every change the migrations make except 20261027110000_key\.sql's\n  It ran 20261027120000_index\.sql without it\. Migration 20261027120000_index\.sql changes data[^\n]*\n  Make 20261027110000_key\.sql's change here, redo what 20261027120000_index\.sql wrote or built as it would after it");
         assert_eq!(p.locked(), [a, b, c]);
         // Following it: the change, the index built again, and all three recorded.
         p.exec("create or replace function idx_key(int) returns int language plpgsql immutable as $$ begin return $1 + 2; end $$; alter table items alter column n set not null; reindex index items_expr;").await;
@@ -6897,10 +6897,10 @@ mod adversarial {
         p.lock(&[a, c, d, b]);
         p.output();
         assert_eq!(p.history_push().await, 1);
-        assert_has!(p.output(), r"✗ No run of the migrations makes this database's schema");
+        assert_has!(p.output(), r"✗ This database's schema matches no point in the migrations");
         assert_eq!(p.locked(), [a, c, d, b]);
         assert_eq!(p.migrate().await, 1);
-        assert_has!(p.output(), r"✗ This database applied 20261027110000_b\.sql where \S*reylo\.lock lists 20261027120000_c\.sql\n  Every database runs the migrations in the lock's order, and this one ran them in another, without 20261027130000_d\.sql\.\n  On a development database, apply them in the lock's order:\n    reylo migrate dev\n  On any other, make the change 20261027130000_d\.sql makes there by hand, then record them all, running nothing:\n    reylo migrate history push --url <url>");
+        assert_has!(p.output(), r"✗ This database applied 20261027110000_b\.sql where \S*reylo\.lock lists 20261027120000_c\.sql\n  Every database must run the lock's order, and this one ran the migrations in another, without 20261027130000_d\.sql\.\n  On a development database, apply them in the lock's order:\n    reylo migrate dev\n  On any other, make the change 20261027130000_d\.sql makes by hand, then record them all without running them:\n    reylo migrate history push --url <url>");
         p.exec("create table d (id int primary key)").await;
         assert_eq!(p.history_push().await, 0, "{}", p.peek());
         assert_eq!(p.history().await, [a, c, d, b]);
@@ -6962,14 +6962,14 @@ mod adversarial {
             other => panic!("introspect: {:?}\n{}", other.map_err(|e| e.message), said.join("\n")),
         };
         assert_has!(text, "(?i)create table");
-        assert_has!(said.join("\n"), r"^» Printing (pg_dump's output|the database's own dump), not Reylo's own SQL\n  No shadow database can be made to check Reylo's own SQL for it: [\s\S]+shadow_url[\s\S]*$");
+        assert_has!(said.join("\n"), r"^» Using (pg_dump output|the database's dump) instead of Reylo's SQL\n  No shadow database can be made to check Reylo's own SQL for it: [\s\S]+shadow_url[\s\S]*$");
         // A shadow_url that answers nothing, and one whose role can't create a database either.
         let nowhere = if p.d == Dialect::Postgres { "postgres://postgres@127.0.0.1:1/none" } else { "mysql://root@127.0.0.1:1/none" };
         for shadow_url in [nowhere.to_string(), p.url.clone()] {
             let mut said = Vec::new();
             let result = reylo_migrate::db_introspect(&Options { shadow_url: Some(shadow_url.clone()), ..p.opts() }, &[], &mut |l: &str| said.push(l.to_string())).await;
             assert!(matches!(result, Ok(Err(1))), "{shadow_url}: {}", said.join("\n"));
-            assert_has!(said.join("\n"), r"^✗ No shadow database can be made on the server shadow_url names\n  [\s\S]+\n  Reylo's own SQL is checked on a shadow database before it's printed\.\n  Make sure that server is running and its role can create a database, or set shadow_url in \.reylo\.yaml to one that can\.\n\nNothing was changed\.$");
+            assert_has!(said.join("\n"), r"^✗ Reylo can't create a shadow database on shadow_url's server\n  [\s\S]+\n  Reylo checks its SQL on a shadow database before printing it\.\n  Check that the server is running and its role can create databases, or point shadow_url in \.reylo\.yaml at one that can\.\n\nNothing was changed\.$");
         }
         p.schema("create table users (id int primary key);");
         p.file("20261027100000_users.sql", "create table users (id int primary key);");
@@ -7030,11 +7030,11 @@ mod adversarial {
         reylo_migrate::db::set_pg_dump_dirs(None);
         let said = said.join("\n");
         assert!(matches!(result, Ok(Err(1))), "{said}");
-        assert_has!(said.clone(), r"^✗ Writing this schema as SQL needs pg_dump (\d+) or newer\n  No shadow database can be made to check Reylo's own SQL for it: ");
+        assert_has!(said.clone(), r"^✗ Exporting this schema requires pg_dump (\d+) or newer\n  No shadow database can be made to check Reylo's own SQL for it: ");
         #[cfg(unix)]
-        assert_has!(said.clone(), r"\n  The pg_dump at \S+/old-bin/pg_dump is version 9, which can't read Postgres \d+\n");
-        assert_has!(said.clone(), r"\n  Reylo looks for it in PGBIN, then where Postgres installs it, then on PATH\.\n");
-        assert_has!(said, r"\n  Install pg_dump \d+, then run it again:\n    \S[^\n]*\n\nNothing was changed\.$");
+        assert_has!(said.clone(), r"\n  The pg_dump at \S+/old-bin/pg_dump is version 9, too old for Postgres \d+\.\n");
+        assert_has!(said.clone(), r"\n  Reylo looks in PGBIN, then Postgres's install directories, then PATH\.\n");
+        assert_has!(said, r"\n  Install pg_dump \d+ and try again:\n    \S[^\n]*\n\nNothing was changed\.$");
     }
 
     /// A view in `public` on a table in another schema, which has a key to `public`: init reads every
@@ -7045,7 +7045,7 @@ mod adversarial {
         p.exec("create schema billing; create table customers (id serial primary key, name text not null); create table billing.invoices (id serial primary key, customer_id int references customers (id), total numeric(10,2)); create view unpaid as select c.name, i.total from customers c join billing.invoices i on i.customer_id = c.id").await;
         for (named, other) in [("public", "billing"), ("billing", "public")] {
             assert_eq!(p.run(async |o, log| reylo_migrate::init(o, &[named.to_string()], log).await).await, 1, "{}", p.peek());
-            assert_has!(p.output(), &format!(r"^✗ This database's schema is in {other} too, which --schema leaves out\n[\s\S]*\n  Name every schema it's in:\n    reylo migrate init --schema {named} --schema {other}\n\nNothing was changed\.$"));
+            assert_has!(p.output(), &format!(r"^✗ This database also has objects in {other}, excluded by --schema\n[\s\S]*\n  Include all schemas:\n    reylo migrate init --schema {named} --schema {other}\n\nNothing was changed\.$"));
             assert!(!p.dir.join("schema.sql").exists() && p.files().is_empty(), "init wrote files");
         }
         // A refusal leaves what was there, a link that leads nowhere included.
@@ -7062,7 +7062,7 @@ mod adversarial {
             Ok(Ok(text)) => text,
             other => panic!("introspect: {:?}\n{}", other.map_err(|e| e.message), said.join("\n")),
         };
-        assert_eq!(said.join("\n"), "» Reading billing too, which public refers to");
+        assert_eq!(said.join("\n"), "» Also reading billing, referenced by public");
         assert_has!(text.clone(), r"create table billing\.invoices \(");
         assert_eq!(p.run(async |o, log| reylo_migrate::init(o, &[], log).await).await, 0, "{}", p.peek());
         assert_eq!(std::fs::read_to_string(p.dir.join("schema.sql")).unwrap(), text);
@@ -7231,7 +7231,7 @@ mod adversarial {
         p.exec("create extension citext with schema extensions; alter table extensions.t add column c extensions.citext").await;
         p.output();
         assert_ne!(p.run(async |o, log| reylo_migrate::create(o, "c", &Default::default(), log).await).await, 0, "{}", p.peek());
-        assert_has!(p.output(), r#"Replaying 20261122100001_rename\.sql in a shadow database fails\n  schema "extensions" already exists"#);
+        assert_has!(p.output(), r#"Migration 20261122100001_rename\.sql fails when the migrations run from scratch\n  schema "extensions" already exists"#);
         assert!(!p.files().iter().any(|f| f.ends_with("_c.sql")), "{:?}", p.files());
     }
 
@@ -7281,7 +7281,7 @@ mod adversarial {
         let result = reylo_migrate::db_introspect(&p.opts(), &public, &mut |l: &str| said.push(l.to_string())).await;
         reylo_migrate::db::set_pg_dump_dirs(None);
         assert!(matches!(result, Ok(Err(1))), "{}", said.join("\n"));
-        assert_has!(said.join("\n"), r"^✗ Writing this schema as SQL needs pg_dump \d+ or newer\n  Reylo's own SQL makes every schema, and --schema leaves out empty and scratch\n");
+        assert_has!(said.join("\n"), r"^✗ Exporting this schema requires pg_dump \d+ or newer\n  Reylo's own SQL makes every schema, and --schema leaves out empty and scratch\n");
         let mut said = Vec::new();
         let text = match reylo_migrate::db_introspect(&p.opts(), &public, &mut |l: &str| said.push(l.to_string())).await {
             Ok(Ok(text)) => text,
@@ -7346,7 +7346,7 @@ mod adversarial {
         let code = reylo_migrate::init(&opts, &[], &mut |l: &str| out.push(l.to_string())).await.unwrap_or_else(|e| panic!("init: {e}"));
         let said = out.join("\n");
         assert_eq!(code, 1, "{said}");
-        assert_has!(said.clone(), r"Replaying init\.sql in a shadow database fails");
+        assert_has!(said.clone(), r"Migration init\.sql fails when the migrations run from scratch");
         assert_has!(said.clone(), r"Nothing was changed\.$");
         assert!(!said.contains("Started"), "{said}");
         assert!(!home.exists(), "init left {}:\n{said}", home.display());
@@ -7476,9 +7476,9 @@ mod adversarial {
         let code = reylo_migrate::init(&opts, &[], &mut |l: &str| out.push(l.to_string())).await.unwrap_or_else(|e| panic!("init: {e}"));
         let said = out.join("\n");
         assert_eq!(code, 1, "{said}");
-        let title = format!(r"(?m)^✗ {} owns tables here that madv_app can't act as: customers, orders$", regex::escape(&superuser));
+        let title = format!(r"(?m)^✗ Role {}, which madv_app can't act as, owns tables: customers, orders$", regex::escape(&superuser));
         assert_has!(said.clone(), &title);
-        assert_has!(said.clone(), &format!(r"(?m)^  Make madv_app their owner, connected as {}, then start again:$", regex::escape(&superuser)));
+        assert_has!(said.clone(), &format!(r"(?m)^  Make madv_app their owner while connected as {}, then try again:$", regex::escape(&superuser)));
         assert_has!(said.clone(), r"Nothing was changed\.$");
         assert!(!p.dir.join("schema.sql").exists(), "init left schema.sql:\n{said}");
         assert!(!p.dir.join(reylo_migrate::lock::LOCK).exists(), "init left the lock");
@@ -7764,7 +7764,7 @@ mod adversarial {
         p.schema(&format!("{MOOD}drop cast (mood as text);\ncreate function mood_z(mood) returns text language sql immutable as $$ select 'z'::text $$;\ncreate cast (mood as text) with function mood_z(mood);\n"));
         p.output();
         assert_eq!(p.db_push().await, 1, "{}", p.peek());
-        assert_has!(p.output(), r"✗ Reylo can't make the index \S*moods_m again\n.*It converts \S*mood to text by \S*mood_text\(\S*mood\), which the cast between them has replaced with \S*mood_z\(\S*mood\), so made again it would convert another way\.");
+        assert_has!(p.output(), r"✗ Reylo can't recreate the index \S*moods_m\n.*It converts \S*mood to text by \S*mood_text\(\S*mood\), which the cast between them has replaced with \S*mood_z\(\S*mood\), so made again it would convert another way\.");
     }
 
     pub async fn a_cast_replaced_under_an_index_leaves_the_index_alone(mut p: P) {
@@ -7796,7 +7796,7 @@ mod adversarial {
         p.schema(&format!("{MOOD}create table tagged (id int primary key, m mood not null, label text generated always as (m::text) stored);\ndrop cast (mood as text);\ncreate function mood_z(mood) returns text language sql immutable as $$ select 'z'::text $$;\ncreate cast (mood as text) with function mood_z(mood);\n"));
         p.output();
         assert_eq!(p.db_push().await, 1, "{}", p.peek());
-        assert_has!(p.output(), r"✗ Reylo can't make the column \S*tagged\.label again\n");
+        assert_has!(p.output(), r"✗ Reylo can't recreate the column \S*tagged\.label\n");
         assert!(p.rows("select 1 from pg_class where relname = 'tagged'").await.is_empty());
     }
 
@@ -7821,8 +7821,8 @@ mod adversarial {
         p.output();
         assert_eq!(p.db_push().await, 1, "{}", p.peek());
         let out = p.output();
-        assert_has!(out.clone(), r"✗ Reylo can't make the view \S*mood_texts again\n");
-        assert_has!(out, r"✗ Reylo can't make the function \S*labelled\(text\) again\n");
+        assert_has!(out.clone(), r"✗ Reylo can't recreate the view \S*mood_texts\n");
+        assert_has!(out, r"✗ Reylo can't recreate the function \S*labelled\(text\)\n");
     }
 
     pub async fn a_cast_whose_function_converts_by_another_cast_is_made_after_it(mut p: P) {
@@ -7837,7 +7837,7 @@ mod adversarial {
         p.schema(&format!("{MOOD}{}drop cast (mood as text);\ncreate function mood_z(mood) returns text language sql immutable as $$ select 'z'::text $$;\ncreate cast (mood as text) with function mood_z(mood);\n", table.replace("label text default", "label text collate \"C\" default")));
         p.output();
         assert_eq!(p.db_push().await, 1, "{}", p.peek());
-        assert_has!(p.output(), r"✗ Reylo can't make the column \S*orders\.label again\n");
+        assert_has!(p.output(), r"✗ Reylo can't recreate the column \S*orders\.label\n");
     }
 
     pub async fn a_view_converting_by_a_function_two_casts_share_is_made(mut p: P) {
@@ -7871,7 +7871,7 @@ mod adversarial {
         p.file("20261027100000_t.sql", "create table t (id int);");
         p.file("20261027110000_role.sql", &format!("create role {role};"));
         assert_eq!(p.dry_run().await, 1);
-        assert_has!(p.output(), &format!(r"can't be replayed in a shadow database\n    create role {role}\n  It changes a role, which belongs to the server\.\n  Run it outside the migrations"));
+        assert_has!(p.output(), &format!(r"holds a statement Reylo can't check\n    create role {role}\n  It changes a role, which belongs to the server\.\n  Run it outside the migrations"));
         assert!(p.rows(&format!("select 1 from pg_roles where rolname = '{role}'")).await.is_empty(), "no shadow created the role on the server");
     }
 
@@ -7883,7 +7883,7 @@ mod adversarial {
         p.file("20261027100000_t.sql", "create table t (id int);");
         p.file("20261027110000_roles.sql", &format!("grant {reader}\n  to {writer};"));
         // The whole statement, why, and what to do instead.
-        let refused = format!(r"✗ Migration 20261027110000_roles\.sql can't be replayed in a shadow database\n    grant {reader} to {writer}\n  It grants or revokes a role, which belongs to the server\.\n  Run it outside the migrations, with the server's setup\. Reylo doesn't check inside a do block, but every shadow runs one on its server");
+        let refused = format!(r"✗ Migration 20261027110000_roles\.sql holds a statement Reylo can't check\n    grant {reader} to {writer}\n  It grants or revokes a role, which belongs to the server\.\n  Run it outside the migrations, with the server's setup\. Reylo doesn't check inside a do block, but every shadow runs one on its server");
         assert_eq!(p.dry_run().await, 1);
         assert_has!(p.output(), &refused);
         // A deploy refuses what its dry run does: once it ran, every command that replays would.
@@ -7909,7 +7909,7 @@ mod adversarial {
         p.linear();
         p.file("20261027100000_t.sql", "create table t (id int);");
         p.schema(&format!("create table t (id int);\ncreate role {role};"));
-        let refused = format!(r"✗ \S*schema\.sql can't be replayed in a shadow database\n    create role {role}\n  It changes a role, which belongs to the server\.\n  Run it outside the migrations");
+        let refused = format!(r"✗ \S*schema\.sql holds a statement Reylo can't check\n    create role {role}\n  It changes a role, which belongs to the server\.\n  Run it outside the migrations");
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "add_role", &Default::default(), log).await).await, 1);
         assert_has!(p.output(), &refused);
         assert_eq!(p.files(), ["20261027100000_t.sql"], "no migration was written");
@@ -7928,7 +7928,7 @@ mod adversarial {
         p.schema("create table t (id int);");
         p.file("20261027110000_role.sql", &format!("create role {role};"));
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "more", &Default::default(), log).await).await, 1);
-        assert_has!(p.output(), &format!(r"✗ Migration 20261027110000_role\.sql can't be replayed in a shadow database\n    create role {role}\n"));
+        assert_has!(p.output(), &format!(r"✗ Migration 20261027110000_role\.sql holds a statement Reylo can't check\n    create role {role}\n"));
         assert!(p.rows(&format!("select 1 from pg_roles where rolname = '{role}'")).await.is_empty(), "no shadow created the role on the server");
     }
 
@@ -7941,7 +7941,7 @@ mod adversarial {
         p.schema("create table t (id int);");
         p.file("20261027100000_t.sql", "create table t (id int);");
         p.exec(&format!("create table t (id int); create table __reylo_migrations (name text primary key, sql text not null, applied_at timestamptz); insert into __reylo_migrations values ('20261027100000_t.sql', 'create table t (id int); create role {role};', now())")).await;
-        let refused = format!(r"✗ Migration 20261027100000_t\.sql, as this database ran it, can't be replayed in a shadow database\n    create role {role}\n  It changes a role, which belongs to the server\.");
+        let refused = format!(r"✗ Migration 20261027100000_t\.sql, as this database ran it, holds a statement Reylo can't check\n    create role {role}\n  It changes a role, which belongs to the server\.");
         assert_eq!(p.run(async |o, log| reylo_migrate::history_pull(o, log).await).await, 1);
         assert_has!(p.output(), &refused);
         assert_eq!(p.dev().await, 1);
@@ -7980,7 +7980,7 @@ mod adversarial {
         p.output();
         assert_eq!(p.migrate().await, 1);
         let out = p.output();
-        assert_has!(&out, r"✗ The migration 20261027110000_drop\.sql failed\n  [^\n]*t_missing[^\n]*\n  It runs outside a transaction, so its change may be in place\.\n  See what is:\n    reylo migrate deploy --dry-run$");
+        assert_has!(&out, r"✗ The migration 20261027110000_drop\.sql failed\n  [^\n]*t_missing[^\n]*\n  It runs outside a transaction, so part of it may already be applied\.\n  See what was applied:\n    reylo migrate deploy --dry-run$");
         assert!(!out.contains("rolled back"), "{out}");
     }
 
@@ -8263,15 +8263,15 @@ mod adversarial {
         p.file("20261027100000_t.sql", "create table t (id int primary key);");
         p.schema(&format!("create table t (id int primary key);\ncreate user '{user}'@'%';"));
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "add_user", &Default::default(), log).await).await, 1);
-        assert_has!(p.output(), r"✗ \S*schema\.sql can't be replayed in a shadow database\n    create user '…'@'…'\n");
+        assert_has!(p.output(), r"✗ \S*schema\.sql holds a statement Reylo can't check\n    create user '…'@'…'\n");
         assert_eq!(p.dev().await, 1);
-        assert_has!(p.output(), r"✗ \S*schema\.sql can't be replayed in a shadow database");
+        assert_has!(p.output(), r"✗ \S*schema\.sql holds a statement Reylo can't check");
         assert!(p.rows(&format!("select 1 from mysql.user where user = '{user}'")).await.is_empty(), "no shadow created the account on the server");
         // A role's grant to an account that exists is the server's too.
         p.exec(&format!("create role '{role}'; create user '{user}'@'%'")).await;
         p.schema(&format!("create table t (id int primary key);\ngrant '{role}' to '{user}'@'%';"));
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "add_grant", &Default::default(), log).await).await, 1);
-        assert_has!(p.output(), r"✗ \S*schema\.sql can't be replayed in a shadow database\n    grant '…' to '…'@'…'\n  It grants or revokes a role, which belongs to the server\.");
+        assert_has!(p.output(), r"✗ \S*schema\.sql holds a statement Reylo can't check\n    grant '…' to '…'@'…'\n  It grants or revokes a role, which belongs to the server\.");
         assert_eq!(p.files(), ["20261027100000_t.sql"], "no migration was written");
         assert!(p.rows(&format!("select 1 from mysql.role_edges where from_user = '{role}' and to_user = '{user}'")).await.is_empty(), "nothing was granted");
         p.exec(&format!("drop user '{user}'@'%'; drop role '{role}'")).await;
@@ -8287,11 +8287,11 @@ mod adversarial {
         p.schema("create table t (id int primary key); grant select on t to 'madv_reader'@'%';");
         assert_eq!(p.db_push().await, 1);
         let out = p.output();
-        assert_has!(&out, r"✗ Can't plan the grants in schema\.sql");
+        assert_has!(&out, r"✗ Can't compare grants in schema\.sql");
         assert_has!(&out, r"grant select on mysql\.tables_priv to 'madv_noread'@'%';");
         // Nor does a migration written from it leave them out.
         assert_ne!(p.run(async |o, log| reylo_migrate::create(o, "t", &Default::default(), log).await).await, 0);
-        assert_has!(p.output(), r"Can't plan the grants in schema\.sql");
+        assert_has!(p.output(), r"Can't compare grants in schema\.sql");
         assert!(p.files().is_empty(), "a migration was written: {:?}", p.files());
     }
 
@@ -8418,9 +8418,9 @@ mod adversarial {
         // A value a migration adds and schema.sql doesn't declare is the migrations'.
         p.file("20261027100100_archived.sql", "alter type visibility add value 'archived';");
         assert_eq!(p.dev().await, 0, "{}", p.peek());
-        assert_has!(p.output(), r"The migrations make what \S*schema\.sql doesn't declare");
+        assert_has!(p.output(), r"The migrations are ahead of \S*schema\.sql");
         assert_eq!(p.dry_run().await, 1, "{}", p.peek());
-        assert_has!(p.output(), r"The migrations make what \S*schema\.sql doesn't declare");
+        assert_has!(p.output(), r"The migrations are ahead of \S*schema\.sql");
     }
 
     /// A comment a migration makes and schema.sql doesn't declare is the migrations', though this
@@ -8434,8 +8434,8 @@ mod adversarial {
         p.file("20261027100100_doc.sql", "comment on table t is 'the table';");
         assert_eq!(p.dev().await, 0, "{}", p.peek());
         let out = p.output();
-        assert_has!(&out, r"The migrations make what \S*schema\.sql doesn't declare");
-        assert!(!has(&out, "ahead"), "{out}");
+        assert_has!(&out, r"The migrations are ahead of \S*schema\.sql");
+        assert!(!has(&out, "The schema is ahead"), "{out}");
     }
 
     pub async fn a_comment_in_schema_sql_is_written(mut p: P) {
@@ -8562,7 +8562,7 @@ mod adversarial {
             create table fresh (id int primary key, m int check (m > 0));",
         );
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "add_score", &Default::default(), log).await).await, 0, "{}", p.peek());
-        assert_has!(p.output(), r"» Backfill existing rows before add constraint … not valid:");
+        assert_has!(p.output(), r"» Backfill existing rows before add constraint … not valid\.");
         let score_files = written(&p, "add_score");
         assert_eq!(score_files.len(), 2, "{score_files:?}");
         assert!(score_files[0].contains("add column score") && score_files[0].contains("add constraint users_score_pos check (score > 0) not valid"), "{}", score_files[0]);
@@ -8699,7 +8699,7 @@ mod adversarial {
         );
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "check_secrets", &Default::default(), log).await).await, 0, "{}", p.peek());
         let out = p.output();
-        assert_has!(&out, r"» Backfill existing rows before add constraint … not valid:");
+        assert_has!(&out, r"» Backfill existing rows before add constraint … not valid\.");
         let rls_files = written(&p, "check_secrets");
         assert_eq!(rls_files.len(), 2, "{rls_files:?}");
         assert!(!rls_files[0].contains("do $$"), "force RLS table should skip pre-check:\n{}", rls_files[0]);
@@ -8719,7 +8719,7 @@ mod adversarial {
         let no_strict = reylo_migrate::Choices { strict_checks: Some(false), ..Default::default() };
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "opt_out", &no_strict, log).await).await, 0, "{}", p.peek());
         let out = p.output();
-        assert_has!(&out, r"» Backfill existing rows before add constraint … not valid:");
+        assert_has!(&out, r"» Backfill existing rows before add constraint … not valid\.");
         let opt_out = written(&p, "opt_out");
         assert_eq!(opt_out.len(), 2, "{opt_out:?}");
         assert!(!opt_out[0].contains("do $$") && opt_out[0].contains("add constraint events_note_nonempty check (note <> '') not valid"), "{}", opt_out[0]);
@@ -9259,7 +9259,7 @@ mod adversarial {
         p.output();
         p.schema("create table users (id int primary key, n bigint);");
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "widen", &Default::default(), log).await).await, 1);
-        assert_has!(p.output(), r"✗ This migration rewrites users, copying every row while it blocks reads and writes to it\n[^✗]*Where the table is small enough to wait for:\n    reylo migrate new widen --blocking");
+        assert_has!(p.output(), r"✗ This migration rewrites users, copying every row while it blocks reads and writes to it\n[^✗]*Allow blocking writes if the table is small:\n    reylo migrate new widen --blocking");
         assert!(p.files().iter().all(|f| !f.contains("_widen")), "nothing is written");
         let blocking = reylo_migrate::Choices { blocking: true, ..Default::default() };
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "widen", &blocking, log).await).await, 0, "{}", p.peek());
@@ -9396,7 +9396,7 @@ mod adversarial {
             let at = std::time::Instant::now();
             let waited = tokio::time::timeout(std::time::Duration::from_secs(10), reylo_migrate::deploy(&opts, &mut |_: &str| {})).await.expect("the deploy gave up at its timeout");
             let e = waited.expect_err("the lock was held");
-            assert!(e.to_string().contains(&format!("{setting} of 300ms")), "{e}");
+            assert!(e.to_string().contains(&format!("{setting} (300ms)")), "{e}");
             assert!(at.elapsed() < std::time::Duration::from_secs(2), "{setting}: {:?}", at.elapsed());
             p.exec(&format!("alter database {} reset {setting}", p.name)).await;
         }
@@ -9501,10 +9501,10 @@ mod adversarial {
         p.exec("delete from t where ctid = (select max(ctid) from t)").await;
         p.output();
         assert_eq!(p.dry_run().await, 0, "{}", p.peek());
-        assert_has!(p.output(), r"! A cut-off run of 20261027110000_unique\.sql left public\.t_x invalid\n  Drop it and run the migration again:\n    reylo migrate deploy");
+        assert_has!(p.output(), r"! An interrupted run of 20261027110000_unique\.sql left public\.t_x invalid\n  Drop it and run the migration again:\n    reylo migrate deploy");
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
         let out = p.output();
-        assert_has!(&out, r"Dropped public\.t_x, which 20261027110000_unique\.sql left invalid when it was cut off");
+        assert_has!(&out, r"Dropped index public\.t_x, left invalid by an interrupted run of 20261027110000_unique\.sql");
         assert_has!(&out, r"✓ 20261027110000_unique\.sql +applied");
         assert!(p.rows("select 1 from pg_index where not indisvalid").await.is_empty());
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
@@ -9789,7 +9789,7 @@ mod adversarial {
         db.close().await;
         p.output();
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
-        assert_has!(p.output(), r"Dropped public\.t_v, which 20261027110000_v\.sql left invalid[\s\S]*✓ 20261027110000_v\.sql +applied");
+        assert_has!(p.output(), r"Dropped index public\.t_v, left invalid by an interrupted run of 20261027110000_v\.sql[\s\S]*✓ 20261027110000_v\.sql +applied");
     }
 
     pub async fn table_guesses_name_their_schema(mut p: P) {
@@ -9867,7 +9867,7 @@ mod adversarial {
         assert_eq!(p.migrate().await, 1);
         let out = p.output();
         assert_has!(&out, r"✓ 20261027110000_proc\.sql +applied[\s\S]*✗ 20261027120000_call\.sql  failed\n");
-        assert!(!out.contains("nothing of it was applied"), "{out}");
+        assert!(!out.contains("nothing applied"), "{out}");
         assert_eq!(p.rows("select * from t2").await.len(), 0);
         // What it left isn't what the last migration that ran left.
         assert_eq!(p.migrate().await, 1);
@@ -10023,7 +10023,7 @@ create trigger kids_note after insert on kids begin update parents set name = na
         p.exec("create table t (id int)").await;
         p.file("20261027110000_row.sql", &format!("insert {}.t values (1);", p.name));
         assert_eq!(p.dry_run().await, 1);
-        assert_has!(p.output(), &format!(r"Migration 20261027110000_row\.sql can't be replayed in a shadow database\n    insert {}\.t values \(1\)\n  It names the database {}: in a shadow", p.name, p.name));
+        assert_has!(p.output(), &format!(r"Migration 20261027110000_row\.sql holds a statement Reylo can't check\n    insert {}\.t values \(1\)\n  It names the database {}: in a shadow", p.name, p.name));
         assert!(p.rows("select id from t").await.is_empty(), "no shadow wrote into the database it named");
     }
 
@@ -10127,7 +10127,7 @@ create trigger kids_note after insert on kids begin update parents set name = na
         p.schema(hashed);
         let out = keep_the_rows(&mut p, "partition_users", &[]).await;
         kept(&mut p).await;
-        assert_has!(&out, r"✗ Postgres can't make users a partitioned table in place\n  A table is partitioned only when it's created, so this migration drops users and its rows to create it again\.\n  To keep the rows, add these lines to the migration it writes:\n    -- at the top\n    lock table users in exclusive mode;\n    create table users_rows as select \* from users;\n    -- right after it creates users and its partitions\n    insert into users \(id, name\) overriding system value select id, name from users_rows;\n    select setval\(pg_get_serial_sequence\('users', 'id'\), coalesce\(\(select max\(id\)::numeric \+ 1 from users having max\(id\)::numeric \+ 1 between seqmin and seqmax and max\(id\)::numeric \+ 1 > seqstart\), seqstart\)::bigint, false\) from pg_sequence where seqrelid = pg_get_serial_sequence\('users', 'id'\)::regclass;\n    drop table users_rows;\n  To write it, dropping the rows:\n    reylo migrate new partition_users --drop users\n");
+        assert_has!(&out, r"✗ Postgres can't make users a partitioned table in place\n  A table is partitioned only when it's created, so this migration drops users and its rows to create it again\.\n  To keep the rows, add this SQL to the generated migration:\n    -- at the top\n    lock table users in exclusive mode;\n    create table users_rows as select \* from users;\n    -- right after it creates users and its partitions\n    insert into users \(id, name\) overriding system value select id, name from users_rows;\n    select setval\(pg_get_serial_sequence\('users', 'id'\), coalesce\(\(select max\(id\)::numeric \+ 1 from users having max\(id\)::numeric \+ 1 between seqmin and seqmax and max\(id\)::numeric \+ 1 > seqstart\), seqstart\)::bigint, false\) from pg_sequence where seqrelid = pg_get_serial_sequence\('users', 'id'\)::regclass;\n    drop table users_rows;\n  To write it, dropping the rows:\n    reylo migrate new partition_users --drop users\n");
         // Made plain again: its partitions go first, so the copy at the top is what keeps the rows.
         p.schema(plain);
         let out = keep_the_rows(&mut p, "unpartition", &[]).await;
@@ -10343,7 +10343,7 @@ create trigger kids_note after insert on kids begin update parents set name = na
         p.exec("grant usage on schema public to madv_ops_read; grant select, insert on all tables in schema public to madv_ops_read; alter default privileges in schema public grant select, insert on tables to madv_ops_read; revoke insert on mints from madv_ops_read").await;
         p.output();
         assert_eq!(p.run(async |o, log| reylo_migrate::init(o, &[], log).await).await, 0, "{}", p.peek());
-        assert_has!(p.output(), r"» init\.sql names the role madv_ops_read: make it on each new server before it runs there, since a migration may not");
+        assert_has!(p.output(), r"» Migration init\.sql uses the role madv_ops_read: create it on each new server first, since a migration may not");
         let init = std::fs::read_to_string(p.dir.join("migrations/init.sql")).unwrap();
         assert_has!(&init, r"(?m)^alter default privileges in schema public grant insert on tables to madv_ops_read;$");
         assert_has!(&init, r"(?m)^alter default privileges in schema public grant select on tables to madv_ops_read;$");
@@ -11072,7 +11072,7 @@ create trigger kids_note after insert on kids begin update parents set name = na
         std::fs::remove_file(p.dir.join("migrations/20261027110000_two.sql")).unwrap();
         p.output();
         assert_eq!(p.dev().await, 1);
-        assert_has!(p.output(), r"✗ Replaying 20261027110000_two\.sql in a shadow database, as this database ran it, fails");
+        assert_has!(p.output(), r"✗ Migration 20261027110000_two\.sql fails when this database's history runs from scratch");
         assert_eq!(p.rows("select x from hack").await.len(), 1);
     }
 
@@ -11088,7 +11088,7 @@ create trigger kids_note after insert on kids begin update parents set name = na
         std::fs::remove_file(p.dir.join(reylo_migrate::lock::LOCK)).unwrap();
         p.output();
         assert_eq!(p.dev().await, 1);
-        assert_has!(p.output(), r"✗ This database ran its migrations in another order than a fresh database runs them, and the two end differently");
+        assert_has!(p.output(), r"✗ This database ran the migrations out of order, and its schema differs from a fresh database's");
         assert_eq!(p.dry_run().await, 1);
     }
 
@@ -11604,7 +11604,7 @@ async fn init_refuses_what_uses_a_left_out_table(mut p: P, sql: &str, named: &st
     p.exec(sql).await;
     assert_eq!(p.run(async |o, log| reylo_migrate::init(o, &[], log).await).await, 1, "{}", p.peek());
     let out = p.output();
-    assert_has!(&out, "This database's schema uses objects Reylo leaves out");
+    assert_has!(&out, "This database uses objects Reylo leaves out");
     assert_has!(&out, named);
     assert!(unnamed == "^$" || !has(&out, unnamed), "{out}");
     assert!(!p.dir.join("schema.sql").exists(), "init wrote schema.sql");
@@ -11691,7 +11691,7 @@ async fn a_reset_refuses_a_schema_holding_an_excluded_table() {
     assert_eq!(p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await, 1, "{}", p.peek());
     let out = p.output();
     assert_has!(&out, "This database's schemas hold objects Reylo leaves out");
-    assert_has!(&out, "schema audit holds");
+    assert_has!(&out, "Schema audit contains");
     assert_eq!(p.rows("select * from audit.tool_queue").await.len(), 1);
     assert_eq!(p.rows("select * from orders").await.len(), 0);
     forget(&url).await;
@@ -11900,7 +11900,7 @@ async fn a_dry_run_keeps_a_session_setting_the_deploy_keeps(mut p: P) {
     p.output();
     assert_eq!(p.dry_run().await, 1, "{}", p.peek());
     // Postgres 19 refuses the setting itself, in a deploy as in the shadow.
-    assert_has!(p.output(), r"20990101020000_d\.sql[\s\S]*standard_conforming_strings off|20990101010000_off\.sql\n  non-standard string literals are not supported");
+    assert_has!(p.output(), r"20990101020000_d\.sql[\s\S]*standard_conforming_strings to off|20990101010000_off\.sql\n  non-standard string literals are not supported");
 }
 
 async fn a_dry_run_that_refuses_runs_no_command(mut p: P) {

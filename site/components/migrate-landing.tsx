@@ -428,8 +428,8 @@ const INTROSPECT: Script = [
 /** Lock-free: a migration that sorts before one the database ran is refused, then runs once it's given a later name. */
 const LOCK_FREE: Script = [
   '$ reylo migrate deploy',
-  '✗ Migration 20261105080000_no_nick.sql sorts before 20261105090000_nick.sql, which this database already ran',
-  '  Run in name order, as on a fresh database, the migrations end differently:',
+  '✗ Migration 20261105080000_no_nick.sql comes before 20261105090000_nick.sql, which this database already ran',
+  '  A fresh database, which runs them in name order, ends with a different schema:',
   '',
   '    --- this database',
   '    +++ a fresh database',
@@ -462,7 +462,7 @@ const HAND_CHANGE: Script = [
   '',
   '  + column users.hotfix bigint',
   '',
-  '  If a migration makes this change, record it here, running nothing:',
+  '  If a migration makes this change, record it here without running it:',
   '    reylo migrate history push',
   '  If none does, write one and run it in development, then record it here:',
   '    reylo migrate new <name>',
@@ -474,11 +474,11 @@ const HAND_CHANGE: Script = [
 
 const INIT: Script = [
   '$ reylo migrate init',
-  '✓ Started reylo/ from postgres://localhost:5432/app',
+  '✓ Initialized reylo/ from postgres://localhost:5432/app',
   '  reylo/',
   "  ├── schema.sql          this database's schema",
   '  ├── migrations/',
-  '  │   └── init.sql        the same, recorded as run here',
+  '  │   └── init.sql        same schema, recorded as run here',
   '  └── reylo.lock          the order the migrations run in',
 ];
 

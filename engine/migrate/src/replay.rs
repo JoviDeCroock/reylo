@@ -271,7 +271,7 @@ impl<'s> Shadows<'s> {
                 self.lanes[l].shadow = Some(self.server.unname_for_pg_cron(shadow).await?);
                 Ok(result)
             }
-            PgCron::Refused(why) => Ok(result.map_err(|e| if !e.message.contains("cron") { e } else { Error::new(format!("{}\npg_cron makes itself only in the database cron.database_name names, or in one named {}, and the shadow couldn't take that name: {why}", e.message, crate::db::PG_CRON_NAME)) })),
+            PgCron::Refused(why) => Ok(result.map_err(|e| if !e.message.contains("cron") { e } else { Error::new(format!("{}\npg_cron can only be created in the database cron.database_name names, or one named {}, and the shadow database couldn't take that name: {why}", e.message, crate::db::PG_CRON_NAME)) })),
         }
     }
 

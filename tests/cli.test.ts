@@ -129,7 +129,7 @@ test("reylo migrate init starts a project, and needs nothing in the project file
   assert.match(refused.err, /no reylo\/ directory here: start one with reylo migrate init, or set dir in \.reylo\.yaml/);
   const init = reylo(root, ["migrate", "init"]);
   assert.equal(init.status, 0, init.err + init.out);
-  assert.match(init.out, /^✓ Started reylo\/ from \S+\n  reylo\/\n  ├── schema\.sql +this database's schema\n  ├── migrations\/\n  │   └── init\.sql +the same, recorded as run here\n  └── reylo\.lock +the order the migrations run in\n$/);
+  assert.match(init.out, /^✓ Initialized reylo\/ from \S+\n  reylo\/\n  ├── schema\.sql +this database's schema\n  ├── migrations\/\n  │   └── init\.sql +same schema, recorded as run here\n  └── reylo\.lock +the order the migrations run in\n$/);
   assert.equal(existsSync(join(root, ".reylo.yaml")), false);
   // With no more than that, every command runs on it.
   for (const args of [["migrate", "status"], ["migrate", "deploy", "--dry-run"], ["migrate", "deploy"], ["migrate", "history", "push"], ["migrate", "history", "pull"], ["db", "introspect"]]) {
@@ -149,7 +149,7 @@ test("reylo migrate init starts a project, and needs nothing in the project file
   rmSync(join(root, ".reylo.yaml"));
   const again = reylo(root, ["migrate", "init"]);
   assert.equal(again.status, 1);
-  assert.match(again.out, /^✗ This project has started already \(reylo\/schema\.sql exists\)\n/);
+  assert.match(again.out, /^✗ This project is already initialized \(reylo\/schema\.sql exists\)\n/);
 });
 
 test("a schema migrate.schema declares takes schema.sql's place, its commands run by every command but a deploy", () => {
@@ -163,8 +163,8 @@ test("a schema migrate.schema declares takes schema.sql's place, its commands ru
   const ran = join(root, "ran");
   const init = reylo(root, ["migrate", "init"]);
   assert.equal(init.status, 0, init.err + init.out);
-  assert.match(init.out, /^✓ Started reylo\/ from \S+\n  reylo\/\n  ├── migrations\/\n  │   └── init\.sql +the same, recorded as run here\n  └── reylo\.lock +the order the migrations run in\n/);
-  assert.match(init.out, /migrate\.schema isn't held to init\.sql yet/);
+  assert.match(init.out, /^✓ Initialized reylo\/ from \S+\n  reylo\/\n  ├── migrations\/\n  │   └── init\.sql +same schema, recorded as run here\n  └── reylo\.lock +the order the migrations run in\n/);
+  assert.match(init.out, /The schema migrate\.schema names isn't checked against init\.sql yet/);
   assert.ok(!existsSync(join(root, "reylo", "schema.sql")), "init writes no schema.sql beside the declared one");
   assert.ok(!existsSync(ran), "init doesn't read the schema");
   // A change the command's output makes is the next migration's.
@@ -244,7 +244,7 @@ test("every command that reads or writes the lock refuses it under its old name,
   for (const args of LOCK_COMMANDS) {
     const r = reylo(root, args);
     assert.equal(r.status, 1, `${args.join(" ")}: ${r.err}${r.out}`);
-    assert.match(r.out, /^✗ The lock's old name is reylo\/reylo-lock\.yaml: it is reylo\/reylo\.lock now\n[\s\S]*\n  Rename it:\n    git mv reylo\/reylo-lock\.yaml reylo\/reylo\.lock\n  In jj, which records the rename itself:\n    mv reylo\/reylo-lock\.yaml reylo\/reylo\.lock\n\nNothing was changed\.\n$/, args.join(" "));
+    assert.match(r.out, /^✗ The lock still has its old name, reylo\/reylo-lock\.yaml\n[\s\S]*\n  Rename it in git:\n    git mv reylo\/reylo-lock\.yaml reylo\/reylo\.lock\n  Rename it in jj:\n    mv reylo\/reylo-lock\.yaml reylo\/reylo\.lock\n\nNothing was changed\.\n$/, args.join(" "));
     assert.deepEqual(files(), before, args.join(" "));
   }
   const json = JSON.parse(reylo(root, ["migrate", "deploy", "--json"]).out) as { ok: boolean; problems: { code: string; fixes: { commands: string[] }[] }[] };
@@ -263,7 +263,7 @@ test("every command that reads or writes the lock refuses a project that holds i
   for (const args of LOCK_COMMANDS) {
     const r = reylo(root, args);
     assert.equal(r.status, 1, `${args.join(" ")}: ${r.err}${r.out}`);
-    assert.match(r.out, /^✗ Both reylo\/reylo-lock\.yaml and reylo\/reylo\.lock are here\n[\s\S]*\n    git rm reylo\/reylo-lock\.yaml\n  In jj, which records the deletion itself:\n    rm reylo\/reylo-lock\.yaml\n\nNothing was changed\.\n$/, args.join(" "));
+    assert.match(r.out, /^✗ Both reylo\/reylo-lock\.yaml and reylo\/reylo\.lock exist\n[\s\S]*\n    git rm reylo\/reylo-lock\.yaml\n  Delete reylo\/reylo-lock\.yaml in jj:\n    rm reylo\/reylo-lock\.yaml\n\nNothing was changed\.\n$/, args.join(" "));
     assert.deepEqual(files(), before, args.join(" "));
   }
   assert.equal((JSON.parse(reylo(root, ["migrate", "status", "--json"]).out) as { problems: { code: string }[] }).problems[0]!.code, "lock-old-name");
@@ -292,7 +292,7 @@ test("reylo generate names its generators, and needs the file to write", () => {
   assert.match(bare.out, /\n  rust-sqlx {2,}/);
   const unknown = reylo(project(), ["generate", "kotlin"]);
   assert.equal(unknown.status, 2);
-  assert.equal(unknown.err, "reylo generate: no generator kotlin: there are typescript and rust-sqlx (reylo generate --help)\n");
+  assert.equal(unknown.err, "reylo generate: no generator kotlin: use typescript or rust-sqlx (reylo generate --help)\n");
   const out = reylo(project(), ["generate", "rust-sqlx", "."]);
   assert.equal(out.status, 2);
   assert.equal(out.err, "reylo generate: name the file to write with --out, as --out src/queries.rs (reylo generate --help)\n");
@@ -311,7 +311,7 @@ test("reylo play is the playground's server, in JavaScript", () => {
 test("the reylo command names a binary it cannot find", () => {
   const missing = reylo(project(), ["--version"], { env: { REYLO_ENGINE_PATH: join(tmpdir(), "no-such-reylo") } });
   assert.equal(missing.status, 1);
-  assert.match(missing.err, /^reylo: REYLO_ENGINE_PATH names .*no-such-reylo, which does not exist/);
+  assert.match(missing.err, /^reylo: REYLO_ENGINE_PATH names .*no-such-reylo, which doesn't exist/);
 });
 
 test("a signal that stops the reylo command stops the binary, and the command reports it as a shell does", { skip: process.platform === "win32" && "Windows has no signals to pass on" }, async () => {

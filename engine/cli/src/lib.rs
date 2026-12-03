@@ -44,20 +44,20 @@ use std::path::Path;
 const USAGE: &str = "Usage: reylo <command> [flags]
 
 Commands:
-  analyze <paths>          Print what Reylo infers for each statement
-    --sql <statement>      Read this statement, in place of files
-    --url <url>            The database, in place of the project's
-    --format <format>      json, the default, yaml or typescript
+  analyze <paths>          Print the types Reylo infers for each statement
+    --sql <statement>      Analyze this statement instead of files
+    --url <url>            Use this database instead of the project's
+    --format <format>      json (the default), yaml or typescript
     --format rust          Print each statement's Rust module for sqlx
-  lint <paths>             Report each filter or join no index serves
-    --url <url>            The database, in place of the project's
-  generate <generator>     Write every .sql file's module into one file
+  lint <paths>             Find filters and joins without an index
+    --url <url>            Use this database instead of the project's
+  generate <generator>     Write one typed file from your .sql files
     --out <file>           The file to write
-  migrate <command>        Write, check and run your migrations
+  migrate <command>        Write, check and run migrations
   db <command>             Push, reset, wipe or print a development database
   run <sql>                Run SQL as written, recording nothing
     --file <path>          Run a file's SQL too, after the text
-    --url <url>            The database, in place of the project's
+    --url <url>            Use this database instead of the project's
   play                     Serve the playground on this machine
     --port <n>             The port, 4983 by default
     --no-open              Leave the browser closed
@@ -68,44 +68,43 @@ Flags:
 
 const GENERATE_USAGE: &str = "Usage: reylo generate <generator> [<file.sql | directory | 'glob'> ...] --out <file>
 
-Writes every .sql file's module into one file, typed by the project's database, as reylo analyze
-reads it.
+Writes every .sql file's query into one file, typed by the project's database.
 
 Generators:
-  typescript                Each query as an export, with .run() and its types, for the
-                            project's reylo dependency; run by the reylo package's command
+  typescript                Each query as an export, with .run() and its types; runs from the
+                            reylo npm package, which the file imports
   rust-sqlx                 Query, Row and .run() on sqlx, as #[reylo::query] writes them, for
                             the crate's reylo dependency
 
-Each module is named after its file, whatever directory it is in: get_user.sql is getUser in
-TypeScript and get_user in Rust, and two files with one name fail. A directory is searched for
-.sql files, leaving out node_modules, dist, build, out, target, coverage, hidden directories and
-what git ignores in it, unless git ignores the directory itself; a glob in quotes is expanded by
-Reylo. typescript reads the paths it is given; rust-sqlx with none reads every .sql file under the
-crate's src/, from the nearest Cargo.toml, or at a workspace's root under each member's. A Rust
-module checks as the crate compiles that its .sql file reads as it did, so a query edited since
-fails to compile until it is written again. Exits with 1 when any statement fails, writing
+Each query is named after its file, in any directory: get_user.sql is getUser in TypeScript and
+get_user in Rust, and two files with one name fail. A directory is searched for .sql files,
+skipping node_modules, dist, build, out, target, coverage, hidden directories and what git
+ignores (unless git ignores the directory itself). A glob in quotes is expanded by Reylo.
+
+The typescript generator takes paths. With none, rust-sqlx reads every .sql file under the
+crate's src/, or at a workspace's root under each member's. A query edited since it was generated fails
+to compile in Rust until it is generated again. Exits with 1 when any statement fails, writing
 nothing.";
 
 const RUN_USAGE: &str = "Usage: reylo run \"<sql>\"… [--file <path>]…
 
-Runs SQL on the database as written, outside any migration's history: inline text, and the files
---file names (-f), in the order given. A statement that returns rows prints them as a table, the
-first 50 and how many more. The database is the type check's connection; --url names another.";
+Runs SQL as written, inline and from each --file (-f), in order, without recording it in the
+migrations' history. A statement that returns rows prints the first 50 as a table, and how many
+more. It runs on the project's database; --url names another.";
 
 const MIGRATE_USAGE: &str = "Usage: reylo migrate <command> [flags]
 
 Commands:
-  init                     Start from this database
+  init                     Start migrations from this database
     --schema <name>        A schema to read; repeat for more (Postgres; all by default)
   new <name>               Write the next migration, from schema.sql or this database
-    --drop <names>         Accept what it drops: tables, columns and partitions
-    --rename <old>=<new>   Say a table or column was renamed
-    --blocking             Accept a statement that blocks writes while it reads every row
+    --drop <names>         Allow dropping these tables, columns or partitions
+    --rename <old>=<new>   Mark a table or column as renamed
+    --blocking             Allow a statement that blocks writes while it reads every row
     --no-strict-checks     Skip the pre-check before split Postgres check constraints
-  dev                      Apply pending migrations, rewinding if needed (may drop data), and write the lockfile
+  dev                      Apply pending migrations, rewinding if needed (may drop data), and write the lock
   deploy                   Run what the lock lists, with no shadow database
-    --dry-run              Try it on a shadow database, running nothing here
+    --dry-run              Try it on a shadow database, without running it here
       -- <command>         Then run the command, such as your build, typed against that shadow
   status                   Check that this database and the files are in step
   lock                     Write the lock from this database's history
@@ -113,17 +112,17 @@ Commands:
   history pull             Write the migrations this database ran into files
 
 Flags:
-  --url <url>              The database, in place of direct_url
+  --url <url>              Use this database instead of direct_url
   --json                   Print the result as one JSON object
   -h, --help               Print this help";
 
 const DB_USAGE: &str = "Usage: reylo db <command> [flags]
 
 Commands:
-  push                     Synchronize this database with schema.sql (may be destructive)
-    --drop <names>         Accept what it drops: tables, columns and partitions
-    --rename <old>=<new>   Say a table or column was renamed
-    --force                Accept everything it drops
+  push                     Sync this database with schema.sql (may drop data)
+    --drop <names>         Allow dropping these tables, columns or partitions
+    --rename <old>=<new>   Mark a table or column as renamed
+    --force                Allow every drop
     --watch                Push again on each save
   reset                    Rebuild this database from the migrations
   wipe                     Delete every row, keeping the schema
@@ -131,7 +130,7 @@ Commands:
     --schema <name>        A schema to read; repeat for more (Postgres; all by default)
 
 Flags:
-  --url <url>              The database, in place of direct_url
+  --url <url>              Use this database instead of direct_url
   --json                   Print the result as one JSON object
   -h, --help               Print this help";
 
@@ -591,11 +590,11 @@ fn generate_command(args: &[String]) -> i32 {
     }
     let generator = args[0].as_str();
     if generator == "typescript" {
-        eprintln!("reylo generate: the typescript generator runs in the project's reylo package: npx reylo generate typescript");
+        eprintln!("reylo generate: the typescript generator runs from the reylo npm package: npx reylo generate typescript");
         return 2;
     }
     if generator != "rust-sqlx" {
-        eprintln!("reylo generate: no generator {generator}: there are typescript and rust-sqlx (reylo generate --help)");
+        eprintln!("reylo generate: no generator {generator}: use typescript or rust-sqlx (reylo generate --help)");
         return 2;
     }
     if !args[1..].iter().any(|a| a == "--out" || a == "-o" || a.starts_with("--out=")) {
@@ -656,7 +655,7 @@ fn run_command(args: &[String]) -> Result<i32, String> {
         return Ok(2);
     }
     if !parsed.drops.is_empty() || !parsed.renames.is_empty() || !parsed.schemas.is_empty() {
-        return Err("run takes SQL, --file and --url".into());
+        return Err("takes only SQL, --file and --url".into());
     }
     let opts = settings(&parsed, SchemaRead::Never)?;
     let mut items: Vec<(String, String)> = parsed.rest.iter().map(|sql| (if sql.chars().count() > 60 { format!("{}…", sql.chars().take(57).collect::<String>()) } else { sql.clone() }, sql.clone())).collect();
@@ -717,7 +716,7 @@ pub fn main() {
         #[cfg(windows)]
         Some("shell") if args.get(1).is_some_and(|a| a == "-c") && args.len() == 3 => reylo_engine::shell::run(&args[2]),
         Some("play") => {
-            eprintln!("reylo play runs from reylo's npm package, which renders the playground's TypeScript: npx reylo play");
+            eprintln!("reylo play: the playground runs from the reylo npm package: npx reylo play");
             2
         }
         Some("generate") => generate_command(&args[1..]),

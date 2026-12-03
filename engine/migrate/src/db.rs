@@ -104,7 +104,7 @@ pub async fn keep_session(db: &mut Db) -> Result<Kept, Error> {
             // The lock wait too, which the run limits for each migration and sets back to the server's.
             let rows = db.rows("select @@session.sql_mode as mode, @@session.time_zone as zone, if(@@session.sql_quote_show_create, 'ON', 'OFF') as quote, @@session.lock_wait_timeout as wait").await?;
             let row = rows.first().cloned().unwrap_or_default();
-            let wait = row.text("wait").parse::<u64>().map_err(|_| Error::new("cannot read the session's lock_wait_timeout".into()))?;
+            let wait = row.text("wait").parse::<u64>().map_err(|_| Error::new("couldn't read lock_wait_timeout".into()))?;
             db.exec("set session sql_mode = @@global.sql_mode, time_zone = @@global.time_zone").await?;
             Ok(Kept::Mysql { mode: row.text("mode").to_string(), zone: row.text("zone").to_string(), quote: row.text("quote").to_string(), wait })
         }
@@ -380,9 +380,9 @@ pub(crate) fn locale_spelled(name: &str, known: &[String]) -> Option<String> {
 /// can limit the databases made on it by name, as Tiger Cloud's does: only another server helps.
 pub(crate) fn cannot_create(e: Error, may_create: bool) -> Error {
     if may_create {
-        return Error::new(format!("{e}. The role may create databases, but this server refuses the shadow database each check makes beside yours: set shadow_url in .reylo.yaml to a server that takes it"));
+        return Error::new(format!("{e}. This server won't create the shadow database Reylo checks with: set shadow_url in .reylo.yaml to another server"));
     }
-    Error::new(format!("{e}. Each shadow database is a new database on this server: give the role the right to create databases, or set shadow_url in .reylo.yaml to a server where it has it"))
+    Error::new(format!("{e}. Reylo checks with a shadow database this role can't create: give the role the right to create databases, or set shadow_url in .reylo.yaml to a server where it can"))
 }
 
 /// Whether a MySQL server's error for `create database` is a refusal to make one, and if so
@@ -1410,7 +1410,7 @@ pub(crate) fn find_pg_dump(major: i64) -> Result<std::path::PathBuf, NoPgDump> {
 /// pg_dump against `url`, with `args`, its password in its environment rather than on its command
 /// line, with the pg_dump [`find_pg_dump`] finds for the server's `major` version.
 pub(crate) fn pg_dump(url: &str, major: i64, args: &[String]) -> Result<String, Error> {
-    let binary = find_pg_dump(major).map_err(|_| Error::new(format!("reading this schema needs pg_dump {major} or newer (the server is Postgres {major})")))?;
+    let binary = find_pg_dump(major).map_err(|_| Error::new(format!("reading a Postgres {major} schema needs pg_dump {major} or newer")))?;
     let (bare, password) = without_password(url);
     // An Aurora DSQL URL with no password signs in with a token, as the engine's own connection does.
     let password = match password {
@@ -1445,7 +1445,7 @@ pub(crate) fn pg_dump(url: &str, major: i64, args: &[String]) -> Result<String, 
         // Its message, without the prefix it puts on every line.
         let said = said.trim().trim_start_matches("pg_dump: error: ").trim_start_matches("pg_dump: ");
         if said.starts_with("no matching schemas were found") {
-            return Err(Error::new("this database has no schema of the name --schema gives".into()));
+            return Err(Error::new("the schema passed to --schema doesn't exist".into()));
         }
         return Err(Error::new(format!("pg_dump couldn't read this schema: {said}")));
     }
@@ -1498,7 +1498,7 @@ async fn platform_ddl(target: &mut Db, url: &str, version: i64, schemas: &[Strin
         let alterer = crate::diff::alterer(target).await?;
         Ok::<_, Error>((unread, crate::diff::plan(&crate::diff::Schema::default(), &platform, alterer.as_ref())))
     };
-    let (unread, plan) = read.await.map_err(|e| Error::new(format!("reading the platform's schemas {} for shadow databases: {e}", schemas.join(", "))))?;
+    let (unread, plan) = read.await.map_err(|e| Error::new(format!("couldn't read the platform's schemas {}: {e}", schemas.join(", "))))?;
     let mut note = None;
     if !unread.is_empty() {
         let major = version / 10000;
@@ -1926,7 +1926,7 @@ impl Server {
     pub async fn open(target: &mut Db, url: &str, shadow_url: Option<&str>) -> Result<Server, Error> {
         let server_url = shadow_url.unwrap_or(url);
         if shadow_url.is_some() && target.is_dsql() {
-            return Err(Error::new("shadow_url names a server for this Aurora DSQL database's shadows, but a DSQL database's shadow is a cluster of its own, which Reylo makes in its region: unset shadow_url".into()));
+            return Err(Error::new("Aurora DSQL takes no shadow_url, since Reylo makes a temporary cluster for its checks: unset shadow_url".into()));
         }
         if let Some(region) = target.is_dsql().then(|| reylo_engine::postgres::dsql_region_of(url)).flatten() {
             let user = target.rows("select current_user as u").await?.first().map(|r| r.text("u").to_string()).unwrap_or_else(|| "admin".into());
@@ -1948,7 +1948,7 @@ impl Server {
                     }
                 }
                 let Some(admin) = admin else {
-                    return Err(Error::new(format!("cannot connect to the server's postgres or template1 database to create shadow databases: {last}")));
+                    return Err(Error::new(format!("couldn't connect to the postgres or template1 database to create a shadow database: {last}")));
                 };
                 let version: i64 = target.rows("select current_setting('server_version_num') as v").await?.first().and_then(|r| r.first()?.parse().ok()).unwrap_or(0);
                 // The locale provider is Postgres 15's, and the locale `datlocale` from 17 and

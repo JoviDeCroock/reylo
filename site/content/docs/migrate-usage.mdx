@@ -355,7 +355,7 @@ $ reylo migrate new rename_bio
   ~ column users.bio → about
 
   ! Written as a rename, keeping its rows
-    If they're different columns, delete the file, then:
+    If they're different columns, delete the file and run:
       reylo migrate new rename_bio --drop users.bio
 ```
 
@@ -465,7 +465,7 @@ $ reylo migrate new rename_users
   ~ table users → accounts
 
   ! Written as a rename, keeping its rows
-    If they're different tables, delete the file, then:
+    If they're different tables, delete the file and run:
       reylo migrate new rename_users --drop users
 ```
 
@@ -597,9 +597,9 @@ Accept it where the table is small:
 ```terminal
 $ reylo migrate new widen_amount
 ✗ This migration rewrites payments, copying every row while it blocks reads and writes to it
-  On a table with many rows, the app's writes wait for as long as that takes.
-  To change a column without copying its table, add a column, fill it in batches, then swap the two, each step a migration of its own.
-  Where the table is small enough to wait for:
+  On a large table, writes wait until it finishes.
+  To avoid copying the table, add a new column, fill it in batches, then swap the two, each in its own migration.
+  Allow blocking writes if the table is small:
     reylo migrate new widen_amount --blocking
 
 Nothing was changed.
@@ -630,14 +630,14 @@ Each loss names its flag, and the last gives one command for all of them:
 ```terminal
 $ reylo migrate new dates_only
 ✗ Column events.price changes from numeric(10,2) to numeric(10,0), which rounds to whole numbers
-  To accept that:
+  Accept this change:
     --drop events.price
 
 ✗ Column events.starts_at changes from timestamp with time zone to date, which keeps only the date
-  To accept that:
+  Accept this change:
     --drop events.starts_at
   It also rewrites events, copying every row while it blocks reads and writes to it.
-  To accept every change:
+  Accept all changes:
     reylo migrate new dates_only \
       --drop events.price,events.starts_at \
       --blocking
@@ -679,7 +679,7 @@ So the migration creates it again, and is refused:
 $ reylo migrate new partition_users
 ✗ Postgres can't make users a partitioned table in place
   A table is partitioned only when it's created, so this migration drops users and its rows to create it again.
-  To keep the rows, add these lines to the migration it writes:
+  To keep the rows, add this SQL to the generated migration:
     -- at the top
     lock table users in exclusive mode;
     create table users_rows as select * from users;
@@ -721,7 +721,7 @@ $ reylo db push
 ✗ This push drops the column users.nick and its data
   To drop it:
     reylo db push --drop users.nick
-  To accept every destructive change:
+  Accept all destructive changes:
     reylo db push --force
 
 Nothing was changed.
@@ -793,10 +793,10 @@ Migrations on postgres://localhost:5432/app
   ✓ init.sql                 applied 2026-11-04 12:00 UTC
   ✓ 20261105090000_tags.sql  applied 2026-11-05 09:00 UTC
 ✓ Unchanged since its last migration
-» With no lock, migrations run in name order
+» With no lock, migrations run in filename order
   To write one:
     reylo migrate lock
-» With no lock to hold its checksum, reylo/schema.sql is checked against the migrations by a dry run
+» With no lock, a dry run checks reylo/schema.sql against the migrations
   To check it:
     reylo migrate deploy --dry-run
 ```
@@ -805,8 +805,8 @@ Without a lock, a merged migration can sort before one a database already ran. T
 
 ```terminal
 $ reylo migrate deploy
-✗ Migration 20261105080000_no_nick.sql sorts before 20261105090000_nick.sql, which this database already ran
-  Run in name order, as on a fresh database, the migrations end differently:
+✗ Migration 20261105080000_no_nick.sql comes before 20261105090000_nick.sql, which this database already ran
+  A fresh database, which runs them in name order, ends with a different schema:
     --- this database
     +++ a fresh database
     + column users.nick text

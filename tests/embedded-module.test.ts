@@ -59,7 +59,7 @@ test("the bundle carries the locked migrations in the lock's order, and a draft 
   // A draft, which the lock doesn't list yet, is refused, as a deploy refuses it.
   await change(root, "age", "create table users (id integer primary key, name text not null, bio text, age int);\n", false);
   const [, , age] = readdirSync(join(root, "reylo", "migrations")).sort();
-  assert.equal((await projectMigrations(root)).error, `The lock doesn't list reylo/migrations/${age} yet: run it in development, which locks it, with reylo migrate dev`);
+  assert.equal((await projectMigrations(root)).error, `The lock doesn't list reylo/migrations/${age} yet: run it in development to lock it, with reylo migrate dev`);
   migrate(root, "dev");
   assert.deepEqual(await names(root), [users, bio, age]);
 });
@@ -75,7 +75,7 @@ test("a file that isn't a migration, or a schema.sql the lock's checksum isn't o
   writeFileSync(schema, `-- the users\n${text.replace(/ /g, "  ")}`);
   assert.deepEqual(await names(root), [users]);
   writeFileSync(schema, text.replace("name text not null", "name text not null, bio text"));
-  assert.match((await projectMigrations(root)).error ?? "", /^The schema changed since the lock was written, in reylo\/schema\.sql: if the schema changed, write its migration and run it/);
+  assert.match((await projectMigrations(root)).error ?? "", /^The schema changed since the lock was written, in reylo\/schema\.sql: if the schema changed, write and run a migration/);
   writeFileSync(schema, text);
   writeFileSync(join(root, "reylo", "migrations", "notes.sql"), "select 1;\n");
   const stray = "Not a migration: notes.sql, in reylo/migrations, where a file is init.sql or <YYYYMMDDHHMMSS>_<name>.sql, the name in a-z, 0-9 and _";
@@ -224,11 +224,11 @@ test("the lock under its old name, alone or beside the lock, gives migrate the e
   const old = join(root, "reylo", "reylo-lock.yaml");
   const text = readFileSync(lock, "utf8");
   renameSync(lock, old);
-  assert.equal((await projectMigrations(root)).error, "The lock's old name is reylo/reylo-lock.yaml: rename it to reylo/reylo.lock, with git mv reylo/reylo-lock.yaml reylo/reylo.lock, or mv reylo/reylo-lock.yaml reylo/reylo.lock in jj");
-  assert.match((await embeddedModule(root)).code, /^export const embedded = \{"error":"The lock's old name is reylo\/reylo-lock\.yaml/);
+  assert.equal((await projectMigrations(root)).error, "The lock still has its old name, reylo/reylo-lock.yaml: rename it to reylo/reylo.lock, with git mv reylo/reylo-lock.yaml reylo/reylo.lock, or mv reylo/reylo-lock.yaml reylo/reylo.lock in jj");
+  assert.match((await embeddedModule(root)).code, /^export const embedded = \{"error":"The lock still has its old name, reylo\/reylo-lock\.yaml/);
   assert.ok((await embeddedModule(root)).watched.includes(old));
   writeFileSync(lock, text);
-  assert.match((await projectMigrations(root)).error ?? "", /^Both reylo\/reylo-lock\.yaml and reylo\/reylo\.lock are here: .* with git rm reylo\/reylo-lock\.yaml, or rm reylo\/reylo-lock\.yaml in jj$/);
+  assert.match((await projectMigrations(root)).error ?? "", /^Both reylo\/reylo-lock\.yaml and reylo\/reylo\.lock exist: .* with git rm reylo\/reylo-lock\.yaml, or rm reylo\/reylo-lock\.yaml in jj$/);
   rmSync(old);
   assert.equal((await projectMigrations(root)).error, undefined);
 });

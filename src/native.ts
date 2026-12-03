@@ -59,7 +59,7 @@ let found: string | undefined;
 export function nativeBinary(): string {
   const named = process.env.REYLO_ENGINE_PATH;
   if (named) {
-    if (!existsSync(named)) throw new Error(`REYLO_ENGINE_PATH names ${named}, which does not exist: point it at a reylo executable, or unset it to use the one reylo installs`);
+    if (!existsSync(named)) throw new Error(`REYLO_ENGINE_PATH names ${named}, which doesn't exist: point it at a reylo executable, or unset it to use the installed one`);
     return named;
   }
   if (found && existsSync(found)) return found;
@@ -79,5 +79,5 @@ export function nativeBinary(): string {
   const built = ["release", "debug"].map((profile) => join(checkout, profile, exe)).filter((path) => existsSync(path));
   if (built.length) return (found = built.reduce((a, b) => (statSync(b).mtimeMs > statSync(a).mtimeMs ? b : a)));
   const why = pkg ? `${pkg} is not installed (an install with --no-optional, or --omit=optional, leaves it out)` : `reylo ships no binary for ${key}`;
-  throw new Error(`reylo's engine, the reylo executable, is missing: ${why}. Install reylo again on a supported platform (${Object.keys(PLATFORM_PACKAGES).join(", ")}), or set REYLO_ENGINE_PATH to a reylo executable; in a checkout of reylo's repository, cargo build --release -p reylo-cli builds one.`);
+  throw new Error(`the reylo executable is missing: ${why}. Install reylo again on a supported platform (${Object.keys(PLATFORM_PACKAGES).join(", ")}), or set REYLO_ENGINE_PATH to a reylo executable.\n  To build one in a checkout of reylo's repository:\n    cargo build --release -p reylo-cli`);
 }

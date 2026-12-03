@@ -147,7 +147,7 @@ impl ControlPlane {
     pub(crate) async fn create(&self) -> Result<(String, String), Error> {
         let body = serde_json::json!({ "deletionProtectionEnabled": false, "tags": { SHADOW_TAG.0: SHADOW_TAG.1 }, "clientToken": crate::db::random_name() }).to_string();
         let made = self.call("POST", "/cluster".into(), body).await?;
-        let id = made.get("identifier").and_then(|v| v.as_str()).ok_or_else(|| Error::new("DSQL answered no cluster identifier".into()))?.to_string();
+        let id = made.get("identifier").and_then(|v| v.as_str()).ok_or_else(|| Error::new("DSQL didn't return a cluster identifier".into()))?.to_string();
         self.made.lock().unwrap_or_else(|e| e.into_inner()).push(id.clone());
         let started = std::time::Instant::now();
         loop {
@@ -160,12 +160,12 @@ impl ControlPlane {
                 Some("CREATING") | Some("UPDATING") | None => {}
                 Some(other) => {
                     self.delete(&id).await;
-                    return Err(Error::new(format!("the shadow cluster {id} became {other} instead of active")));
+                    return Err(Error::new(format!("the temporary cluster {id} became {other} instead of active")));
                 }
             }
             if started.elapsed() > ACTIVE_WITHIN {
                 self.delete(&id).await;
-                return Err(Error::new(format!("the shadow cluster {id} was not active within {} seconds", ACTIVE_WITHIN.as_secs())));
+                return Err(Error::new(format!("the temporary cluster {id} wasn't active after {} seconds", ACTIVE_WITHIN.as_secs())));
             }
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
@@ -184,7 +184,7 @@ impl Drop for ControlPlane {
         let left = std::mem::take(&mut *self.made.lock().unwrap_or_else(|e| e.into_inner()));
         for id in left {
             if let Err(e) = call(&self.agent, &self.host, &self.region, "DELETE", &format!("/cluster/{id}?client-token={}", crate::db::random_name()), "") {
-                eprintln!("reylo: the shadow cluster {id} could not be deleted ({e}): delete it with `aws dsql delete-cluster --identifier {id} --region {}`", self.region);
+                eprintln!("reylo: couldn't delete the temporary DSQL cluster {id} ({e})\n  Delete it yourself:\n    aws dsql delete-cluster --identifier {id} --region {}", self.region);
             }
         }
     }
@@ -215,7 +215,7 @@ fn call(agent: &ureq::Agent, host: &str, region: &str, method: &str, path: &str,
             request.call()
         }
     };
-    let mut response = sent.map_err(|e| Error::new(format!("DSQL's control plane could not be reached: {e}")))?;
+    let mut response = sent.map_err(|e| Error::new(format!("couldn't reach the DSQL API: {e}")))?;
     let status = response.status().as_u16();
     let text = response.body_mut().read_to_string().unwrap_or_default();
     let value: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
@@ -226,7 +226,7 @@ fn call(agent: &ureq::Agent, host: &str, region: &str, method: &str, path: &str,
             "DELETE" => "delete",
             _ => "read",
         };
-        return Err(Error::new(format!("DSQL refused to {what} a shadow cluster ({status}): {message}")));
+        return Err(Error::new(format!("DSQL refused to {what} a temporary cluster ({status}): {message}")));
     }
     Ok(value)
 }

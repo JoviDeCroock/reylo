@@ -23,16 +23,16 @@ The commands that write, check and run migrations:
 Usage: reylo migrate <command> [flags]
 
 Commands:
-  init                     Start from this database
+  init                     Start migrations from this database
     --schema <name>        A schema to read; repeat for more (Postgres; all by default)
   new <name>               Write the next migration, from schema.sql or this database
-    --drop <names>         Accept what it drops: tables, columns and partitions
-    --rename <old>=<new>   Say a table or column was renamed
-    --blocking             Accept a statement that blocks writes while it reads every row
+    --drop <names>         Allow dropping these tables, columns or partitions
+    --rename <old>=<new>   Mark a table or column as renamed
+    --blocking             Allow a statement that blocks writes while it reads every row
     --no-strict-checks     Skip the pre-check before split Postgres check constraints
-  dev                      Apply pending migrations, rewinding if needed (may drop data), and write the lockfile
+  dev                      Apply pending migrations, rewinding if needed (may drop data), and write the lock
   deploy                   Run what the lock lists, with no shadow database
-    --dry-run              Try it on a shadow database, running nothing here
+    --dry-run              Try it on a shadow database, without running it here
       -- <command>         Then run the command, such as your build, typed against that shadow
   status                   Check that this database and the files are in step
   lock                     Write the lock from this database's history
@@ -40,7 +40,7 @@ Commands:
   history pull             Write the migrations this database ran into files
 
 Flags:
-  --url <url>              The database, in place of direct_url
+  --url <url>              Use this database instead of direct_url
   --json                   Print the result as one JSON object
   -h, --help               Print this help
 ```
@@ -51,11 +51,11 @@ Starts your migrations from an existing database:
 
 ```terminal
 $ reylo migrate init
-✓ Started reylo/ from postgres://localhost:5432/app
+✓ Initialized reylo/ from postgres://localhost:5432/app
   reylo/
   ├── schema.sql          this database's schema
   ├── migrations/
-  │   └── init.sql        the same, recorded as run here
+  │   └── init.sql        same schema, recorded as run here
   └── reylo.lock          the order the migrations run in
 ```
 
@@ -63,13 +63,13 @@ On an empty database:
 
 ```terminal
 $ reylo migrate init
-✓ Started reylo/ for an empty database
+✓ Initialized reylo/ for an empty database
   reylo/
   ├── schema.sql          empty: declare your tables here
   ├── migrations/
   └── reylo.lock
-» There are no migrations yet
-  To write the first:
+» No migrations yet
+  To write the first migration:
     reylo migrate new <name>
 ```
 
@@ -162,7 +162,7 @@ $ reylo migrate new widen_amount --blocking
 
 ### `dev`
 
-Applies pending migrations to your development database, rewinding if needed, and writes the lockfile. A rewind may drop data:
+Applies pending migrations to your development database, rewinding if needed, and writes the lock. A rewind may drop data:
 
 ```terminal
 $ reylo migrate dev
@@ -247,13 +247,13 @@ The refusal shows the change:
 $ reylo migrate deploy
 ✗ This database was changed outside its migrations
   + column users.hotfix bigint
-  If a migration makes this change, record it here, running nothing:
+  If a migration makes this change, record it here without running it:
     reylo migrate history push
   If none does, write one and run it in development, then record it here:
     reylo migrate new <name>
     reylo migrate dev
     reylo migrate history push
-  To see which migrations it matches:
+  See which migrations it matches:
     reylo migrate deploy --dry-run
 
 Nothing was changed.
@@ -263,7 +263,7 @@ If the database ran every migration in your files plus newer ones after them, `d
 
 ```terminal
 $ reylo migrate deploy
-! This database ran a migration these files don't have, so nothing here runs: 20261201110000_add_bio.sql
+! This database ran a migration these files don't have (20261201110000_add_bio.sql), so nothing will run
 ```
 
 A split history or an edited migration is still refused, and `reylo migrate status` still exits 1.
@@ -272,9 +272,9 @@ With `--dry-run`, it runs nothing and tries everything on shadow databases inste
 
 ```terminal
 $ reylo migrate deploy --dry-run
-✓ This database is as its migrations left it
+✓ This database matches its migrations
 ✓ The migrations match reylo/schema.sql
-✓ Tried the pending migration on a shadow database:
+✓ Tested 1 pending migration:
     · 20261104140347_add_bio.sql
 ```
 
@@ -289,18 +289,18 @@ Try it on production:
 
 ```terminal
 $ reylo migrate deploy --dry-run --url $PROD_URL
-✓ This database is as its migrations left it
+✓ This database matches its migrations
 ✓ The migrations match reylo/schema.sql
-✓ Tried the pending migration on a shadow database:
+✓ Tested 1 pending migration:
     · 20261124235900_tidy_users.sql
       ! It checks every row of users while it blocks reads and writes to it
       ! It drops users.bio, which holds a value in 1403 rows on this database
       ✗ It fails on this database: 8 rows break users_plan_check
-        List them:
+        List the rows:
           select * from users where not (plan = ANY (ARRAY['free'::text, 'pro'::text]));
 
-✗ The deploy would fail on rows this database holds
-  Fix the rows, or the migration where no database has run it yet, then try again:
+✗ The deploy would fail on rows in this database
+  Fix the rows, or the migration if no database has run it, then try again:
     reylo migrate deploy --dry-run
 ```
 
@@ -314,14 +314,14 @@ The dry run can't check that constraint, and says so:
 
 ```terminal
 $ reylo migrate deploy --dry-run --url $PROD_URL
-✓ This database is as its migrations left it
+✓ This database matches its migrations
 ✓ The migrations match reylo/schema.sql
-✓ Tried each of 3 pending migrations on a shadow database:
+✓ Tested 3 pending migrations:
     · 20261126062650_retire_team_plan.sql
     · 20261126062651_plan_check.sql
     · 20261126062652_plan_check_2.sql
       ! It holds rows to users_plan_check, which can't be checked here: 20261126062650_retire_team_plan.sql changes those rows first; 8 rows break it as they stand
-        List them:
+        List the rows:
           select * from users where not (plan = ANY (ARRAY['free'::text, 'pro'::text]));
 ```
 
@@ -343,7 +343,7 @@ Applying to postgres://db.example.com/app
 
 ✗ The migration 20261123211604_drop_team_plan_2.sql failed on rows that break users_plan_check
   check constraint "users_plan_check" of relation "users" is violated by some row
-  The migration before it, 20261123211603_drop_team_plan.sql, added users_plan_check without checking the rows already in users: rows written from now on are held to it, and those aren't.
+  The migration before it, 20261123211603_drop_team_plan.sql, added users_plan_check without checking the rows already in users.
   Nothing was recorded, so the next deploy runs it again.
   List the rows that break it:
     select * from users where not (plan = ANY (ARRAY['free'::text, 'pro'::text]));
@@ -410,10 +410,10 @@ Migrations on postgres://localhost:5432/app
 
 ✗ The schema changed since the lock was written
   The lock holds a checksum of reylo/schema.sql from when the migrations last matched it.
-  If the schema changed, write its migration and run it:
+  If the schema changed, write and run a migration:
     reylo migrate new <name>
     reylo migrate dev
-  If only formatting or comments changed, check it again:
+  If only formatting or comments changed, update the lock:
     reylo migrate dev
 ```
 
@@ -437,7 +437,7 @@ Records your migrations as run on a database that already has their schema, runn
 $ reylo migrate history push --url $PROD_URL
 Recording on postgres://db.example.com/app
   + 20261104160000_users_email.sql  recorded: already in place
-✓ Recorded 1 migration, running nothing
+✓ Recorded 1 migration without running it
 ```
 
 A database that skipped a migration, as one another tool kept can, has the rest recorded. The skipped one moves after them in the lock, for deploy to run:
@@ -446,10 +446,10 @@ A database that skipped a migration, as one another tool kept can, has the rest 
 $ reylo migrate history push --url $PROD_URL
 Recording on postgres://db.example.com/app
   + 20261104160000_users_email.sql  recorded: already in place
-✓ Recorded 1 migration, running nothing
+✓ Recorded 1 migration without running it
 ✓ Wrote reylo/reylo.lock: 20261104160000_users_email.sql now runs before 20261103090000_revoke_public.sql, as it did here
 » Development databases ran 20261103090000_revoke_public.sql first
-  To record the lock's new order on one, running nothing:
+  To record the new order on one without running them:
     reylo migrate history push
 » This database hasn't run 20261103090000_revoke_public.sql
   To run it:
@@ -479,10 +479,10 @@ The commands that work on a development database directly:
 Usage: reylo db <command> [flags]
 
 Commands:
-  push                     Synchronize this database with schema.sql (may be destructive)
-    --drop <names>         Accept what it drops: tables, columns and partitions
-    --rename <old>=<new>   Say a table or column was renamed
-    --force                Accept everything it drops
+  push                     Sync this database with schema.sql (may drop data)
+    --drop <names>         Allow dropping these tables, columns or partitions
+    --rename <old>=<new>   Mark a table or column as renamed
+    --force                Allow every drop
     --watch                Push again on each save
   reset                    Rebuild this database from the migrations
   wipe                     Delete every row, keeping the schema
@@ -490,7 +490,7 @@ Commands:
     --schema <name>        A schema to read; repeat for more (Postgres; all by default)
 
 Flags:
-  --url <url>              The database, in place of direct_url
+  --url <url>              Use this database instead of direct_url
   --json                   Print the result as one JSON object
   -h, --help               Print this help
 ```
@@ -537,7 +537,7 @@ $ reylo db push
 ✗ This push drops the column users.nick and its data
   To drop it:
     reylo db push --drop users.nick
-  To accept every destructive change:
+  Accept all destructive changes:
     reylo db push --force
 
 Nothing was changed.
@@ -577,7 +577,7 @@ It checks your files first, then drops everything, empties the history and runs 
 ```terminal
 $ reylo db reset
 Resetting postgres://localhost:5432/app
-  ! Dropped users (2 rows) and emptied the history
+  ! Dropped users (2 rows) and cleared the migration history
   ✓ init.sql                    applied · 5 ms
   ✓ 20261104140347_add_bio.sql  applied · 4 ms
 ✓ Rebuilt from 2 migrations
@@ -592,7 +592,7 @@ It leaves a platform's own tables alone, such as Supabase's `auth.users`:
 ```terminal
 $ reylo db wipe
 ✓ Deleted every row of 2 tables on postgres://localhost:5432/app
-» The schema and the history stay
+» The schema and migration history stay
 ```
 
 ### `introspect`

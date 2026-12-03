@@ -216,10 +216,10 @@ impl Host {
             return Ok(Host { runtime, root: root.to_path_buf(), experimental });
         }
         let program = std::env::var_os("REYLO_NODE").unwrap_or_else(|| "node".into());
-        let refused = |why: &str| Error::new(format!("{}. Reylo Migrate reaches that engine through the project's @tursodatabase/database, and {why}", needs_turso(path)));
+        let refused = |why: &str| Error::new(format!("{}. Reylo Migrate runs that engine through the project's @tursodatabase/database, and {why}", needs_turso(path)));
         // Where the runtime or the package is missing outside a JavaScript project, the advice to
         // install either fits nothing: the refusal states the limit instead.
-        let missing = |advice: String| if javascript_project(root) { refused(&advice) } else { Error::new(format!("{}. Reylo Migrate reaches that engine only through the JavaScript package @tursodatabase/database, which Node resolves from the project. `reylo migrate deploy` to a Turso Cloud URL needs no engine on this machine", needs_turso(path))) };
+        let missing = |advice: String| if javascript_project(root) { refused(&advice) } else { Error::new(format!("{}. Reylo Migrate runs that engine only through Node and the project's @tursodatabase/database.\n  To deploy to a Turso Cloud URL, which needs no engine here:\n    reylo migrate deploy --url <url>", needs_turso(path))) };
         let mut child = Command::new(&program)
             .args(["-e", SCRIPT, "--"])
             .arg(root)
@@ -253,7 +253,7 @@ impl Host {
         request["id"] = id.into();
         let mut line = request.to_string();
         line.push('\n');
-        let input = runtime.input.as_mut().ok_or_else(|| Error::new("the JavaScript runtime that hosts Turso's engine stopped".into()))?;
+        let input = runtime.input.as_mut().ok_or_else(|| Error::new("Turso's JavaScript runtime stopped".into()))?;
         input.write_all(line.as_bytes()).await.map_err(|e| Error::new(e.to_string()))?;
         input.flush().await.map_err(|e| Error::new(e.to_string()))?;
         runtime.answer(id).await.map_err(|(e, _)| e)
@@ -268,15 +268,15 @@ impl Runtime {
         loop {
             let mut line = String::new();
             if self.output.read_line(&mut line).await.map_err(|e| (Error::new(e.to_string()), false))? == 0 {
-                return Err((Error::new("the JavaScript runtime that hosts Turso's engine stopped".into()), false));
+                return Err((Error::new("Turso's JavaScript runtime stopped".into()), false));
             }
             let Some(json) = line.strip_prefix(MARK) else {
                 eprint!("{line}");
                 continue;
             };
-            let answer: serde_json::Value = serde_json::from_str(json).map_err(|e| (Error::new(format!("an answer from the JavaScript runtime that hosts Turso's engine didn't read: {e}")), false))?;
+            let answer: serde_json::Value = serde_json::from_str(json).map_err(|e| (Error::new(format!("couldn't read an answer from Turso's JavaScript runtime: {e}")), false))?;
             if answer["id"].as_u64() != Some(id) {
-                return Err((Error::new(format!("the JavaScript runtime that hosts Turso's engine answered request {} where {id} was asked", answer["id"])), false));
+                return Err((Error::new(format!("Turso's JavaScript runtime answered request {} instead of {id}", answer["id"])), false));
             }
             return match answer.get("error").and_then(|e| e.as_str()) {
                 Some(e) => Err((Error::new(e.to_string()), answer.get("missing").is_some())),
@@ -343,7 +343,7 @@ impl Session for Host {
                         continue;
                     }
                     if let Err(e) = self.call(serde_json::json!({ "op": "probe", "sql": [table, index] })).await {
-                        return Err(Error::new(format!("{} would leave a file Turso's engine can't open again, since it can't read the full-text index it writes back: {}: drop the index before the change, and create it again after", statement.text, e.message)));
+                        return Err(Error::new(format!("{} would leave a file Turso can't open again, since it can't read the full-text index back: {}: drop the index before the change, and create it again after", statement.text, e.message)));
                     }
                 }
             }

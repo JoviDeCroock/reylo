@@ -197,7 +197,7 @@ export async function projectMigrations(root: string): Promise<{ list?: Migratio
   if (both !== undefined) return { error: both, watched };
   if (!existsSync(migrationsDir)) return { watched };
   if (existsSync(oldPath)) {
-    const error = existsSync(lockPath) ? `Both ${shown}/reylo-lock.yaml and ${shown}/reylo.lock are here: ${shown}/reylo.lock is the lock, and ${shown}/reylo-lock.yaml its name before 0.8.0, so keep ${shown}/reylo.lock and delete the other, with git rm ${shown}/reylo-lock.yaml, or rm ${shown}/reylo-lock.yaml in jj` : `The lock's old name is ${shown}/reylo-lock.yaml: rename it to ${shown}/reylo.lock, with git mv ${shown}/reylo-lock.yaml ${shown}/reylo.lock, or mv ${shown}/reylo-lock.yaml ${shown}/reylo.lock in jj`;
+    const error = existsSync(lockPath) ? `Both ${shown}/reylo-lock.yaml and ${shown}/reylo.lock exist: ${shown}/reylo.lock is the lock, and ${shown}/reylo-lock.yaml its name before 0.8.0, so keep ${shown}/reylo.lock and delete the other, with git rm ${shown}/reylo-lock.yaml, or rm ${shown}/reylo-lock.yaml in jj` : `The lock still has its old name, ${shown}/reylo-lock.yaml: rename it to ${shown}/reylo.lock, with git mv ${shown}/reylo-lock.yaml ${shown}/reylo.lock, or mv ${shown}/reylo-lock.yaml ${shown}/reylo.lock in jj`;
     return { error, watched };
   }
   // Every other entry but a hidden one is refused, lock or not (`stray_problem`).
@@ -232,13 +232,13 @@ export async function projectMigrations(root: string): Promise<{ list?: Migratio
     // A migration the lock doesn't list yet is a draft, which only development runs (`lock_problems`).
     const drafts = migrations.filter((n) => !names.includes(n));
     if (drafts.length) {
-      const error = drafts.length === 1 ? `The lock doesn't list ${shown}/migrations/${drafts[0]} yet: run it in development, which locks it, with reylo migrate dev` : `The lock doesn't list ${drafts.length} migrations yet, ${drafts.join(", ")}: run them in development, which locks them, with reylo migrate dev`;
+      const error = drafts.length === 1 ? `The lock doesn't list ${shown}/migrations/${drafts[0]} yet: run it in development to lock it, with reylo migrate dev` : `The lock doesn't list ${drafts.length} migrations yet, ${drafts.join(", ")}: run them in development to lock them, with reylo migrate dev`;
       return { error, watched: [...watched, ...migrations.map((n) => join(migrationsDir, n))] };
     }
     // The checksum of schema.sql from when the migrations last reached it, which a deploy holds it to (`stamp`).
     const schemaSum = read.schema;
     if (schemaSum !== undefined && existsSync(schemaPath) && schemaChecksum(entries.at(-1)?.sum ?? "", readFileSync(schemaPath, "utf8")) !== schemaSum) {
-      return { error: `The schema changed since the lock was written, in ${shown}/schema.sql: if the schema changed, write its migration and run it with reylo migrate new <name> and reylo migrate dev; if only formatting or comments changed, check it again with reylo migrate dev`, watched: [...watched, ...names.map((n) => join(migrationsDir, n))] };
+      return { error: `The schema changed since the lock was written, in ${shown}/schema.sql: if the schema changed, write and run a migration with reylo migrate new <name> and reylo migrate dev; if only formatting or comments changed, update the lock with reylo migrate dev`, watched: [...watched, ...names.map((n) => join(migrationsDir, n))] };
     }
   } else {
     names = migrations;

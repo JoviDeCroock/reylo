@@ -40,8 +40,8 @@ test("await migrate() runs reylo migrate deploy, resolves to what it ran, and re
     assert.deepEqual(await migrate(turso), []);
     // A draft refuses the deploy, with what to do about it.
     writeFileSync(join(root, "reylo", "migrations", "20991231000000_draft.sql"), "alter table users add column bio text;\n");
-    await assert.rejects(migrate({ url: "file:./prod.sqlite" }), /^Error: reylo migrate deploy refused: The lock doesn't list 20991231000000_draft\.sql yet\n  Run it in development, which locks it: reylo migrate dev/);
-    await assert.rejects(migrate(turso), /^Error: reylo migrate deploy refused:\n✗ The lock doesn't list 20991231000000_draft\.sql yet\n  Run it in development, which locks it:\n    reylo migrate dev\n\nNothing was changed\.$/);
+    await assert.rejects(migrate({ url: "file:./prod.sqlite" }), /^Error: reylo migrate deploy refused: The lock doesn't list 20991231000000_draft\.sql yet\n  Run it in development to lock it: reylo migrate dev/);
+    await assert.rejects(migrate(turso), /^Error: reylo migrate deploy refused:\n✗ The lock doesn't list 20991231000000_draft\.sql yet\n  Run it in development to lock it:\n    reylo migrate dev\n\nNothing was changed\.$/);
     await turso.close();
     rmSync(join(root, "reylo", "migrations", "20991231000000_draft.sql"));
     // A database changed by hand refuses it, naming the change as the command line does.
@@ -59,7 +59,7 @@ test("await migrate() runs reylo migrate deploy, resolves to what it ran, and re
     const prod = new DatabaseSync(join(root, "prod.sqlite"));
     prod.exec("insert into users (name) values ('ada'), ('ada')");
     prod.close();
-    await assert.rejects(migrate({ url: "file:./prod.sqlite" }), /^Error: reylo migrate deploy failed: The migration \d{14}_unique_name\.sql failed and was rolled back\n  UNIQUE constraint failed: users\.name\n  Nothing was recorded, so the next deploy runs it again\.\n  Fix the file, lock the fix and deploy again: reylo migrate dev, then reylo migrate deploy\n  If another database already ran it, write a new migration instead: reylo migrate new <name>$/);
+    await assert.rejects(migrate({ url: "file:./prod.sqlite" }), /^Error: reylo migrate deploy failed: The migration \d{14}_unique_name\.sql failed and was rolled back\n  UNIQUE constraint failed: users\.name\n  Nothing was recorded, so the next deploy runs it again\.\n  Fix the file, update the lock, then deploy again: reylo migrate dev, then reylo migrate deploy\n  If another database already ran it, write a new migration instead: reylo migrate new <name>$/);
   } finally {
     process.chdir(was);
   }

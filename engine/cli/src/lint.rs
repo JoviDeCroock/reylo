@@ -10,15 +10,14 @@ use reylo_migrate::commands::paint;
 
 pub const USAGE: &str = "Usage: reylo lint <file.sql | directory | 'glob' | -> ... [--url <url>]
 
-Plans each statement with EXPLAIN and reports filters or joins that scan a whole table
-without an index. Nothing executes and no rows are needed, so a development database works.
+Checks each statement with EXPLAIN and reports filters or joins that read a whole table
+without an index. Nothing runs and no rows are needed, so a development database works.
 
 Directories are searched for .sql files, quoted globs are expanded by Reylo, and - reads
-one statement from standard input. Supports Postgres, MySQL and SQLite (ClickHouse is
-skipped).
+one statement from standard input. Supports Postgres, MySQL and SQLite, not ClickHouse.
 
 Exit codes:
-  0  Every checked filter and join uses an index
+  0  An index can serve every checked filter and join
   1  At least one unindexed filter or join, or a statement error
   2  Cannot reach the database or read the input";
 
@@ -56,7 +55,7 @@ async fn lint_all(target: &Target) -> i32 {
     // ClickHouse's one index is the sort key its parts are stored in, and an analytic query reads
     // every part of a table as its ordinary plan, so there is nothing to check.
     if target.dialect == "clickhouse" {
-        eprintln!("reylo lint: ClickHouse isn't checked: its one index is the sort key, and reading every part of a table is its ordinary plan");
+        eprintln!("reylo lint: ClickHouse isn't checked: its only index is the sort key, and reading a whole table is normal there");
         return 0;
     }
     let mut session = match target.open().await {
@@ -107,15 +106,15 @@ async fn lint_all(target: &Target) -> i32 {
     }
     if scanning > 0 {
         let read = if scanning == 1 { "reads" } else { "read" };
-        println!("{} {scanning} of {} {read} every row of a table that an index could narrow", paint("red", "✗"), statements(total));
+        println!("{} Missing indexes: {scanning} of {} {read} every row of a table", paint("red", "✗"), statements(total));
     }
     if unread > 0 {
-        let (has, their) = if unread == 1 { ("has", "its plan wasn't") } else { ("have", "their plans weren't") };
-        println!("{} {} {has} a diagnostic, so {their} read", paint("red", "✗"), statements(unread));
+        let has = if unread == 1 { "has" } else { "have" };
+        println!("{} Not checked: {} {has} an error", paint("red", "✗"), statements(unread));
     }
     // A statement MySQL planned only in part is no statement every filter of which an index serves.
     if scanning + unread == 0 && total > partial {
-        println!("{} An index serves every filter and join in {}", paint("green", "✓"), statements(total - partial));
+        println!("{} An index can serve every filter and join in {}", paint("green", "✓"), statements(total - partial));
     }
     i32::from(scanning + unread > 0)
 }

@@ -18,13 +18,16 @@ import type { Library } from "./codecs.ts";
 
 export const GENERATE_TYPESCRIPT_USAGE = `Usage: reylo generate typescript <file.sql | directory | 'glob'> ... --out <file.ts>
 
-Writes every .sql file's query into one TypeScript module, typed by the project's database: an
-export each, named after its file in camelCase, so get_user.sql is getUser, with its parameters'
-and row's types as getUser.Params and getUser.Row. Two files with one name fail. A directory is
-searched for .sql files, leaving out node_modules, dist, build, out, target, coverage, hidden
-directories and what git ignores in it, unless git ignores the directory itself; a glob in quotes
-is expanded by Reylo. The module imports reylo's run time and needs no build step or content
-mapper. Exits with 1 when any statement fails, writing nothing.`;
+Writes every .sql file's query into one TypeScript module, typed by the project's database. Each
+is an export named after its file in camelCase: get_user.sql is getUser, with getUser.Params and
+getUser.Row as its types. Two files with one name fail.
+
+A directory is searched for .sql files, skipping node_modules, dist, build, out, target, coverage,
+hidden directories and what git ignores (unless git ignores the directory itself). A glob in
+quotes is expanded by Reylo.
+
+The module imports reylo's run time and needs no build step or content mapper. Exits with 1 when
+any statement fails, writing nothing.`;
 
 /** The first line of the file the generator writes, which it looks for before it writes over one. */
 const MARK = "// Written by `reylo generate typescript`";

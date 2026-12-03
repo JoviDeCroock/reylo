@@ -16,15 +16,14 @@ import { playResult, type PlayResult } from "./play-result.ts";
 
 export const PLAY_USAGE = `Usage: reylo play [--port <n>] [--no-open]
 
-Serves the playground on http://127.0.0.1: a query editor whose Params, Returns and errors are
-Reylo's analysis of the query against the project's database, at every keystroke. Nothing is run.
-The database is the project's own, the one the type check reads; with none, it says how to set it.
-It opens the page in the browser; --no-open leaves it closed, for a script or an agent.
+Serves the playground on http://127.0.0.1: a query editor that shows the Params, Returns and
+errors Reylo infers from the project's database as you type. Nothing is run. It opens the page
+in the browser; --no-open leaves it closed, for a script or an agent.
 
-  http://127.0.0.1:<port>/?q=<sql>              the page, with a query in it
-  GET  /api/analyze?q=<sql>                       a query's Params, Returns and diagnostics, as JSON
-  POST /api/analyze  {"sql": "<sql>"}             the same
-  GET  /api/schema                                the tables, their columns, functions and types`;
+  http://127.0.0.1:<port>/?q=<sql>              The page, with a query in it
+  GET  /api/analyze?q=<sql>                       A query's Params, Returns and diagnostics, as JSON
+  POST /api/analyze  {"sql": "<sql>"}             The same
+  GET  /api/schema                                The tables, their columns, functions and types`;
 
 /** What answers the page: the dialect, a line saying which database, the schema it shows, and each statement's analysis. */
 type Backend = {
@@ -59,7 +58,7 @@ export async function play(args: string[]): Promise<number> {
   }
   const { url, label, notice } = running;
   if (notice) console.log(styleText("yellow", notice));
-  console.log(`${styleText("bold", "Reylo playground")} at ${styleText("cyan", url)}\n${styleText("dim", `${label}. The API: GET ${url}api/analyze?q=<sql>. Ctrl-C stops it.`)}`);
+  console.log(`${styleText("bold", "Reylo playground")} at ${styleText("cyan", url)}\n${styleText("dim", `${label}. API: GET ${url}api/analyze?q=<sql>. Press Ctrl-C to stop.`)}`);
   if (options.open) openBrowser(url);
   await new Promise<void>((done) => {
     process.once("SIGINT", done);
@@ -75,7 +74,7 @@ export type Playground = { url: string; label: string; notice?: string; close():
 export async function startPlay(options: { port?: number | undefined; cwd?: string; env?: Record<string, string | undefined> } = {}): Promise<Playground> {
   const cwd = options.cwd ?? process.cwd();
   const page = pageDir(cwd);
-  if (!page) throw new Error("the playground's page is not in this install of reylo; reinstall reylo.");
+  if (!page) throw new Error("the playground's page is missing from this install; reinstall reylo.");
   const backend = await openBackend(cwd, options.env ?? process.env);
   const server = createServer((req, res) => {
     handle(req, res, backend, page, () => server.address()).catch((e: unknown) => send(res, 500, { error: (e as Error).message }));
@@ -83,7 +82,7 @@ export async function startPlay(options: { port?: number | undefined; cwd?: stri
   const port = await listen(server, options.port);
   if (port === undefined) {
     await backend.close();
-    throw new Error(`port ${options.port ?? DEFAULT_PORT} is in use; name another with --port.`);
+    throw new Error(`port ${options.port ?? DEFAULT_PORT} is in use; pick another with --port.`);
   }
   return {
     url: `http://127.0.0.1:${port}/`,
@@ -135,7 +134,7 @@ async function openBackend(cwd: string, env: Record<string, string | undefined>)
   const { project } = session;
   if (project.error || !project.url) {
     await session.close();
-    throw new Error(project.error ?? `${project.missingUrl} reylo play reads the project's own database; to try Reylo without one, open https://reylo.dev/play.`);
+    throw new Error(project.error ?? `${project.missingUrl} The playground reads the project's database; to try Reylo without one, open https://reylo.dev/play.`);
   }
   return databaseBackend(session);
 }

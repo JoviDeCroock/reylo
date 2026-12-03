@@ -57,7 +57,7 @@ pub fn target(url: &str) -> Result<Target, Error> {
         _ => false,
     };
     if rest.is_empty() || rest.contains('@') {
-        return Err(Error::new(format!("a libSQL URL names its server as libsql://<host>, its token in ?authToken=: {}", identity(url))));
+        return Err(Error::new(format!("a libSQL URL is libsql://<host>?authToken=<token>: {}", identity(url))));
     }
     Ok(Target { base: format!("{}://{rest}", if secure { "https" } else { "http" }), token })
 }
@@ -216,9 +216,9 @@ impl Remote {
             if let Some(token) = &self.target.token {
                 request = request.header("Authorization", format!("Bearer {token}"));
             }
-            let mut response = request.send(&body).map_err(|e| Error::new(format!("cannot reach the libSQL server at {}: {e}", self.target.base)))?;
+            let mut response = request.send(&body).map_err(|e| Error::new(format!("couldn't reach the libSQL server at {}: {e}", self.target.base)))?;
             let status = response.status().as_u16();
-            let text = response.body_mut().with_config().limit(1 << 30).read_to_string().map_err(|e| Error::new(format!("the libSQL server at {} answered unreadably: {e}", self.target.base)))?;
+            let text = response.body_mut().with_config().limit(1 << 30).read_to_string().map_err(|e| Error::new(format!("couldn't read what the libSQL server at {} answered: {e}", self.target.base)))?;
             let answer: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
             if status != 200 {
                 // sqld puts its message in `message`, Turso Cloud in `error`.
@@ -232,13 +232,13 @@ impl Remote {
                         retried = true;
                         continue;
                     }
-                    return Err(Error::new("the libSQL server ended this connection inside a transaction, which it rolled back: it was idle too long".into()));
+                    return Err(Error::new("the libSQL server rolled back this transaction: the connection was idle too long".into()));
                 }
                 // Turso Cloud refuses a token it can't read with a 400, which names the JWT.
                 let refused = matches!(status, 401 | 403) || message.starts_with("JWT error");
                 return Err(Error::new(match status {
                     _ if refused => format!("the libSQL server at {} refused the auth token: {message}. Put the database's token in the URL, as ?authToken=…", self.target.base),
-                    404 => format!("no libSQL server answers at {} (its Hrana 3 pipeline answered 404)", self.target.base),
+                    404 => format!("no libSQL server answers at {} (HTTP 404)", self.target.base),
                     _ => format!("the libSQL server at {} answered {status}: {message}", self.target.base),
                 }));
             }
@@ -288,7 +288,7 @@ fn text(value: &Value) -> Result<Option<String>, Error> {
         Some("float") => value["value"].as_f64().map(|f| f.to_string()),
         Some("text") => value["value"].as_str().map(String::from),
         Some("blob") => Some(String::from_utf8_lossy(&base64(value["base64"].as_str().unwrap_or_default())?).into_owned()),
-        Some(other) => return Err(Error::new(format!("the libSQL server sent a value of a type it has none of: {other}"))),
+        Some(other) => return Err(Error::new(format!("the libSQL server sent a value of unknown type {other}"))),
     })
 }
 
@@ -439,7 +439,7 @@ mod tests {
         let mut remote = Remote::open(&url).unwrap();
         remote.exec("begin").unwrap();
         let error = remote.rows("select 1 as x").unwrap_err().message;
-        assert!(error.contains("inside a transaction, which it rolled back"), "{error}");
+        assert!(error.contains("rolled back this transaction"), "{error}");
     }
 
     /// Turso Cloud refuses a token it can't read with a 400 naming the JWT: the message says the

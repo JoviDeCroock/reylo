@@ -75,14 +75,14 @@ pub(crate) async fn next<'t>(db: &mut Db, text: &'t str) -> Result<(&'t str, &'t
     // What a `prepare` gives `execute` to run is held as what it is, as the server reads it then.
     if kind(&tree) == "PreparedStmt" {
         if !session.charset.starts_with("utf8") {
-            return Err(Error::new(format!("{}\nThe session reads text as {}, which the text it prepares is converted from, so what it runs can't be told.\n{AGAIN}", crate::sql::shown(one), session.charset)));
+            return Err(Error::new(format!("{}\nThe session's character set {} converts the SQL it prepares, so Reylo can't tell what it runs.\n{AGAIN}", crate::sql::shown(one), session.charset)));
         }
         let source = tree.nodes.iter().find(|n| !n.leaf && n.kind != syntax::ERROR_KIND && syntax::mysql::kind_name(n.kind) == "PrepareSQL").map(|n| &one[n.start as usize..n.end as usize]);
         let prepared = match source {
             Some(source) => prepared(db, source).await,
             None => None,
         };
-        let Some(prepared) = prepared else { return Err(Error::new(format!("{}\nThe text it prepares can't be read, so what it runs can't be told.\n{AGAIN}", crate::sql::shown(one)))) };
+        let Some(prepared) = prepared else { return Err(Error::new(format!("{}\nReylo can't read the SQL it prepares, so it can't tell what it runs.\n{AGAIN}", crate::sql::shown(one)))) };
         let mut sets = true;
         if let Some(text) = prepared {
             let inner = syntax::mysql::parse_tree_with(&text, session.options());
@@ -294,7 +294,7 @@ impl Session {
         let said: Vec<&str> = rows.first().and_then(|row| row.first()).unwrap_or_default().split('/').collect();
         match said.as_slice() {
             [version, charset, mode] if version.starts_with(|c: char| c.is_ascii_digit()) && charset.starts_with(|c: char| c.is_ascii_lowercase()) => Ok(Session { mode: mode.to_string(), charset: charset.to_string(), version: version.to_string() }),
-            _ => Err(Error::new("The shadow's session doesn't say how it reads SQL.".into())),
+            _ => Err(Error::new("Couldn't read the session's settings.".into())),
         }
     }
 
@@ -443,7 +443,7 @@ pub(crate) async fn readable(db: &mut Db) -> Result<(), Error> {
     if strings == "on" && encoding.eq_ignore_ascii_case("UTF8") {
         return Ok(());
     }
-    Err(Error::new(format!("The shadow's session reads text with standard_conforming_strings {strings} and client_encoding {encoding}, as a migration before set it, so what the next one does can't be told.\n{AGAIN}")))
+    Err(Error::new(format!("An earlier migration set standard_conforming_strings to {strings} and client_encoding to {encoding}, so Reylo can't tell what the next one does.\n{AGAIN}")))
 }
 
 #[cfg(test)]

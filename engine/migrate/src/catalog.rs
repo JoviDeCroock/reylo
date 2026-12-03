@@ -1245,7 +1245,7 @@ pub(crate) async fn in_flights<T>(db: &mut Db, pin: &[String], restore: &[String
         }
         reads.answers.extend(asked.into_iter().zip(answered).chain(last.into_iter().zip(lasts)));
     }
-    Err(Error::new("the catalog's reads kept asking for more after each answer".into()))
+    Err(Error::new("couldn't finish reading the schema".into()))
 }
 
 /// Postgres's rendering of an expression as Postgres renders it once it reads that rendering back.
