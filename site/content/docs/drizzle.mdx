@@ -390,9 +390,12 @@ Reylo Migrate splits new constraints into two migrations so neither blocks write
 
 ```terminal
 $ reylo migrate new database_rules
-✓ Wrote 2 migrations, so that none blocks writes to a table while it reads every row:
-    reylo/migrations/20261201003223_database_rules.sql
-    reylo/migrations/20261201003224_database_rules_2.sql
+✓ Wrote reylo/migrations/20261201003223_database_rules.sql
+✓ Wrote reylo/migrations/20261201003224_database_rules_2.sql
+  ~ column users.id
+  + constraint comments_postId_posts_id_fk on comments
+  + constraint users_settings_check on users
+  + constraint users_status_check on users
 ```
 
 ### Timestamps
@@ -499,17 +502,21 @@ Before deploying new constraints, dry-run the deploy against production to catch
 
 ```terminal
 $ reylo migrate deploy --dry-run --url $PROD_URL -- tsc --noEmit --runExternalCode
+✓ This database is as its migrations left it
+✓ The migrations match reylo/schema.sql
 ✓ Tried each of 2 pending migrations on a shadow database:
     · 20261201003223_database_rules.sql
     · 20261201003224_database_rules_2.sql
-      ✗ It fails on this database: 1 row breaks users_status_check
-        List them:
-          select * from users where not (status = ANY (ARRAY['active'::text, 'banned'::text]));
       ✗ It fails on this database: 1 row breaks comments_postId_posts_id_fk
         List them:
           select c.* from comments as c where c."postId" is not null and not exists (select 1 from posts as p where p.id = c."postId");
+      ✗ It fails on this database: 1 row breaks users_status_check
+        List them:
+          select * from users where not (status = ANY (ARRAY['active'::text, 'banned'::text]));
 
 ✗ The deploy would fail on rows this database holds
+  Fix the rows, or the migration where no database has run it yet, then try again:
+    reylo migrate deploy --dry-run
 ```
 
 Keep three things in mind while Drizzle still reads any table:

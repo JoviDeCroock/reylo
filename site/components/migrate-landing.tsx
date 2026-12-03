@@ -397,7 +397,7 @@ const RENAMES: Script = [
   'Nothing was changed.',
   '$ reylo migrate new rename_title --rename posts.title=heading',
   '✓ Wrote reylo/migrations/20261104150000_rename_title.sql',
-  '  ~ column posts.[-title-]{+heading+} character varying([-100-]{+200+})',
+  '  ~ column posts.title → heading',
 ];
 
 /** With no schema.sql: DDL run on the database, the migration written from what it changed (`#edit` fills the editor above), and the migration recorded as run. */
@@ -453,7 +453,7 @@ const PUSH: Script = [
   '✓ This database matches reylo/schema.sql',
   '$ reylo migrate new add_nick',
   '✓ Wrote reylo/migrations/20261104150000_add_nick.sql',
-  '  + column users.nick text',
+  '  + column users.nick',
 ];
 
 const HAND_CHANGE: Script = [

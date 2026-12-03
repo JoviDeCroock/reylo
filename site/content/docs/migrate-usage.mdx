@@ -319,7 +319,7 @@ Nothing was changed.
 
 $ reylo migrate new drop_bio --drop users.bio
 ✓ Wrote reylo/migrations/20261104150000_drop_bio.sql
-  - column users.bio text
+  - column users.bio
 
   ! Drops the column users.bio and its data
 ```
@@ -330,9 +330,6 @@ A table is named alone:
 $ reylo migrate new drop_tags --drop tags
 ✓ Wrote reylo/migrations/20261104150000_drop_tags.sql
   - table tags
-      id integer not null
-      name text not null
-      primary key (id)
 
   ! Drops the table tags and its rows
 ```
@@ -355,7 +352,7 @@ It's written as a rename, and says so:
 ```terminal
 $ reylo migrate new rename_bio
 ✓ Wrote reylo/migrations/20261104150000_rename_bio.sql
-  ~ column users.[-bio-]{+about+} text
+  ~ column users.bio → about
 
   ! Written as a rename, keeping its rows
     If they're different columns, delete the file, then:
@@ -397,7 +394,7 @@ Nothing was changed.
 
 $ reylo migrate new rename_title --rename posts.title=heading
 ✓ Wrote reylo/migrations/20261104150000_rename_title.sql
-  ~ column posts.[-title-]{+heading+} character varying([-100-]{+200+})
+  ~ column posts.title → heading
 ```
 
 Several at once are asked together:
@@ -435,9 +432,9 @@ Nothing was changed.
 
 $ reylo migrate new tidy_columns --rename posts.title=heading --drop users.bio
 ✓ Wrote reylo/migrations/20261104150000_tidy_columns.sql
-  ~ column posts.[-title-]{+heading+} character varying([-100-]{+200+})
-  + column users.about text
-  - column users.bio character varying(200)
+  ~ column posts.title → heading
+  + column users.about
+  - column users.bio
 
   ! Drops the column users.bio and its data
 ```
@@ -465,7 +462,7 @@ It's written as a rename, including objects named after the table:
 ```terminal
 $ reylo migrate new rename_users
 ✓ Wrote reylo/migrations/20261104150000_rename_users.sql
-  ~ table [-users-]{+accounts+}
+  ~ table users → accounts
 
   ! Written as a rename, keeping its rows
     If they're different tables, delete the file, then:
@@ -505,9 +502,9 @@ Nothing was changed.
 
 $ reylo migrate new invoices --drop invoices.note --rename orders=invoices
 ✓ Wrote reylo/migrations/20261104150000_invoices.sql
-  ~ table [-orders-]{+invoices+}
-  + column invoices.paid_at timestamp with time zone
-  - column orders.note text
+  ~ table orders → invoices
+  + column invoices.paid_at
+  - column orders.note
 
   ! Drops the column invoices.note and its data
 ```
@@ -533,7 +530,7 @@ Write its migration:
 ```terminal
 $ reylo migrate new index_order_email
 ✓ Wrote reylo/migrations/20261201003835_index_order_email.sql
-  + index orders_email on orders (email)
+  + index orders_email on orders
 ```
 
 The migration builds it with `concurrently`:
@@ -557,10 +554,9 @@ Write its migrations:
 
 ```terminal
 $ reylo migrate new check_order_total
-✓ Wrote 2 migrations, so that none blocks writes to a table while it reads every row:
-    reylo/migrations/20261201003839_check_order_total.sql
-    reylo/migrations/20261201003840_check_order_total_2.sql
-  + constraint orders_total_check on orders: check ((total >= (0)::numeric))
+✓ Wrote reylo/migrations/20261201003839_check_order_total.sql
+✓ Wrote reylo/migrations/20261201003840_check_order_total_2.sql
+  + constraint orders_total_check on orders
 ```
 
 The first checks existing rows without blocking writes before adding the check, and the second validates it:
@@ -610,7 +606,7 @@ Nothing was changed.
 
 $ reylo migrate new widen_amount --blocking
 ✓ Wrote reylo/migrations/20261104150000_widen_amount.sql
-  ~ column payments.amount [-integer-]{+bigint+} not null
+  ~ column payments.amount
 
   ! It rewrites payments, copying every row while it blocks reads and writes to it
 ```
@@ -654,8 +650,8 @@ Run it:
 ```terminal
 $ reylo migrate new dates_only --drop events.price,events.starts_at --blocking
 ✓ Wrote reylo/migrations/20261104150000_dates_only.sql
-  ~ column events.price numeric(10,[-2-]{+0+})
-  ~ column events.starts_at [-timestamp with time zone-]{+date+} not null
+  ~ column events.price
+  ~ column events.starts_at
 
   ! It rewrites events, copying every row while it blocks reads and writes to it
   ! Column events.price changes from numeric(10,2) to numeric(10,0), which rounds to whole numbers
@@ -747,7 +743,7 @@ $ reylo run 'alter table users add column bio text'
 
 $ reylo migrate new add_bio
 ✓ Wrote reylo/migrations/20261104140347_add_bio.sql
-  + column users.bio text
+  + column users.bio
 
 $ reylo migrate dev
 Applying to postgres://localhost:5432/app

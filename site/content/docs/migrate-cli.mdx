@@ -447,7 +447,7 @@ $ reylo migrate history push --url $PROD_URL
 Recording on postgres://db.example.com/app
   + 20261104160000_users_email.sql  recorded: already in place
 ✓ Recorded 1 migration, running nothing
-✓ Wrote reylo/reylo.lock: 20261103090000_revoke_public.sql now runs after 20261104160000_users_email.sql, which this database ran without it
+✓ Wrote reylo/reylo.lock: 20261104160000_users_email.sql now runs before 20261103090000_revoke_public.sql, as it did here
 » Development databases ran 20261103090000_revoke_public.sql first
   To record the lock's new order on one, running nothing:
     reylo migrate history push

@@ -365,11 +365,10 @@ Reylo Migrate splits the migration in two so neither blocks writes while validat
 
 ```terminal
 $ reylo migrate new tags_not_null
-✓ Wrote 2 migrations, so that none blocks writes to a table while it reads every row:
-    reylo/migrations/20261126053029_tags_not_null.sql
-    reylo/migrations/20261126053030_tags_not_null_2.sql
-  ~ column users.tags text[]{+ not null+}
-  + constraint users_tags_no_nulls on users: check ((array_position(tags, null::text) is null))
+✓ Wrote reylo/migrations/20261126053029_tags_not_null.sql
+✓ Wrote reylo/migrations/20261126053030_tags_not_null_2.sql
+  ~ column users.tags
+  + constraint users_tags_no_nulls on users
 ```
 
 ## Migrations

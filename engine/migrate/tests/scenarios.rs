@@ -1062,7 +1062,7 @@ async fn new_without_schema_sql_writes_what_the_database_has(mut p: P) {
     p.output();
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "tags", &Default::default(), log).await).await, 0, "{}", p.peek());
     // It says what the migration changes.
-    assert_has!(p.output(), r"✓ Wrote \S*_tags\.sql\n(?:  \+ [^\n]+\n)*  \+ table tags[^\n]*\n      id ");
+    assert_has!(p.output(), r"✓ Wrote \S*_tags\.sql\n(?:  \+ [^\n]+\n)*  \+ table tags(\n|$)");
     let written = p.files().into_iter().find(|f| f.ends_with("_tags.sql")).unwrap();
     let sql = std::fs::read_to_string(p.dir.join("migrations").join(&written)).unwrap();
     assert_has!(&sql, r"(?i)create table [^\n]*tags");
@@ -3343,7 +3343,7 @@ async fn create_resolves_the_names_drop_gives(mut p: P) {
 }
 
 /// An object whose definition alone changed, a constraint's or a column's type, is one line changed
-/// in place in the summary, its changed words marked, rather than a drop and an add.
+/// in place in the summary, by its name alone, rather than a drop and an add.
 async fn create_shows_an_object_changed_in_place_on_one_line(mut p: P) {
     let id = p.t.id;
     p.file("20261027100000_t.sql", &format!("create table products (id {id}, price integer not null, label varchar(20), constraint products_price_check check (price >= 0));"));
@@ -3353,8 +3353,8 @@ async fn create_shows_an_object_changed_in_place_on_one_line(mut p: P) {
     let choices = reylo_migrate::Choices { blocking: true, ..Default::default() };
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "tighten", &choices, log).await).await, 0, "{}", p.peek());
     let out = p.output();
-    assert_has!(&out, r"\n  ~ (?:constraint products_price_check on products: check|check products products_price_check) \(\(?`?price`? >\[-=-\] 0\)?\)(?:\n|$)");
-    assert_has!(&out, r"\n  ~ column products\.label (?:character varying|varchar) ?\(\[-20-\]\{\+40\+\}\)");
+    assert_has!(&out, r"\n  ~ (?:constraint products_price_check on products|check products products_price_check)(?:\n|$)");
+    assert_has!(&out, r"\n  ~ column products\.label(?:\n|$)");
     assert!(!has(&out, r"\n  [-+] (?:constraint|check|column) "), "{out}");
 }
 
@@ -3367,8 +3367,8 @@ async fn create_lists_every_rename_it_assumes(mut p: P) {
     p.schema(&format!("create table users (id {id}, about {text}); create table posts (id {id}, heading {text});"));
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "names", &Default::default(), log).await).await, 0, "{}", p.peek());
     let out = p.output();
-    assert_has!(&out, r"\n  ~ column posts\.\[-title-\]\{\+heading\+\} ");
-    assert_has!(&out, r"\n  ~ column users\.\[-bio-\]\{\+about\+\} ");
+    assert_has!(&out, r"\n  ~ column posts\.title → heading(?:\n|$)");
+    assert_has!(&out, r"\n  ~ column users\.bio → about(?:\n|$)");
     assert_has!(&out, r"  ! Written as renames, keeping their rows\n    Where any aren't renames, delete the file, then:\n      reylo migrate new [a-z_]+ --drop posts\.title,users\.bio");
 }
 
@@ -3474,7 +3474,7 @@ async fn create_asks_about_a_column_replaced_by_one_of_another_type(mut p: P) {
     // Taken as a rename, its values are converted, keeping its rows, as the command says.
     let choices = choices_of(&command(&out, "To rename the column"));
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "label", &choices, log).await).await, 0, "{}", p.peek());
-    assert_has!(p.output(), r"\n  ~ column users\.\[-score-\]\{\+label\+\} ");
+    assert_has!(p.output(), r"\n  ~ column users\.score → label(?:\n|$)");
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
     assert_eq!(p.rows("select label from users").await[0].text("label"), "7");
     p.output();
@@ -3731,7 +3731,7 @@ async fn create_renames_a_table_keeping_its_rows(mut p: P) {
     p.schema(&format!("create table accounts (id {id}, email {text}); create table posts (id {int}, user_id {int}, foreign key (user_id) references accounts (id));"));
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "accounts", &Default::default(), log).await).await, 0, "{}", p.peek());
     let out = p.output();
-    assert_has!(&out, r"✓ Wrote [^\n]+\n  ~ table \[-users-\]\{\+accounts\+\}[^\n]*\n(?:  [-+~] [^\n]+\n)*\n  ! Written as a rename, keeping its rows\n    If they're different tables, delete the file, then:");
+    assert_has!(&out, r"✓ Wrote [^\n]+\n  ~ table users → accounts[^\n]*\n(?:  [-+~] [^\n]+\n)*\n  ! Written as a rename, keeping its rows\n    If they're different tables, delete the file, then:");
     assert!(!out.contains("column users.email") && !out.contains("column accounts.email"), "a column that only moves with its table isn't listed: {out}");
     let sql = sql_of(&p, "accounts");
     assert!(sql.contains("rename to accounts") && !sql.contains("drop table"), "{sql}");
@@ -3752,9 +3752,9 @@ async fn create_renames_a_table_keeping_its_rows(mut p: P) {
     // Both renames read as renames, the column's under the table's new name, named as --rename names
     // it through the table's old name.
     let out = p.output();
-    assert_has!(&out, r"  ~ table \[-accounts-\]\{\+members\+\}\n");
-    assert_has!(&out, r"  ~ column members\.\[-email-\]\{\+address\+\} ");
-    assert!(!out.contains("column members.address") && !out.contains("column accounts.email") && !out.contains("column members.email"), "{out}");
+    assert_has!(&out, r"  ~ table accounts → members(?:\n|$)");
+    assert_has!(&out, r"  ~ column members\.email → address(?:\n|$)");
+    assert!(!has(&out, r"\n  [-+] column (?:members\.address|accounts\.email|members\.email)"), "{out}");
     p.output();
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
     assert_eq!(p.rows("select address from members").await[0].text("address"), "a");
@@ -3782,7 +3782,7 @@ async fn create_renames_a_not_null_column_with_its_table(mut p: P) {
     // the new table's name with it.
     let choices = reylo_migrate::Choices { rename: vec![("accounts".into(), "members".into())], ..Default::default() };
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "members", &choices, log).await).await, 0, "{}", p.peek());
-    assert_has!(p.output(), r"  ~ column members\.\[-email-\]\{\+address\+\} ");
+    assert_has!(p.output(), r"  ~ column members\.email → address(?:\n|$)");
     take_back(&p);
     // The column's rename stated through either table name reaches schema.sql.
     for old in ["members.email", "accounts.email"] {
@@ -3806,7 +3806,7 @@ async fn create_renames_a_not_null_column_with_its_table(mut p: P) {
     p.schema(&format!("create table {long} (id {id}, contact {text} not null, joined {int}, since {int});"));
     let choices = reylo_migrate::Choices { rename: vec![("members".into(), long.clone())], ..Default::default() };
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "long", &choices, log).await).await, 0, "{}", p.peek());
-    assert_has!(p.output(), &format!(r"  ~ column {long}\.\[-address-\]\{{\+contact\+\}} "));
+    assert_has!(p.output(), &format!(r"  ~ column {long}\.address → contact(?:\n|$)"));
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
     assert_eq!(p.rows(&format!("select contact from {long}")).await[0].text("contact"), "a");
     p.output();
@@ -3851,7 +3851,7 @@ async fn create_offers_no_rename_to_a_column_another_table_renames_onto(mut p: P
     assert!(!out.contains("renamed instead") && !out.contains("posts.heading") && !out.contains("posts.title"), "{out}");
     let choices = reylo_migrate::Choices { drop: vec!["users.profile".into()], ..Default::default() };
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "step3", &choices, log).await).await, 0, "{}", p.peek());
-    assert_has!(p.output(), r"\n  ~ column posts\.\[-title-\]\{\+heading\+\} ");
+    assert_has!(p.output(), r"\n  ~ column posts\.title → heading(?:\n|$)");
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
     assert_eq!(p.rows("select heading from published_posts").await[0].text("heading"), "Hello");
 }
@@ -4490,7 +4490,7 @@ async fn create_states_what_it_drops_and_renames(mut p: P) {
     // Dropping one leaves the other alone with its definition: renamed, keeping its rows.
     let choices = create(&["users.legacy"], &[]);
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "tidy", &choices, log).await).await, 0, "{}", p.peek());
-    assert_has!(p.output(), r"  ~ column users\.\[-middle_name-\]\{\+nickname\+\}[^\n]*\n(?:  [-+~] [^\n]+\n)*\n(?:  ! [^\n]+\n)*  ! Written as a rename, keeping its rows\n    If they're different columns, delete the file, then:\n      reylo migrate new tidy --drop users\.legacy,users\.middle_name");
+    assert_has!(p.output(), r"  ~ column users\.middle_name → nickname[^\n]*\n(?:  [-+~] [^\n]+\n)*\n(?:  ! [^\n]+\n)*  ! Written as a rename, keeping its rows\n    If they're different columns, delete the file, then:\n      reylo migrate new tidy --drop users\.legacy,users\.middle_name");
     let sql = made(&p).iter().map(|f| std::fs::read_to_string(p.dir.join("migrations").join(f)).unwrap()).collect::<String>();
     assert!(sql.contains("rename column middle_name to nickname") && sql.contains("drop column legacy"), "{sql}");
     take_back(&p);
@@ -7106,7 +7106,7 @@ mod adversarial {
         p.output();
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "tablefunc", &Default::default(), log).await).await, 0, "{}", p.peek());
         let out = p.output();
-        assert_has!(&out, r"✓ Wrote \S*_tablefunc\.sql\n  \+ extension tablefunc ");
+        assert_has!(&out, r"✓ Wrote \S*_tablefunc\.sql\n  \+ extension tablefunc(\n|$)");
         assert!(!out.contains("crosstab"), "{out}");
     }
 
@@ -8524,7 +8524,7 @@ mod adversarial {
         );
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "tighten", &Default::default(), log).await).await, 0, "{}", p.peek());
         let out = p.output();
-        assert_has!(&out, r"✓ Wrote \d+ migrations, so that none blocks writes to a table while it reads every row:");
+        assert_has!(&out, r"✓ Wrote [^\n]+_tighten\.sql\n✓ Wrote [^\n]+_tighten_2\.sql\n");
         assert!(!out.contains("Backfill existing rows"), "pre-checked split checks shouldn't emit the unguarded backfill note:\n{out}");
         let made: Vec<String> = p.files().into_iter().filter(|f| f.contains("_tighten")).map(|f| std::fs::read_to_string(p.dir.join("migrations").join(f)).unwrap()).collect();
         let all = made.join("-- next\n");
@@ -8844,7 +8844,7 @@ mod adversarial {
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "keys", &Default::default(), log).await).await, 0, "{}", p.peek());
         let out = p.output();
         assert!(!out.contains("deferred deferrable"), "a deferral is shown once:\n{out}");
-        assert_has!(&out, r"\+ constraint users_team_id_fkey on users: foreign key \(team_id\) references teams\(id\) deferrable initially deferred(\n|$)");
+        assert_has!(&out, r"\+ constraint users_team_id_fkey on users(\n|$)");
         let all = written(&p, "keys").join("-- next\n");
         for statement in [
             "create unique index concurrently teams_pkey on teams (id);",
@@ -8870,7 +8870,7 @@ mod adversarial {
         let blocking = reylo_migrate::Choices { blocking: true, ..Default::default() };
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "deferrable", &blocking, log).await).await, 0, "{}", p.peek());
         let out = p.output();
-        assert_has!(&out, r"\+ constraint teams_name_key on teams: unique \(name\) deferrable(\n|$)");
+        assert_has!(&out, r"\+ constraint teams_name_key on teams(\n|$)");
         assert!(written(&p, "deferrable").concat().contains("alter table teams add constraint teams_name_key unique (name) deferrable;"), "{}", written(&p, "deferrable").concat());
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
         p.output();
@@ -8991,7 +8991,7 @@ mod adversarial {
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "rename_pid", &choices, log).await).await, 0, "{}", p.peek());
         // The summary is the rename alone.
         let out = p.output();
-        assert_has!(&out, r"~ column posts\.\[-pid-\]\{\+post_id\+\}");
+        assert_has!(&out, r"~ column posts\.pid → post_id");
         for line in ["constraint", "index", "view"] {
             assert!(!out.contains(&format!("+ {line}")) && !out.contains(&format!("- {line}")), "{out}");
         }
@@ -9547,7 +9547,7 @@ mod adversarial {
         p.schema(v2);
         p.output();
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "org_default", &Default::default(), log).await).await, 0, "{}", p.peek());
-        assert_has!(p.output(), r"✓ Wrote 2 migrations, since Postgres can't use a new enum value in the migration that adds it:");
+        assert_has!(p.output(), r"✓ Wrote [^\n]+_org_default\.sql\n✓ Wrote [^\n]+_org_default_2\.sql\n");
         let made: Vec<String> = p.files().into_iter().filter(|f| f.contains("_org_default")).collect();
         assert_eq!(made.len(), 2, "{made:?}");
         let first = std::fs::read_to_string(p.dir.join("migrations").join(&made[0])).unwrap();
