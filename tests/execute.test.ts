@@ -1,19 +1,22 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { join } from "node:path";
+import { Readable } from "node:stream";
+import { runInNewContext } from "node:vm";
 import { DatabaseSync } from "node:sqlite";
 import { arrayLiteral } from "../src/execute.ts";
+import { columnKind } from "../src/values.ts";
 import { execute, executeSync, type QueryModule } from "./run.ts";
 import { checks, defineQuery } from "../src/index.ts";
 import type { EngineType, JsonSchema } from "../src/engine-type.ts";
-import { array, checked, lite as liteType, my as myType, oneOf, pg as pgType, record } from "./descriptors.ts";
+import { array, checked, field, lite as liteType, my as myType, oneOf, pg as pgType, record } from "./descriptors.ts";
 import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 import { engine as loadEngine, type EngineIo } from "../src/engine.ts";
 import { marksOf, sqlModule } from "../src/loader.ts";
 import { connect, createServer, type AddressInfo, type Socket } from "node:net";
-import { closeSessions, DRIVERS, driver, handWritten, INDEX, MYSQL, mysqlDatabase, mysqlLive, pgLive, plain, postgresDatabase, sqliteWasm } from "./helpers.ts";
+import { closeSessions, DRIVERS, driver, handWritten, INDEX, MODULE, MYSQL, mysqlDatabase, mysqlLive, pgLive, plain, postgresDatabase, sqliteWasm } from "./helpers.ts";
 import { neonSql, pgPool, postgresJsSql } from "./stand-ins.ts";
 
 // Each fake client records what execute handed it and answers the way its driver does; the
@@ -77,6 +80,10 @@ test("postgres: unsafe(text, values) → rows, as on postgres.js and Bun.sql and
   const bun = { unsafe: (...args: unknown[]) => (bunCalls.push({ method: "unsafe", args }), Promise.resolve([row])), commitDistributed: async () => {} };
   assert.deepEqual(await execute(bun, pg, { id: 1, name: "ada" }), [row]);
   assert.deepEqual(bunCalls, [{ method: "unsafe", args: ["select $1::int as id, $2 as name, $1 as again", [1, "ada"]] }]);
+  // Bun's SQL is a function with transaction(), an alias of begin(), as Neon's neon() is: it is still Bun.sql's.
+  const callable = Object.assign(() => assert.fail("called as Neon's neon()"), { unsafe: bun.unsafe, commitDistributed: async () => {}, transaction: async () => {} });
+  assert.deepEqual(await execute(callable as never, pg, { id: 1, name: "ada" }), [row]);
+  assert.equal(bunCalls.length, 2);
 });
 
 // The module's `inputs`: :ids is an int4[] parameter, :data a jsonb one, :name text.
@@ -147,6 +154,102 @@ test("postgres: a JSON parameter's value is a JavaScript value, which every driv
   for (const values of seen) assert.deepEqual(values, jsonTexts);
 });
 
+test("a JSON parameter's NaN, infinities and -0 go in as each database's JSON reads them, a json[] element's and a structured parameter's JSON member's too, on every driver, and are refused where the database holds none", async () => {
+  const json = { type: { kind: "json" } } as const;
+  const doc = { z: -0, n: [1.5, -0] };
+  // Postgres's `json` keeps -0 as written, and its JSON holds no number for NaN or an infinity.
+  const pq: QueryModule<"postgres"> = { dialect: "postgres", sql: "select :doc::jsonb, :docs::jsonb[]", params: ["doc", "docs"], inputs: { doc: json, docs: { type: array({ kind: "json" }) } } };
+  const pgText = `{"z":-0,"n":[1.5,-0]}`;
+  const seen: unknown[][] = [];
+  await execute(pgPool(async (_: string, values?: unknown[]) => (seen.push(values!), { rows: [] })), pq, { doc, docs: [doc, -0] });
+  const unwrap = (v: unknown) => (v !== null && typeof v === "object" ? (v as { value: unknown }).value : v);
+  await execute(postgresJsSql((_, values) => void seen.push(values.map(unwrap))), pq, { doc, docs: [doc, -0] });
+  // Bun.sql serializes a JSON parameter's value itself, so it gets one whose JSON is the text, -0 included.
+  const unsafe = async (_: string, values?: unknown[]) => (seen.push(values!.map((v) => (v !== null && typeof v === "object" ? JSON.stringify(v) : v))), []);
+  const bun = { unsafe, commitDistributed: async () => {} };
+  const unprepared = { unsafe, commitDistributed: async () => {}, options: { prepare: false } };
+  for (const client of [bun, unprepared]) await execute(client, pq, { doc, docs: [doc, -0] });
+  for (const values of seen) assert.deepEqual(values, [pgText, `{"${pgText.replace(/"/g, '\\"')}","-0"}`]);
+  // An integer past 2^53, written as it is with JSON.rawJSON, keeps its digits beside a -0 on Bun.sql.
+  seen.length = 0;
+  const { rawJSON } = JSON as unknown as { rawJSON(text: string): never };
+  await execute(bun, pq, { doc: { id: rawJSON("9007199254740993"), z: -0 }, docs: null });
+  assert.deepEqual([...seen], [[`{"id":9007199254740993,"z":-0}`, null]]);
+  // So does a BigInt, and each value's toJSON() runs once, by Reylo's writer.
+  seen.length = 0;
+  let calls = 0;
+  await execute(bun, pq, { doc: { id: 9007199254740993n, at: { toJSON: () => (++calls === 1 ? "first" : "again") } }, docs: null });
+  assert.deepEqual([...seen], [[`{"id":9007199254740993,"at":"first"}`, null]]);
+  assert.equal(calls, 1);
+  // MySQL and SQLite read -0 from `-0e0`; SQLite an infinity from a number past a double's range.
+  const mq: QueryModule<"mysql"> = { dialect: "mysql", sql: "select cast(:doc as json)", params: ["doc"], inputs: { doc: json } };
+  const lq: QueryModule<"sqlite"> = { dialect: "sqlite", sql: "select json(:doc)", params: ["doc"], inputs: { doc: json } };
+  const mysql2 = { query: async () => [[], []] as [unknown, unknown], execute: async (_: unknown, v?: unknown[]) => (seen.push(v!), [[], []] as [unknown, unknown]) };
+  const libsql = { execute: async (q: { args: unknown[] }) => (seen.push(q.args), { rows: [] }), executeMultiple: async () => {} };
+  seen.length = 0;
+  await execute(mysql2, mq, { doc: { z: -0, n: [1.5, -0] } });
+  await execute(libsql, lq, { doc: { inf: Infinity, neg: -Infinity, z: -0 } });
+  assert.deepEqual(seen, [[`{"z":-0e0,"n":[1.5,-0e0]}`], [`{"inf":9e999,"neg":-9e999,"z":-0e0}`]]);
+  // Postgres's and MySQL's JSON hold no NaN or infinity, and SQLite no NaN: the parameter is refused before any client is called.
+  await assert.rejects(Promise.resolve().then(() => execute(pgPool(async () => ({ rows: [] })), pq, { doc: { n: NaN }, docs: null })), /^TypeError: Parameter "doc" at \/n is NaN, which JSON holds no number for: write null or a string in its place\.$/);
+  await assert.rejects(Promise.resolve().then(() => execute(bun, pq, { doc: null, docs: [{ n: -Infinity }] })), /^TypeError: Parameter "docs" at \[0\]\/n is -Infinity, which JSON holds no number for/);
+  await assert.rejects(Promise.resolve().then(() => execute(mysql2, mq, { doc: { a: [Infinity] } })), /^TypeError: Parameter "doc" at \/a\/0 is Infinity, which MySQL holds no value for: write null or a string in its place\.$/);
+  await assert.rejects(Promise.resolve().then(() => execute(libsql, lq, { doc: { nan: NaN } })), /^TypeError: Parameter "doc" at \/nan is NaN, which SQLite holds no value for/);
+  // A BigInt in an element goes in as its digits.
+  let bound: unknown[] = [];
+  await execute(pgPool(async (_text, values) => ((bound = values), { rows: [] })), pq, { doc: null, docs: [{ n: 9007199254740993n }] });
+  assert.match(String(bound[1]), /\{\\"n\\":9007199254740993\}/);
+  assert.equal(seen.length, 2);
+});
+
+test("postgres: a json field of a row value holds -0 and refuses NaN and the infinities as a JSON parameter does, and a value of no type the run time knows keeps -0", async () => {
+  const seen: unknown[][] = [];
+  const client = pgPool(async (_: string, values?: unknown[]) => (seen.push(values!), { rows: [] }));
+  const q: QueryModule<"postgres"> = { dialect: "postgres", sql: "select :e::event, :u", params: ["e", "u"], inputs: { e: { type: record([field("id", pgType("int4")), field("meta", pgType("jsonb"))], "public.event") }, u: { type: { kind: "unknown" } } } };
+  await execute(client, q, { e: { id: 1, meta: { z: -0 } }, u: -0 });
+  assert.deepEqual(seen, [[String.raw`("1","{\"z\":-0}")`, "-0"]]);
+  await assert.rejects(Promise.resolve().then(() => execute(client, q, { e: { id: 1, meta: { score: Infinity } }, u: 0 })), /Infinity, which JSON holds no number for/);
+});
+
+test("NaN and the infinities go only where the database holds them: MySQL holds neither, SQLite no NaN, which its drivers bind as NULL, and a Postgres numeric with a precision no infinity", async () => {
+  const seen: unknown[][] = [];
+  const mysql2 = { query: async () => [[], []] as [unknown, unknown], execute: async (_: unknown, v?: unknown[]) => (seen.push(v!), [[], []] as [unknown, unknown]) };
+  const mq: QueryModule<"mysql"> = { dialect: "mysql", sql: "select :d, :n", params: ["d", "n"], inputs: { d: { type: myType("double") }, n: { type: myType("decimal") } } };
+  for (const v of [NaN, Infinity, -Infinity]) await assert.rejects(Promise.resolve().then(() => execute(mysql2, mq, { d: v, n: 1 })), new RegExp(`^TypeError: Parameter "d" is ${v}, which MySQL holds no value for\\.$`));
+  await assert.rejects(Promise.resolve().then(() => execute(mysql2, mq, { d: 1, n: NaN })), /Parameter "n" is NaN, which MySQL holds no value for/);
+  const db = new DatabaseSync(":memory:");
+  const lq: QueryModule<"sqlite"> = { dialect: "sqlite", ...handWritten("select :r as r, :u as u", "sqlite"), inputs: { r: { type: liteType("real") }, u: { type: { kind: "unknown" } } } };
+  assert.throws(() => execute(db, lq, { r: NaN, u: 1 }), /^TypeError: Parameter "r" is NaN, which SQLite holds no value for: it would be bound as NULL\.$/);
+  assert.throws(() => execute(db, lq, { r: 1, u: NaN }), /Parameter "u" is NaN/);
+  const pq: QueryModule<"postgres"> = { dialect: "postgres", sql: "select :f::float8, :n::numeric, :p::numeric(5,2)", params: ["f", "n", "p"], inputs: { f: { type: pgType("float8") }, n: { type: pgType("numeric") }, p: { type: { kind: "decimal", precision: 5, min_scale: 2, max_scale: 2, nan: true } } } };
+  const client = pgPool(async (_: string, values?: unknown[]) => (seen.push(values!), { rows: [] }));
+  await execute(client, pq, { f: NaN, n: -Infinity, p: NaN });
+  await execute(client, pq, { f: Infinity, n: NaN, p: 1.5 });
+  assert.deepEqual(seen, [[NaN, -Infinity, NaN], [Infinity, NaN, 1.5]]);
+  await assert.rejects(Promise.resolve().then(() => execute(client, pq, { f: 1, n: 1, p: Infinity })), /^TypeError: Parameter "p" is Infinity, which its type, a numeric with a precision, holds no value for\.$/);
+});
+
+test("sqlite: the statement goes as written, with -0 and an infinity bound as they are, and D1 refuses an infinity, which it would send as null", async () => {
+  const seen: unknown[][] = [];
+  const libsql = { execute: async (q: { sql: string; args: unknown[] }) => (seen.push([q.sql, q.args]), { rows: [] }), executeMultiple: async () => {} };
+  const lq: QueryModule<"sqlite"> = { dialect: "sqlite", ...handWritten("select :r as r, :u as u, 1-:r as m", "sqlite"), inputs: { r: { type: liteType("real") }, u: { type: { kind: "unknown" } } } };
+  await execute(libsql, lq, { r: -0, u: Infinity });
+  assert.deepEqual(seen, [["select ? as r, ? as u, 1-? as m", [-0, Infinity, -0]]]);
+  assert.ok(Object.is((seen[0]![1] as unknown[])[0], -0));
+  const d1Like = { batch: async () => [], prepare: () => ({ first: async () => null, bind: (...v: unknown[]) => ({ all: async () => ({ results: [{ r: v[0], u: v[1], m: v[2] }] }) }) }) };
+  await assert.rejects(Promise.resolve().then(() => execute(d1Like, lq, { r: 1, u: -Infinity })), /^TypeError: Parameter "u" is -Infinity, which D1 sends as null/);
+  assert.deepEqual(await execute(d1Like, lq, { r: -0, u: 2.5 }), [{ r: -0, u: 2.5, m: -0 }]);
+  // A wrapper around D1 whose statement has bind() and all(...values) but no first() refuses it too.
+  const wrapped = { batch: async () => [], prepare: () => ({ bind: (...v: unknown[]) => ({ all: async () => ({ results: [{ r: v[0] }] }) }), all: async (...v: unknown[]) => [{ r: v[0], u: v[1], m: v[2] }] }) };
+  await assert.rejects(Promise.resolve().then(() => execute(wrapped, lq, { r: Infinity, u: 1 })), /^TypeError: Parameter "r" is Infinity, which D1 sends as null/);
+  // On node:sqlite, each value comes back as it went in.
+  const db = new DatabaseSync(":memory:");
+  const read = (rows: unknown) => (rows as Record<string, number>[]).map((r) => ({ r: r.r, u: r.u, m: r.m, sign: Object.is(r.r, -0) }));
+  assert.deepEqual(read(execute(db, lq, { r: -0, u: 1 })), [{ r: -0, u: 1, m: 1, sign: true }]);
+  assert.deepEqual(read(execute(db, lq, { r: Infinity, u: -Infinity })), [{ r: Infinity, u: -Infinity, m: -Infinity, sign: false }]);
+  db.close();
+});
+
 test("mysql and sqlite: every driver gets a JSON parameter as its JSON text, and null as NULL", async () => {
   const json = { type: { kind: "json" } } as const;
   const mq: QueryModule<"mysql"> = { dialect: "mysql", sql: "select cast(:a as json), cast(:b as json), :name, cast(:a as json), cast(:z as json)", params: ["a", "b", "name", "z"], inputs: { a: json, b: json, z: json, name: { type: myType("varchar") } } };
@@ -175,7 +278,7 @@ test("postgres: pg's family, PGlite and Neon, which write any array as an array 
 });
 
 test("a typed JSON, structured or cast parameter is checked with the checks its module passes, and refused without them", async () => {
-  const refusal = (name: string) => ({ name: "TypeError", message: `Parameter "${name}" is a typed JSON, structured or cast parameter, which the run time checks with Reylo's checks; a query defined by hand passes them: defineQuery({ …, checks }) with checks from "reylo".` });
+  const refusal = (name: string) => ({ name: "TypeError", message: `This query needs checks, which checks parameter "${name}", which its module doesn't pass: build it again with this version of reylo (reylo generate typescript writes the files it wrote), or define it by hand with defineQuery.` });
   const client = pgPool(async () => ({ rows: [], rowCount: 0 }));
   const json: QueryModule<"postgres"> = { dialect: "postgres", sql: "select :p::jsonb", params: ["p"], inputs: { p: { type: { kind: "json" }, schema: { type: "object", properties: { n: { type: "integer" } }, required: ["n"] } } } };
   await assert.rejects(async () => execute(client, json, { p: { n: 1 } }), refusal("p"));
@@ -361,6 +464,9 @@ test("postgres: a pgvector vector parameter takes an array of finite numbers, wr
   };
   await execute(client as never, nearest, { q: [1, 2.5, -3, 1e-7], qs: [[1, 2], [3]], h: [0.5] });
   assert.deepEqual(seen, [["[1,2.5,-3,1e-7]", '{"[1,2]","[3]"}', "[0.5]"]]);
+  // pgvector keeps -0, which JSON.stringify writes as 0.
+  await execute(client as never, nearest, { q: [-0, 1], qs: [[-0]], h: [-0] });
+  assert.deepEqual(seen.at(-1), ["[-0,1]", '{"[-0]"}', "[-0]"]);
   // The text pgvector itself prints passes as it is.
   await execute(client as never, nearest, { q: "[1,2]", qs: [], h: null });
   assert.deepEqual(seen.at(-1), ["[1,2]", "{}", null]);
@@ -369,6 +475,47 @@ test("postgres: a pgvector vector parameter takes an array of finite numbers, wr
     await assert.rejects(execute(client as never, nearest, { q, qs: [], h: null }) as Promise<unknown>, why);
   }
   await assert.rejects(execute(client as never, nearest, { q: [1], qs: [[1], [NaN]], h: null }) as Promise<unknown>, /element at \[0\] is NaN/);
+});
+
+test("postgres: an array parameter tells its levels from its elements by the element's own value, at any depth, as `.run()` reads them", async () => {
+  const seen: unknown[][] = [];
+  const client = { query: async (config: { values: unknown[] }) => (seen.push(config.values), { rows: [], fields: [] }), getTypeParser: () => String };
+  // A vector its numbers, a segment and a polygon their points, a multirange its ranges: an array
+  // holding no array and no null is one of them, and any other a level of the array around it.
+  const types = { v: array(pgType("vector")), s: array(pgType("lseg")), g: array(pgType("polygon")), m: array(pgType("int4multirange")), b: array(pgType("box")), i: array(pgType("int4")), j: array({ kind: "json" }) };
+  const sql = "select $1::vector[], $2::lseg[], $3::polygon[], $4::int4multirange[], $5::box[], $6::int4[], $7::jsonb[]";
+  const q: QueryModule<"postgres"> = { dialect: "postgres", sql, text: sql, params: Object.keys(types), order: Object.keys(types), inputs: Object.fromEntries(Object.entries(types).map(([k, type]) => [k, { type, ...(k === "b" ? { delimiter: ";" } : {}) }])) };
+  const seg = [{ x: 0, y: 0 }, { x: 1, y: 1 }];
+  const range = { lower: 1, upper: 3, bounds: "[)" };
+  const box = { high: { x: 1, y: 1 }, low: { x: 0, y: 0 } };
+  const at = (depth: number, e: unknown): unknown => (depth === 0 ? e : [at(depth - 1, e), at(depth - 1, e)]);
+  for (const depth of [1, 2, 3]) {
+    await execute(client as never, q, { v: at(depth, [1, 2]), s: at(depth, seg), g: at(depth, seg), m: at(depth, [range]), b: at(depth, box), i: at(depth, 7), j: at(1, [1, null]) });
+    const literal = (text: string, delim = ","): string => arrayLiteral(at(depth, text) as unknown[], delim);
+    assert.deepEqual(seen.at(-1), [literal("[1,2]"), literal("[(0,0),(1,1)]"), literal("((0,0),(1,1))"), literal('{["1","3")}'), literal("(1,1),(0,0)", ";"), literal("7"), '{"[1,null]","[1,null]"}'], `depth ${depth}`);
+  }
+  // An empty multirange is one value; a JSON element's own null is its value's, never the array's.
+  await execute(client as never, q, { v: [], s: [], g: [], m: [[[]]], b: [], i: [], j: [[null]] });
+  assert.deepEqual(seen.at(-1), ["{}", "{}", "{}", '{{"{}"}}', "{}", "{}", '{"[null]"}']);
+  // A hole is an undefined, so an array holding one is a level, whose element it is.
+  await assert.rejects(execute(client as never, q, { v: [], s: [], g: [], m: [new Array(1)], b: [], i: [], j: [] }) as Promise<unknown>, /Parameter "m" is an array whose elements may not be null, and the element at \[0\]\[0\] is/);
+  // A NULL is an element of the level around it, which a parameter's elements may not be.
+  await assert.rejects(execute(client as never, q, { v: [[null, null], [[1], [2]]], s: [], g: [], m: [], b: [], i: [], j: [] }) as Promise<unknown>, /Parameter "v" is an array whose elements may not be null, and the element at \[0\]\[0\] is/);
+});
+
+test("postgres: a float of -0 goes as the text -0, which pg, postgres.js, PGlite and Neon would write as 0, alone and inside an array, a vector or a row value; every other float as the number it is", async () => {
+  const seen: unknown[][] = [];
+  const client = { query: async (config: { values: unknown[] }) => (seen.push(config.values), { rows: [], fields: [] }), getTypeParser: () => String };
+  const floats: QueryModule<"postgres"> = {
+    dialect: "postgres",
+    sql: "select :f8::float8, :f4::float4, :a::float8[], :v::vector, :vs::vector[], :e::embedding, :n::int",
+    params: ["f8", "f4", "a", "v", "vs", "e", "n"],
+    inputs: { f8: { type: pgType("float8") }, f4: { type: pgType("float4") }, a: { type: array(pgType("float8")) }, v: { type: pgType("vector") }, vs: { type: array(pgType("vector")) }, e: { type: record([field("v", pgType("vector"))], "public.embedding") }, n: { type: pgType("int4") } },
+  };
+  await execute(client as never, floats, { f8: -0, f4: -0, a: [[-0, 1.5], [0, -0]], v: [1, -0], vs: [[-0]], e: { v: [-0, 2] }, n: -0 });
+  assert.deepEqual(seen, [["-0", "-0", '{{"-0","1.5"},{"0","-0"}}', "[1,-0]", '{"[-0]"}', '("[-0,2]")', -0]]);
+  await execute(client as never, floats, { f8: 1.5, f4: 0, a: [2.5, 0], v: [0.5, 0], vs: [[1e-7]], e: { v: [3] }, n: 0 });
+  assert.deepEqual(seen.at(-1), [1.5, 0, '{"2.5","0"}', "[0.5,0]", '{"[1e-7]"}', '("[3]")', 0]);
 });
 
 test("postgres: an hstore parameter takes an object of its keys, written as the text hstore reads; an array of them as an array of those texts", async () => {
@@ -629,6 +776,500 @@ test("mysql: through a server that refuses prepared statements, as Cloudflare Hy
         await other.end();
       }
     }
+    // On a server that reports no change of charset, SET NAMES changes how the session reads the text and not how mysql2 writes it, so the session's own charset is read too.
+    const named = await mysql2.createConnection(connection);
+    try {
+      await named.query("set session session_track_system_variables = ''");
+      await named.query("set names sjis");
+      await assert.rejects(async () => execute(named, byName, { name: "\u00c1\\' or 1=1 -- " }), (e: Error) => e.message.includes("this session reads it in sjis, not UTF-8"));
+      // A run that reads the session first keeps its turn: the select called after the insert, and not awaited, sees its row.
+      await named.query("set names utf8mb4");
+      const insert: QueryModule<"mysql"> = { dialect: "mysql", sql: "insert into users values (3, :name)", params: ["name"], text: "insert into users values (3, ?)", order: ["name"], marks: [[29, 30]] };
+      const wrote = execute(named, insert, { name: "C:\\" });
+      const read = execute(named, byName, { name: "C:\\" });
+      await wrote;
+      assert.deepEqual(plain((await read) as object[]), [{ id: 3 }]);
+    } finally {
+      await named.end();
+    }
+  } finally {
+    await proxy.close();
+    await own.drop();
+  }
+});
+
+// mariadb's client shapes, each opened on `connection` with `run` for a statement of the app's own
+// on the session `.run()` takes next: a pool and a Knex instance hold one connection, so that it is.
+type MariadbShape = [string, () => Promise<{ client: any; run(sql: string): Promise<unknown>; end(): Promise<unknown> }>];
+function mariadbShapes(connection: Record<string, unknown>): MariadbShape[] {
+  const mariadb = driver("mariadb");
+  const callbacks = driver("mariadb/callback");
+  const called = (call: (done: (e: Error | null) => void) => void) => new Promise<void>((ok, no) => call((e) => (e ? no(e) : ok())));
+  return [
+    [
+      "a Connection",
+      async () => {
+        const c = await mariadb.createConnection(connection);
+        return { client: c, run: (sql) => c.query(sql), end: () => c.end() };
+      },
+    ],
+    [
+      "a Pool",
+      async () => {
+        const pool = mariadb.createPool({ ...connection, connectionLimit: 1 });
+        return { client: pool, run: (sql) => pool.query(sql), end: () => pool.end() };
+      },
+    ],
+    [
+      "a PoolConnection in a transaction",
+      async () => {
+        const pool = mariadb.createPool({ ...connection, connectionLimit: 1 });
+        const conn = await pool.getConnection();
+        await conn.beginTransaction();
+        return { client: conn, run: (sql) => conn.query(sql), end: async () => (await conn.commit(), await conn.release(), await pool.end()) };
+      },
+    ],
+    [
+      "a callback Pool",
+      async () => {
+        const pool = callbacks.createPool({ ...connection, connectionLimit: 1 });
+        return { client: pool, run: (sql) => called((done) => pool.query(sql, done)), end: () => called((done) => pool.end(done)) };
+      },
+    ],
+    [
+      "Knex",
+      async () => {
+        const db = driver("knex")({ client: "mariadb", connection, pool: { min: 0, max: 1 } });
+        return { client: db, run: (sql) => db.raw(sql), end: () => db.destroy() };
+      },
+    ],
+  ];
+}
+
+test("mysql: where the server refuses prepared statements, as Cloudflare Hyperdrive does, mariadb, which writes each value into the statement, refuses one holding a quote or a backslash where a stored routine has left the session reading a backslash otherwise than the driver writes it", { skip: mariadbLive }, async () => {
+  const own = await mysqlDatabase("reylo_execute_mariadb_mode", "create table t (id int primary key, s varchar(80)); create procedure escapes_nothing() set session sql_mode = concat(@@session.sql_mode, ',NO_BACKSLASH_ESCAPES'); create procedure escapes() set session sql_mode = replace(@@session.sql_mode, 'NO_BACKSLASH_ESCAPES', '')");
+  const u = new URL(MYSQL!);
+  const proxy = await refusingPrepares();
+  const connection = { host: "127.0.0.1", port: proxy.port, user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: new URL(own.url).pathname.slice(1) };
+  // Defined by hand, without marks. Each value, read otherwise than the driver wrote it, ends its
+  // literal and adds a row: one holding a backslash where the session reads it as an escape and the
+  // driver wrote it as itself, one holding a quote where the session reads a backslash as itself and
+  // the driver wrote one before the quote.
+  const ins: QueryModule<"mysql"> = { dialect: "mysql", sql: "insert into t (id, s) values (:id, :s)", params: ["id", "s"] };
+  const states = [
+    { calls: ["call escapes_nothing()"], value: "x\\'), (2, 2) -- " },
+    { calls: ["set session sql_mode = concat(@@session.sql_mode, ',NO_BACKSLASH_ESCAPES')", "call escapes()"], value: "x'), (2, 2) -- " },
+  ];
+  try {
+    for (const [shape, open] of mariadbShapes(connection)) {
+      for (const { calls, value } of states) {
+        const { client, run, end } = await open();
+        try {
+          for (const sql of calls) await run(sql);
+          await assert.rejects(async () => execute(client, ins, { id: 1, s: value }), /^Error: reylo cannot run this mysql statement through mariadb: /, shape);
+          // Setting sql_mode again outside a routine brings the server's report of it up to date.
+          await run("set session sql_mode = @@session.sql_mode");
+          await execute(client, ins, { id: 1, s: value });
+        } finally {
+          await end();
+        }
+        assert.deepEqual(await own.rows("select id, s from t"), [{ id: 1, s: value }], shape);
+        await own.db.query("delete from t");
+      }
+    }
+  } finally {
+    await proxy.close();
+    await own.drop();
+  }
+});
+
+/** A statement of no values, which teaches a connection behind refusingPrepares() that its server refuses prepared statements. */
+const WARM_UP: QueryModule<"mysql"> = { dialect: "mysql", sql: "select 1", params: [] };
+
+// As a build under NO_BACKSLASH_ESCAPES compiles it: 'a\', 'x?' and 'b\' are strings, and :n is the
+// one placeholder. A scan in the default sql_mode reads 'a\', ' as one string, so its placeholder
+// is the one in 'x?', where the value's opening quote would end that string and the rest of the
+// value would run as SQL.
+const SCANNED = "select 'a\\', 'x?', 'b\\', ? as n -- '";
+const scannedOtherwise: QueryModule<"mysql"> = { dialect: "mysql", sql: "select 'a\\', 'x?', 'b\\', :n as n -- '", params: ["n"], text: SCANNED, order: ["n"], marks: [[SCANNED.lastIndexOf("?"), SCANNED.lastIndexOf("?") + 1]], sqlMode: { backslashEscapes: false, ansiQuotes: false } };
+const LEAK = ", (select @@version) as leaked -- ";
+const SCAN_REFUSAL = /finds the placeholders in its text as a session reads them whose sql_mode has neither NO_BACKSLASH_ESCAPES nor ANSI_QUOTES, and the build found them as a session reads them whose sql_mode has NO_BACKSLASH_ESCAPES and not ANSI_QUOTES/;
+const SESSION_READ = "select @@session.sql_mode, @@session.character_set_client";
+
+test("mysql: on a server that takes prepared statements, mariadb binds each value, so a value is stored as given whatever the session's sql_mode, charset or stored routine, and a statement built under NO_BACKSLASH_ESCAPES gets its value at its own placeholder", { skip: mariadbLive }, async () => {
+  const own = await mysqlDatabase("reylo_execute_mariadb_bound", "create table t (id int primary key, s varchar(80), b varbinary(80)); create procedure escapes_nothing() set session sql_mode = concat(@@session.sql_mode, ',NO_BACKSLASH_ESCAPES')");
+  const u = new URL(MYSQL!);
+  const connection = { host: u.hostname, port: Number(u.port), user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: new URL(own.url).pathname.slice(1) };
+  const ins: QueryModule<"mysql"> = { dialect: "mysql", sql: "insert into t (id, s, b) values (:id, :s, :b)", params: ["id", "s", "b"] };
+  // Each state, and the value that ends its literal where the driver writes it into the text.
+  const states = [
+    { options: {}, calls: ["call escapes_nothing()"], s: "x\\'), (2, 2, null) -- ", b: null },
+    // latin1 has no Ŝ, so the driver writes its low byte, a backslash, which the server stores as part of the one value.
+    { options: { charset: "latin1" }, calls: [], s: "\u015c'), (2, 2, null) -- ", b: null, stored: "\\'), (2, 2, null) -- " },
+    { options: { charset: "sjis" }, calls: [], s: "x", b: Buffer.concat([Buffer.from([0xe0]), Buffer.from("', null), (2, 0x32, null) -- ")]) },
+    // A driver writing SJIS to a session reading UTF-8 sends bytes that are no UTF-8, which the server refuses.
+    { options: { charset: "sjis" }, calls: ["set session session_track_system_variables = ''", "set names utf8mb4"], s: "\u30bd'), (2, 2, null) -- ", b: null, refused: true },
+  ];
+  try {
+    for (const [shape, open] of mariadbShapes(connection)) {
+      for (const { options, calls, s, b, stored, refused } of states as { options: object; calls: string[]; s: string; b: Buffer | null; stored?: string; refused?: boolean }[]) {
+        const [, reopen] = mariadbShapes({ ...connection, ...options }).find(([name]) => name === shape)!;
+        const { client, run, end } = await reopen();
+        try {
+          for (const sql of calls) await run(sql);
+          if (refused) await assert.rejects(async () => execute(client, ins, { id: 1, s, b }), (e: { errno?: number }) => e.errno === 1366, shape);
+          else await execute(client, ins, { id: 1, s, b });
+        } finally {
+          await end();
+        }
+        if (refused) assert.deepEqual(await own.rows("select id from t"), [], shape);
+        else assert.deepEqual(await own.rows("select id, s, hex(b) as b from t"), [{ id: 1, s: stored ?? s, b: b && b.toString("hex").toUpperCase() }], `${shape}, ${JSON.stringify(options)} ${calls.join("; ")}`);
+        await own.db.query("delete from t");
+      }
+      void open;
+      // The server finds the placeholders as the session reads the text, so the value is bound where the build found it.
+      const { client, run, end } = await open();
+      try {
+        await run("set session sql_mode = 'NO_BACKSLASH_ESCAPES'");
+        assert.deepEqual(plain((await execute(client, scannedOtherwise, { n: LEAK })) as object[]).map((row) => Object.values(row)), [["a\\", "x?", "b\\", LEAK]], shape);
+      } finally {
+        await end();
+      }
+    }
+  } finally {
+    await own.drop();
+  }
+});
+
+test("mysql: mariadb and PlanetScale, whose own scans find a statement's placeholders as the default sql_mode reads it, refuse a statement whose build read its strings otherwise, and mariadb runs one whose build read them so only on a session that reads them so too", async () => {
+  const sent: string[] = [];
+  let session = "STRICT_TRANS_TABLES";
+  const mariadb = { batch: async () => ({}), escape: (v: unknown) => `'${String(v)}'`, query: async (options: { sql: string }) => (sent.push(options.sql), options.sql === SESSION_READ ? [[session, "utf8mb4"]] : []) };
+  const planetscale = { execute: async (sql: string) => (sent.push(sql), { rows: [] }) };
+  for (const client of [mariadb, planetscale]) await assert.rejects(execute(client as never, scannedOtherwise, { n: LEAK }) as Promise<unknown>, SCAN_REFUSAL);
+  assert.deepEqual(sent, []);
+  // Its strings read otherwise only after the placeholder, which the default sql_mode finds where the build did.
+  const text = "select ? as n, 'a\\' as s -- '\n, 1 as t";
+  const built: QueryModule<"mysql"> = { dialect: "mysql", sql: "select :n as n, 'a\\' as s -- '\n, 1 as t", params: ["n"], text, order: ["n"], marks: [[7, 8]], sqlMode: { backslashEscapes: true, ansiQuotes: false } };
+  await execute(mariadb as never, built, { n: 1 });
+  session = "STRICT_TRANS_TABLES,NO_BACKSLASH_ESCAPES";
+  await assert.rejects(execute(mariadb as never, built, { n: 1 }) as Promise<unknown>, /the build found its placeholders as a session reads them whose sql_mode has neither NO_BACKSLASH_ESCAPES nor ANSI_QUOTES, and this session's sql_mode has NO_BACKSLASH_ESCAPES and not ANSI_QUOTES/);
+  await execute(planetscale as never, built, { n: 1 });
+  assert.deepEqual(sent, [SESSION_READ, text, SESSION_READ, text]);
+});
+
+test("mysql: mariadb from before 3.5.4, which writes a backslash before a double quote or a control character on every session, refuses a value holding one where it was told the session reads a backslash as itself", async () => {
+  const sent: string[] = [];
+  let status = 2 | (1 << 9);
+  const old = {
+    batch: async () => ({}),
+    escape: (v: unknown) => `'${String(v).replace(/['"\\]/g, (c) => `\\${c}`)}'`,
+    get info() {
+      return { status };
+    },
+    query: async (options: { sql: string }) => (sent.push(options.sql), options.sql === SESSION_READ ? [["NO_BACKSLASH_ESCAPES", "utf8mb4"]] : []),
+  };
+  const ins: QueryModule<"mysql"> = { dialect: "mysql", sql: "insert into t (s) values (:s)", params: ["s"], text: "insert into t (s) values (?)", order: ["s"], marks: [[26, 27]] };
+  // Such a session would store `say "hi"` as `say \"hi\"`, and a JSON value as no JSON at all.
+  const values = ['say "hi"', { a: 1 }, "a\nb", "a\0b"];
+  for (const s of values) await assert.rejects(execute(old as never, ins, { s }) as Promise<unknown>, /with a backslash before each quote, double quote and backslash, and this session's sql_mode, with NO_BACKSLASH_ESCAPES, reads a backslash as itself, so it would read a value holding a quote, a double quote, a backslash or a control character otherwise/);
+  assert.deepEqual(sent, values.map(() => SESSION_READ));
+  // Told the session reads a backslash as an escape, as it does, the driver's backslashes hold, and nothing is read.
+  status = 2;
+  sent.length = 0;
+  await execute(old as never, ins, { s: 'say "hi"' });
+  assert.deepEqual(sent, ["insert into t (s) values (?)"]);
+});
+
+test("mysql: where the server refuses prepared statements, as Cloudflare Hyperdrive does, mariadb refuses a statement whose build read its strings under NO_BACKSLASH_ESCAPES, where its own scan would write a value into one of them", { skip: mariadbLive }, async () => {
+  const own = await mysqlDatabase("reylo_execute_mariadb_scan", "create table t (id int primary key)");
+  const u = new URL(MYSQL!);
+  const proxy = await refusingPrepares();
+  const connection = { host: "127.0.0.1", port: proxy.port, user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: new URL(own.url).pathname.slice(1) };
+  try {
+    // The driver alone, on a session that reads the statement as its build did, runs the value as SQL.
+    const bare = await driver("mariadb").createConnection(connection);
+    try {
+      await bare.query("set session sql_mode = 'NO_BACKSLASH_ESCAPES'");
+      const [row] = await bare.query({ sql: SCANNED, rowsAsArray: true }, [LEAK]);
+      assert.equal(row.length, 3);
+    } finally {
+      await bare.end();
+    }
+    for (const [shape, open] of mariadbShapes(connection)) {
+      const { client, run, end } = await open();
+      try {
+        for (const mode of ["NO_BACKSLASH_ESCAPES", ""]) {
+          await run(`set session sql_mode = '${mode}'`);
+          await assert.rejects(async () => execute(client, scannedOtherwise, { n: LEAK }), SCAN_REFUSAL, shape);
+        }
+      } finally {
+        await end();
+      }
+    }
+  } finally {
+    await proxy.close();
+    await own.drop();
+  }
+});
+
+test("mysql: where the server refuses prepared statements, as Cloudflare Hyperdrive does, mariadb refuses a value holding a character outside ASCII where it writes text in another charset than the session reads, as after SET NAMES on a server that reports no change of charset", { skip: mariadbLive }, async () => {
+  const own = await mysqlDatabase("reylo_execute_mariadb_encoder", "create table t (id int primary key, s varbinary(80))");
+  const u = new URL(MYSQL!);
+  const proxy = await refusingPrepares();
+  const connection = { host: "127.0.0.1", port: proxy.port, user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: new URL(own.url).pathname.slice(1) };
+  const ins: QueryModule<"mysql"> = { dialect: "mysql", sql: "insert into t (id, s) values (:id, :s)", params: ["id", "s"] };
+  // SJIS writes ソ as 0x83 0x5c, which a session in UTF-8 reads as a byte and a backslash: that
+  // backslash escapes the one the driver writes before the quote, and the quote ends the literal.
+  const value = "ソ'), (2, 0x32) -- ";
+  try {
+    for (const [shape, open] of mariadbShapes({ ...connection, charset: "sjis" })) {
+      const { client, run, end } = await open();
+      try {
+        await run("set session session_track_system_variables = ''");
+        await run("set names utf8mb4");
+        await assert.rejects(async () => execute(client, ins, { id: 1, s: value }), (e: Error) => e.message.includes("writes text in a charset that is not UTF-8 while the session reads it as UTF-8"), shape);
+        // Bytes too: a driver writing in SJIS leaves 0x83 0x5c as one character, whose backslash a session in UTF-8 reads as an escape.
+        await assert.rejects(async () => execute(client, ins, { id: 1, s: Buffer.concat([Buffer.from([0x83, 0x5c, 0x27]), Buffer.from("), (2, 0x32) -- ")]) }), (e: Error) => e.message.includes("mariadb writes text in sjis") && e.message.includes("the session reads the text in utf8mb4"), shape);
+        await execute(client, ins, { id: 1, s: "ada" });
+      } finally {
+        await end();
+      }
+      assert.deepEqual(await own.rows("select id, hex(s) as s from t"), [{ id: 1, s: "616461" }], shape);
+      await own.db.query("delete from t");
+    }
+  } finally {
+    await proxy.close();
+    await own.drop();
+  }
+});
+
+test("mysql: where the server refuses prepared statements, as Cloudflare Hyperdrive does, a run on mariadb that reads the driver's state of the session waits for the runs called before it to answer, since the driver takes that state from each answer", { skip: mariadbLive }, async () => {
+  const own = await mysqlDatabase("reylo_execute_mariadb_answered", "create table t (id int primary key, s varchar(80)); create procedure escapes_nothing() set session sql_mode = concat(@@session.sql_mode, ',NO_BACKSLASH_ESCAPES')");
+  const u = new URL(MYSQL!);
+  const proxy = await refusingPrepares();
+  const connection = { host: "127.0.0.1", port: proxy.port, user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: new URL(own.url).pathname.slice(1) };
+  const call: QueryModule<"mysql"> = { dialect: "mysql", sql: "call escapes_nothing()", params: [] };
+  const ins: QueryModule<"mysql"> = { dialect: "mysql", sql: "insert into t (id, s) values (:id, :s)", params: ["id", "s"] };
+  try {
+    for (const [shape, open] of mariadbShapes(connection).filter(([shape]) => shape === "a Connection" || shape === "a PoolConnection in a transaction")) {
+      const { client, end } = await open();
+      // Refused once, the connection takes query() from then on.
+      await execute(client, WARM_UP, {});
+      try {
+        // The routine's answer tells the driver the session is in NO_BACKSLASH_ESCAPES, which it no
+        // longer is, so the driver would write the backslash as it is, which the session reads as an escape.
+        const called = execute(client, call, {});
+        const wrote = execute(client, ins, { id: 1, s: "x\\'), (2, 'two') -- " });
+        await called;
+        await assert.rejects(wrote as Promise<unknown>, /^Error: reylo cannot run this mysql statement through mariadb: mariadb writes each value into the statement with each quote doubled/, shape);
+      } finally {
+        await end();
+      }
+      assert.deepEqual(await own.rows("select id from t"), [], shape);
+    }
+  } finally {
+    await proxy.close();
+    await own.drop();
+  }
+});
+
+test("mysql: mariadb and PlanetScale, which write an array as a list of values, refuse one for a parameter", async () => {
+  const sent: string[] = [];
+  const mariadb = { batch: async () => ({}), query: async (options: { sql: string }) => (sent.push(options.sql), []) };
+  const planetscale = { execute: async (sql: string) => (sent.push(sql), { rows: [] }) };
+  const update: QueryModule<"mysql"> = { dialect: "mysql", sql: "update users set doc = json_set(doc, '$.name', :name)", params: ["name"], text: "update users set doc = json_set(doc, '$.name', ?)", order: ["name"], marks: [[47, 48]] };
+  for (const client of [mariadb, planetscale]) await assert.rejects(execute(client as never, update, { name: ["x", "$.role", "admin"] }) as Promise<unknown>, /^TypeError: Parameter "name" is an array, which (mariadb|@planetscale\/database) writes into the statement as a list of values/);
+  assert.deepEqual(sent, []);
+  // An object goes to mariadb as its JSON text, which an app's permitSetMultiParamEntries would otherwise write as `key` = value pairs; a GeoJSON geometry goes as it is, for the driver to write as one.
+  const given: unknown[][] = [];
+  const recording = { batch: async () => ({}), query: async (_options: unknown, values: unknown[]) => (given.push(values), []) };
+  const point = { type: "Point", coordinates: [1, 2] };
+  await execute(recording as never, update, { name: { role: "admin" } });
+  await execute(recording as never, update, { name: point });
+  // A stream is the driver's to write, and a boxed string goes as its string.
+  const stream = Readable.from(["hello"]);
+  const boxed = new String("hello");
+  await execute(recording as never, update, { name: stream });
+  await execute(recording as never, update, { name: boxed });
+  // A class's instance has no writing of its own in the driver, so it goes as its JSON text too.
+  class Role {
+    role = "admin";
+  }
+  await execute(recording as never, update, { name: new Role() });
+  // A Date from another realm goes as one of this realm's, and long.js's Long, -2^40 and 2^64 - 1 here, as the BigInt it holds.
+  const date = runInNewContext("new Date(0)");
+  await execute(recording as never, update, { name: date });
+  // long.js marks a Long on its prototype; a JSON document shaped like one stays a document.
+  class Long {
+    low: number;
+    high: number;
+    unsigned: boolean;
+    constructor(low: number, high: number, unsigned: boolean) {
+      this.low = low;
+      this.high = high;
+      this.unsigned = unsigned;
+    }
+  }
+  Object.defineProperty(Long.prototype, "__isLong__", { value: true });
+  const lookalike = { __isLong__: true, low: 12, high: 0, source: "legacy" };
+  await execute(recording as never, update, { name: new Long(0, -256, false) });
+  await execute(recording as never, update, { name: new Long(-1, -1, true) });
+  await execute(recording as never, update, { name: lookalike });
+  assert.deepEqual(given, [['{"role":"admin"}'], [point], [stream], ["hello"], ['{"role":"admin"}'], [new Date(0)], [-(2n ** 40n)], [2n ** 64n - 1n], [JSON.stringify(lookalike)]]);
+  assert.equal(given[2]![0], stream);
+});
+
+test("mysql: where the server refuses prepared statements, as Cloudflare Hyperdrive does, a run on mariadb whose session needs no read hands the driver its statement before anything is awaited, so the connection's own rollback() called next follows it", { skip: mariadbLive }, async () => {
+  const own = await mysqlDatabase("reylo_execute_mariadb_rollback", "create table t (id int primary key, s varchar(80))");
+  const u = new URL(MYSQL!);
+  const proxy = await refusingPrepares();
+  const connection = { host: "127.0.0.1", port: proxy.port, user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: new URL(own.url).pathname.slice(1) };
+  const ins: QueryModule<"mysql"> = { dialect: "mysql", sql: "insert into t (id, s) values (:id, :s)", params: ["id", "s"] };
+  const conn = await driver("mariadb").createConnection(connection);
+  try {
+    // Refused once, the connection takes query() from then on.
+    await execute(conn, WARM_UP, {});
+    await conn.beginTransaction();
+    // A double quote, which the driver writes after a backslash, as the session reads it.
+    const wrote = execute(conn, ins, { id: 1, s: 'say "hello"' });
+    const rolledBack = conn.rollback();
+    await wrote;
+    await rolledBack;
+  } finally {
+    await conn.end();
+  }
+  assert.deepEqual(await own.rows("select id from t"), []);
+  await proxy.close();
+    await own.drop();
+});
+
+test("mysql: on mariadb, a query defined by hand whose text holds a backslash or a double quote runs only on a session that reads its strings as the driver's scan does", async () => {
+  const sent: string[] = [];
+  let session = "ANSI_QUOTES";
+  const mariadb = { batch: async () => ({}), escape: (v: unknown) => `'${String(v)}'`, query: async (options: { sql: string }) => (sent.push(options.sql), options.sql === SESSION_READ ? [[session, "utf8mb4"]] : []) };
+  const text = 'select "a?" as q, ? as n';
+  const byHand: QueryModule<"mysql"> = { dialect: "mysql", sql: 'select "a?" as q, :n as n', params: ["n"], text, order: ["n"] };
+  await assert.rejects(execute(mariadb as never, byHand, { n: 1 }) as Promise<unknown>, /the build found its placeholders as a session reads them whose sql_mode has neither NO_BACKSLASH_ESCAPES nor ANSI_QUOTES, and this session's sql_mode has ANSI_QUOTES and not NO_BACKSLASH_ESCAPES/);
+  session = "";
+  await execute(mariadb as never, byHand, { n: 1 });
+  assert.deepEqual(sent, [SESSION_READ, SESSION_READ, text]);
+});
+
+test("mysql: where the server refuses prepared statements, as Cloudflare Hyperdrive does, a run on mariadb that reads the session first keeps its turn, so a run called after it on the same connection does not overtake it", { skip: mariadbLive }, async () => {
+  const own = await mysqlDatabase("reylo_execute_mariadb_turn", "create table t (id int primary key, s varchar(80))");
+  const u = new URL(MYSQL!);
+  const proxy = await refusingPrepares();
+  const connection = { host: "127.0.0.1", port: proxy.port, user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: new URL(own.url).pathname.slice(1) };
+  const ins: QueryModule<"mysql"> = { dialect: "mysql", sql: "insert into t (id, s) values (:id, :s)", params: ["id", "s"] };
+  const all: QueryModule<"mysql"> = { dialect: "mysql", sql: "select s from t", params: [] };
+  try {
+    for (const [shape, open] of mariadbShapes(connection).filter(([shape]) => shape === "a Connection" || shape === "a PoolConnection in a transaction")) {
+      const { client, end } = await open();
+      // Refused once, the connection takes query() from then on.
+      await execute(client, WARM_UP, {});
+      try {
+        // The quote has the session read first; the select, called next and not awaited, reads nothing.
+        const wrote = execute(client, ins, { id: 1, s: "it's" });
+        const read = execute(client, all, {});
+        await wrote;
+        assert.deepEqual(plain((await read) as object[]), [{ s: "it's" }], shape);
+      } finally {
+        await end();
+      }
+      await own.db.query("delete from t");
+    }
+  } finally {
+    await proxy.close();
+    await own.drop();
+  }
+});
+
+test("mysql: where the server refuses prepared statements, as Cloudflare Hyperdrive does, mariadb, which writes each value into the statement, refuses one holding a character outside ASCII on a connection whose charset is not UTF-8, which could write it with a quote's or a backslash's byte", { skip: mariadbLive }, async () => {
+  const own = await mysqlDatabase("reylo_execute_mariadb_charset", "create table t (id int primary key, s varchar(80))");
+  const u = new URL(MYSQL!);
+  const proxy = await refusingPrepares();
+  const connection = { host: "127.0.0.1", port: proxy.port, user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: new URL(own.url).pathname.slice(1) };
+  const ins: QueryModule<"mysql"> = { dialect: "mysql", sql: "insert into t (id, s) values (:id, :s)", params: ["id", "s"] };
+  // latin1 keeps a character's low byte, so Ŝ is a backslash's, which would end the literal and add a row.
+  const value = "\u015c'), (3, 3) -- ";
+  const latin1 = { ...connection, charset: "latin1" };
+  const shapes: MariadbShape[] = [
+    ...mariadbShapes(latin1),
+    [
+      "a Connection after SET NAMES",
+      async () => {
+        const c = await driver("mariadb").createConnection(connection);
+        await c.query("set names latin1");
+        return { client: c, run: (sql) => c.query(sql), end: () => c.end() };
+      },
+    ],
+  ];
+  try {
+    for (const [shape, open] of shapes) {
+      const { client, run, end } = await open();
+      try {
+        await execute(client, ins, { id: 1, s: "ada" });
+        await assert.rejects(async () => execute(client, ins, { id: 2, s: value }), (e: Error) => e.message.startsWith("reylo cannot run a mysql statement through mariadb") && e.message.includes("is not UTF-8"), shape);
+        await run("set names utf8mb4");
+        await execute(client, ins, { id: 2, s: value });
+      } finally {
+        await end();
+      }
+      assert.deepEqual(await own.rows("select id, s from t order by id"), [{ id: 1, s: "ada" }, { id: 2, s: value }], shape);
+      await own.db.query("delete from t");
+    }
+  } finally {
+    await proxy.close();
+    await own.drop();
+  }
+});
+
+test("mysql: where the server refuses prepared statements, as Cloudflare Hyperdrive does, mariadb, which writes a backslash before a quote or a backslash in bytes, refuses bytes holding one after a byte of 0x80 or above on a connection whose charset reads that byte and the backslash as one character", { skip: mariadbLive }, async () => {
+  const own = await mysqlDatabase("reylo_execute_mariadb_bytes", "create table t (id int primary key, b varbinary(80), s varchar(80))");
+  const u = new URL(MYSQL!);
+  const proxy = await refusingPrepares();
+  const connection = { host: "127.0.0.1", port: proxy.port, user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: new URL(own.url).pathname.slice(1) };
+  const ins: QueryModule<"mysql"> = { dialect: "mysql", sql: "insert into t (id, b, s) values (:id, :b, :s)", params: ["id", "b", "s"] };
+  // 0xe0 begins a character in each of these charsets, whose second byte may be a backslash's. A
+  // session that reads it and the driver's backslash as one character would end the first value's
+  // literal at its quote, and take the second's closing quote with its backslash, either way adding
+  // the row (2, "2", null).
+  const values = [
+    { id: 1, b: Buffer.concat([Buffer.from([0xe0]), Buffer.from("', null), (2, 0x32, null) -- ")]), s: "x" },
+    { id: 3, b: Buffer.from([0xe0, 0x5c]), s: ", null), (2, 0x32, null) -- " },
+    // The driver writes a backslash before a double quote and NUL too, which such a session would keep as the byte's second.
+    { id: 4, b: Buffer.from([0xe0, 0x22]), s: "x" },
+    { id: 5, b: Buffer.from([0xe0, 0x00]), s: "x" },
+  ];
+  const stored = async (shape: string) => {
+    assert.deepEqual(await own.rows("select id, hex(b) as b, s from t order by id"), values.map(({ id, b, s }) => ({ id, b: b.toString("hex").toUpperCase(), s })), shape);
+    await own.db.query("delete from t");
+  };
+  try {
+    for (const charset of ["big5", "cp932", "gb18030", "gbk", "sjis"]) {
+      for (const [shape, open] of mariadbShapes({ ...connection, charset })) {
+        const { client, run, end } = await open();
+        try {
+          for (const value of values) await assert.rejects(async () => execute(client, ins, value), (e: Error) => e.message.startsWith("reylo cannot run a mysql statement through mariadb with bytes") && e.message.includes(`charset, ${charset},`), `${shape}, ${charset}`);
+          await run("set names utf8mb4");
+          for (const value of values) await execute(client, ins, value);
+        } finally {
+          await end();
+        }
+        await stored(`${shape}, ${charset}`);
+      }
+    }
+    // euckr's second bytes are never a backslash's.
+    for (const [shape, open] of mariadbShapes({ ...connection, charset: "euckr" })) {
+      const { client, end } = await open();
+      try {
+        for (const value of values) await execute(client, ins, value);
+      } finally {
+        await end();
+      }
+      await stored(`${shape}, euckr`);
+    }
   } finally {
     await proxy.close();
     await own.drop();
@@ -750,7 +1391,7 @@ async function builtModule(url: string, name: string, raw: string): Promise<any>
   try {
     const { code } = await sqlModule(file, raw);
     const out = join(root, `${name}.mjs`);
-    writeFileSync(out, code.replace(`from "reylo"`, `from ${JSON.stringify(INDEX)}`));
+    writeFileSync(out, code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
     return (await import(pathToFileURL(out).href)).default;
   } finally {
     await closeSessions();
@@ -777,22 +1418,337 @@ test("mysql: through a server that refuses prepared statements, a built statemen
   }
 });
 
+test("postgres: an array of a domain over an array type comes back as whole arrays on pg, postgres.js and PGlite, too deep at either level refused, and goes back in as it came out", { skip: pgLive }, async () => {
+  const setup = `create domain ints as int4[]; create table d (id int primary key, x ints[]);
+    insert into d values (1, '{"{1,2}",NULL,"{}"}'), (2, '{{"{1,2}"},{"{3,4}"}}'), (3, '{"{{1,2},{3,4}}"}'), (4, null), (5, '{{NULL},{NULL}}');
+    create domain stamps as timestamptz[]; create table s (x stamps[]);
+    create table n (x ints[]); insert into n values ('{NULL}'), ('{NULL}');
+    create type mood as enum ('ok', 'sad'); create domain moods as mood[]; create table m (x moods[]); insert into m values ('{"{ok,sad}"}')`;
+  const own = await postgresDatabase("reylo_execute_domain_arrays", setup);
+  const pg = driver("pg");
+  const client = new pg.Client(own.url);
+  await client.connect();
+  const { PGlite } = driver("@electric-sql/pglite");
+  const lite = new PGlite();
+  await lite.exec(setup);
+  try {
+    const select = await builtModule(own.url, "domain_arrays", "select x from d where id = :id\n");
+    const insert = await builtModule(own.url, "insert_domain_arrays", "insert into d (id, x) values (:id, :x) returning x\n");
+    const stamps = await builtModule(own.url, "insert_stamps", "insert into s values (:x)\n");
+    // array_agg over the arrays' rows: one more dimension, which the type does not show.
+    const gathered = await builtModule(own.url, "gathered_domain_arrays", "select array_agg(x) as xs from n\n");
+    // A query defined by hand reads the type from the catalog first, which a module on the same client then shares.
+    const byHand = defineQuery({ dialect: "postgres", sql: "select x from d where id = 1", params: [], cardinality: "many" });
+    // The catalog reads a domain over an enum's array as text, which the module's kind outranks.
+    const moodsByHand = defineQuery({ dialect: "postgres", sql: "select x from m", params: [], cardinality: "many" });
+    const moods = await builtModule(own.url, "domain_enum_arrays", "select x from m\n");
+    // Of two columns of one name, the row holds the last one's value, which only its own kind decodes.
+    const twice = await builtModule(own.url, "domain_arrays_twice", "select x as item, 'hello'::text as item from d where id = 1\n");
+    // PGlite parses an array of a type it learned by refreshArrayTypes() itself on a statement's first run in a transaction, where Reylo names no parsers.
+    const cold = [await builtModule(own.url, "domain_arrays_cold", "select x from d where id = :id and true\n"), await builtModule(own.url, "domain_arrays_cold_nulls", "select x from d where id = :id and 1 = 1\n")];
+    await lite.refreshArrayTypes();
+    await lite.transaction(async (tx: never) => {
+      for (const [q, id] of [[cold[0], 2], [cold[1], 5]] as const) await assert.rejects(async () => q.run(tx, { id }), /Column "x" holds an array of 2 dimensions, and its type has one/, `PGlite, a transaction's first run, row ${id}`);
+      assert.deepEqual({ ...(await cold[0].run(tx, { id: 1 })) }, { x: [[1, 2], null, []] }, "PGlite, a transaction's next run");
+    });
+    for (const [name, c] of [["pg", client], ["postgres.js", own.sql], ["PGlite", lite]] as const) {
+      assert.deepEqual(plain((await byHand.run(c)) as object[]), [{ x: [[1, 2], null, []] }], `${name}, by hand`);
+      await moodsByHand.run(c);
+      assert.deepEqual(plain(await moods.run(c)), [{ x: [["ok", "sad"]] }], `${name}, a domain over an enum's array`);
+      assert.deepEqual({ ...(await twice.run(c)) }, { item: "hello" }, `${name}, two columns of one name`);
+      assert.deepEqual({ ...(await select.run(c, { id: 1 })) }, { x: [[1, 2], null, []] }, name);
+      assert.deepEqual({ ...(await select.run(c, { id: 4 })) }, { x: null }, name);
+      for (const id of [2, 3, 5]) await assert.rejects(async () => select.run(c, { id }), /Column "x" holds an array of 2 dimensions, and its type has one/, `${name}, row ${id}`);
+      await assert.rejects(async () => gathered.run(c), /Column "xs" holds an array of 2 dimensions, and its type has one/, name);
+      await assert.rejects(async () => stamps.run(c, { x: [["2026-10-12 19:06:48"]] }), /Parameter "x" is a timestamptz, an instant, so a string for it names its zone/, name);
+      const id = { pg: 6, "postgres.js": 7, PGlite: 8 }[name];
+      assert.deepEqual({ ...(await insert.run(c, { id, x: [[7, 8], [], [9]] })) }, { x: [[7, 8], [], [9]] }, name);
+    }
+  } finally {
+    await client.end();
+    await lite.close();
+    await own.drop();
+  }
+});
+
+test("postgres: an array a row value's field holds is held to one dimension on pg, postgres.js and PGlite, as an array column is, and nests under allow_nested_arrays", { skip: pgLive }, async () => {
+  const setup = "create type pair as (a int4, b int4[]); create type outer_pair as (inner_pair pair); create domain pairs as pair[]";
+  const own = await postgresDatabase("reylo_execute_row_fields", setup);
+  const pg = driver("pg");
+  const client = new pg.Client(own.url);
+  await client.connect();
+  const { PGlite } = driver("@electric-sql/pglite");
+  const lite = new PGlite();
+  await lite.exec(setup);
+  const int4 = { ...pgType("int4"), label: "int4" } as EngineType;
+  const pair = record([field("a", int4), field("b", array(int4, true, "_int4"))], "public.pair");
+  const outer = record([field("inner_pair", pair)], "public.outer_pair");
+  // `pairs[]`, its domain written as its base, `_pair`, as the loader writes it.
+  const pairs = array(array(pair, true, "_pair"), true, "public._pairs");
+  const read = (sql: string, type: EngineType, nestedArrays = false) => defineQuery({ dialect: "postgres", sql: `select ${sql} as v`, params: [], cardinality: "one", columns: [["v", columnKind(type, "postgres")]], nestedArrays });
+  try {
+    for (const [name, c] of [["pg", client], ["postgres.js", own.sql], ["PGlite", lite]] as const) {
+      assert.deepEqual({ ...((await read("row(1, '{1,2}')::pair", pair).run(c as never)) as object) }, { v: { a: 1, b: [1, 2] } }, name);
+      await assert.rejects(async () => read("row(1, '{{1,2}}')::pair", pair).run(c as never), /Column "v" holds, in its row value's field "b", an array of 2 dimensions, and its type has one/, name);
+      await assert.rejects(async () => read("array[null, row(1, '{{1}}')::pair]", array(pair, true, "public._pair")).run(c as never), /Column "v" holds, in its row value's field "b", an array of 2 dimensions/, name);
+      await assert.rejects(async () => read("row(row(1, '{{{1}}}')::pair)::outer_pair", outer).run(c as never), /Column "v" holds, in its row value's field "inner_pair\.b", an array of 3 dimensions/, name);
+      // An array of a domain over an array of rows holds each row's fields to their kinds too.
+      await assert.rejects(async () => read("array[array[row(1, '{{1,2}}')::pair]::pairs]", pairs).run(c as never), /Column "v" holds, in its row value's field "b", an array of 2 dimensions/, name);
+      assert.deepEqual({ ...((await read("row(1, '{{1,2}}')::pair", pair, true).run(c as never)) as object) }, { v: { a: 1, b: [[1, 2]] } }, `${name}, nesting`);
+    }
+  } finally {
+    await client.end();
+    await lite.close();
+    await own.drop();
+  }
+});
+
+test("postgres: a jsonb[] has one dimension on pg, postgres.js and PGlite, under allow_nested_arrays too, and what it returns goes back in unchanged", { skip: pgLive }, async () => {
+  const own = await postgresDatabase("reylo_execute_jsonb_arrays", "create table t (id int4 primary key, docs jsonb[]); create domain doc_list as jsonb[]; insert into t values (1, '{\"[1,2]\",\"[3,4]\"}'), (2, '{{1,2},{3,4}}')");
+  const pg = driver("pg");
+  const client = new pg.Client(own.url);
+  await client.connect();
+  const { PGlite } = driver("@electric-sql/pglite");
+  const lite = new PGlite();
+  await lite.exec("create table t (id int4 primary key, docs jsonb[]); create domain doc_list as jsonb[]; insert into t values (1, '{\"[1,2]\",\"[3,4]\"}'), (2, '{{1,2},{3,4}}')");
+  const docs = array({ kind: "json", label: "jsonb" } as EngineType, true, "_jsonb");
+  try {
+    for (const nestedArrays of [false, true]) {
+      const read = defineQuery({ dialect: "postgres", sql: "select docs from t where id = $1", params: ["id"], cardinality: "one", inputs: { id: { type: pgType("int4") } }, columns: [["docs", "json[]"]], nestedArrays });
+      const write = defineQuery({ dialect: "postgres", sql: "update t set docs = $2 where id = $1 returning docs::text as text", params: ["id", "docs"], cardinality: "one", inputs: { id: { type: pgType("int4") }, docs: { type: docs } }, columns: [["text", "text"]], nestedArrays });
+      for (const [name, c] of [["pg", client], ["postgres.js", own.sql], ["PGlite", lite]] as const) {
+        const one = (await read.run(c as never, { id: 1 })) as { docs: unknown };
+        assert.deepEqual(one.docs, [[1, 2], [3, 4]], name);
+        assert.deepEqual({ ...((await write.run(c as never, { id: 1, docs: one.docs })) as object) }, { text: '{"[1, 2]","[3, 4]"}' }, `${name}, written back`);
+        await assert.rejects(async () => read.run(c as never, { id: 2 }), /Column "docs" holds an array of 2 dimensions, and its type has one/, `${name}, nestedArrays ${nestedArrays}`);
+        // An array of a domain over jsonb[] holds each whole array to one dimension too.
+        const lists = defineQuery({ dialect: "postgres", sql: "select array['{{1,2},{3,4}}'::doc_list] as docs", params: [], cardinality: "one", columns: [["docs", "{json[]}[]"]], nestedArrays });
+        await assert.rejects(async () => lists.run(c as never), /Column "docs" holds an array of 2 dimensions, and its type has one/, `${name}, a domain's, nestedArrays ${nestedArrays}`);
+      }
+    }
+    // PGlite parses an array of a type it learned by refreshArrayTypes() itself on a statement's first run in a transaction, where Reylo names no parser: the same as on later runs.
+    await lite.exec(`create domain review_doc as jsonb; create table r (id int4, docs review_doc[]); insert into r values (1, '{{1,2},{3,4}}'), (2, '{"1","\\"false\\""}')`);
+    await lite.refreshArrayTypes();
+    for (const run of ["first", "later"]) {
+      await lite.transaction(async (tx: never) => {
+        for (const id of [1, 2]) {
+          const q = defineQuery({ dialect: "postgres", sql: `select docs from r where id = ${id} and ${run === "first" ? "true" : "1 = 1"}`, params: [], cardinality: "one", columns: [["docs", "json[]"]] });
+          if (run === "later") await q.run(tx).catch(() => {});
+          if (id === 1) await assert.rejects(async () => q.run(tx), /Column "docs" holds an array of 2 dimensions, and its type has one/, `PGlite, a transaction's ${run} run`);
+          else assert.deepEqual({ ...((await q.run(tx)) as object) }, { docs: [1, "false"] }, `PGlite, a transaction's ${run} run`);
+        }
+      });
+    }
+    // A statement warmed on one result whose same text then reads a built-in jsonb[], as another search_path makes it, is read by PGlite's own parser, which decodes each value.
+    await lite.exec(`create schema other; create table other.r (id int4, docs jsonb[]); insert into other.r values (3, '{"[1,2]"}'), (4, '{{1,2},{3,4}}')`);
+    const moved = defineQuery({ dialect: "postgres", sql: "select docs from r where id in (2, 3)", params: [], cardinality: "one", columns: [["docs", "json[]"]] });
+    await lite.transaction(async (tx: never) => {
+      assert.deepEqual({ ...((await moved.run(tx)) as object) }, { docs: [1, "false"] }, "PGlite, warmed on the domain's array");
+      await (tx as { exec(sql: string): Promise<unknown> }).exec("set local search_path = other");
+      assert.deepEqual({ ...((await moved.run(tx)) as object) }, { docs: [[1, 2]] }, "PGlite, then a built-in jsonb[]");
+    });
+    const deeper = defineQuery({ dialect: "postgres", sql: "select docs from r where id in (2, 4)", params: [], cardinality: "one", columns: [["docs", "json[]"]] });
+    await lite.transaction(async (tx: never) => {
+      await deeper.run(tx);
+      await (tx as { exec(sql: string): Promise<unknown> }).exec("set local search_path = other");
+      await assert.rejects(async () => deeper.run(tx), /Column "docs" holds an array of 2 dimensions, and its type has one/, "PGlite, then a built-in jsonb[] of 2 dimensions");
+    });
+  } finally {
+    await client.end();
+    await lite.close();
+    await own.drop();
+  }
+});
+
+test("postgres: under allow_nested_arrays, an array of every element whose value is an array or an object comes back and goes back in at depths 1 to 3 on pg, postgres.js and PGlite", { skip: pgLive }, async () => {
+  const own = await postgresDatabase("reylo_execute_nested_arrays");
+  const pg = driver("pg");
+  const client = new pg.Client(own.url);
+  await client.connect();
+  const { PGlite } = driver("@electric-sql/pglite");
+  const lite = new PGlite();
+  // Each element type and its value's text, beside types whose value is no array.
+  const elements: [string, string, string?][] = [
+    ["lseg", "[(0,0),(1,1)]"], ["polygon", "((0,0),(1,1),(1,0))"], ["int4multirange", "{[1,3),[5,7)}"], ["int4multirange", "{}"], ["box", "(1,1),(0,0)"], ["point", "(1,2)"],
+    ["circle", "<(0,0),1>"], ["path", "[(0,0),(1,1)]"], ["line", "{1,2,3}"], ["int4range", "[1,3)"], ["int4", "7"], ["bytea", "\\x0102"], ["bit", "101", "bit(3)"],
+  ];
+  try {
+    for (const [name, text, cast = name] of elements) {
+      const type = array({ ...pgType(name), label: name } as EngineType, false, `_${name}`);
+      const delim = name === "box" ? ";" : ",";
+      const kind = columnKind(type, "postgres");
+      for (const depth of [1, 2, 3]) {
+        let literal = `"${text.replace(/["\\]/g, "\\$&")}"`;
+        for (let d = 0; d < depth; d++) literal = `{${literal}${delim}${literal}}`;
+        const value = `'${literal.replace(/'/g, "''")}'::${cast}[]`;
+        const read = defineQuery({ dialect: "postgres", sql: `select ${value} as a`, params: [], cardinality: "one", columns: [delim === "," ? ["a", kind] : ["a", kind, delim]], nestedArrays: true });
+        const back = defineQuery({ dialect: "postgres", sql: `select ($1::${cast}[])::text as a, (${value})::text as b`, params: ["p"], cardinality: "one", inputs: { p: { type, ...(delim === "," ? {} : { delimiter: delim }) } }, nestedArrays: true });
+        for (const [driverName, c] of [["pg", client], ["postgres.js", own.sql], ["PGlite", lite]] as const) {
+          const { a } = (await read.run(c as never)) as { a: unknown };
+          const { a: written, b: want } = (await back.run(c as never, { p: a })) as { a: string; b: string };
+          assert.equal(written, want, `${name} at depth ${depth} on ${driverName}`);
+        }
+      }
+    }
+  } finally {
+    await client.end();
+    await lite.close();
+    await own.drop();
+  }
+});
+
 test("mysql: PlanetScale's execute() → { rows }", async () => {
   const conn = { execute: async () => ({ rows: [row], statement: "select", headers: ["id"], insertId: "0" }) };
   assert.deepEqual(await execute(conn, my, { id: 1, name: "ada" }), [row]);
 });
 
-test("mysql: mariadb runs through query(), not its own execute(); a write's OK packet gives no rows", async () => {
+test("mysql: mariadb 3 runs through its execute(), which binds each value, and query() where the server refuses prepared statements or the driver has no execute(); a write's OK packet gives no rows", async () => {
   const calls: string[] = [];
   const answers: unknown[] = [Object.assign([row], { meta: [] }), { affectedRows: 1, insertId: 7n, warningStatus: 0 }];
   const conn = {
-    query: async () => (calls.push("query"), answers.shift()),
+    query: async () => (calls.push("query"), [row]),
     batch: async () => (calls.push("batch"), {}),
-    execute: async () => (calls.push("execute"), [row]),
+    execute: async () => (calls.push("execute"), answers.shift()),
   };
   assert.deepEqual([...((await execute(conn, my, { id: 1, name: "ada" })) as unknown[])], [row]);
   assert.deepEqual(await execute(conn, my, { id: 1, name: "ada" }), []);
-  assert.deepEqual(calls, ["query", "query"]);
+  assert.deepEqual(calls, ["execute", "execute"]);
+  // Refused once, a connection takes query() from then on.
+  calls.length = 0;
+  const refusal = Object.assign(new Error("Hyperdrive does not currently support MySQL COM_STMT_PREPARE messages"), { code: "ER_UNKNOWN_COM_ERROR" });
+  const refusing = { ...conn, execute: async () => (calls.push("execute"), Promise.reject(refusal)) };
+  await execute(refusing, my, { id: 1, name: "ada" });
+  await execute(refusing, my, { id: 1, name: "ada" });
+  assert.deepEqual(calls, ["execute", "query", "query"]);
+  // mariadb 2 has no execute().
+  calls.length = 0;
+  const { execute: _, ...older } = conn;
+  await execute(older, my, { id: 1, name: "ada" });
+  assert.deepEqual(calls, ["query"]);
+});
+
+test("mysql: mariadb's execute(), which throws inside the driver on a BigInt below -2^63, gets one as its digits, as mysql2 sends it", async () => {
+  const given: unknown[][] = [];
+  const mariadb = { batch: async () => ({}), query: async () => [], execute: async (_options: unknown, values: unknown[]) => (given.push(values), []) };
+  const q: QueryModule<"mysql"> = { dialect: "mysql", sql: "select :n as n", params: ["n"] };
+  for (const n of [-(2n ** 63n) - 1n, -(2n ** 63n), 2n ** 64n]) await execute(mariadb as never, q, { n });
+  assert.deepEqual(given, [["-9223372036854775809"], [-(2n ** 63n)], [2n ** 64n]]);
+  // query() writes it as a number, as it did.
+  const written: unknown[][] = [];
+  const older = { batch: async () => ({}), query: async (_options: unknown, values: unknown[]) => (written.push(values), []) };
+  await execute(older as never, q, { n: -(2n ** 63n) - 1n });
+  assert.deepEqual(written, [[-(2n ** 63n) - 1n]]);
+});
+
+test("mysql: runs on one mariadb connection keep their order through the first refusal of a prepared statement, and every other statement goes to execute(), whatever its words", async () => {
+  const refusal = Object.assign(new Error("Hyperdrive does not currently support MySQL COM_STMT_PREPARE messages"), { errno: 1047 });
+  const order: unknown[] = [];
+  const refusing = { batch: async () => ({}), execute: () => new Promise((_, reject) => setImmediate(() => reject(refusal))), query: async (_options: unknown, values: unknown[]) => (order.push(values[0]), []) };
+  const q: QueryModule<"mysql"> = { dialect: "mysql", sql: "select :n as n", params: ["n"] };
+  await Promise.all([1, 2, 3].map((n) => execute(refusing as never, q, { n })));
+  assert.deepEqual(order, [1, 2, 3]);
+  // An error of execute() is the driver's own, and is never run again; no word in a statement or its file's name sends it to query().
+  const calls: string[] = [];
+  const signalled = Object.assign(new Error("This command is not supported in the prepared statement protocol yet"), { errno: 1295 });
+  const conn = {
+    batch: async () => ({}),
+    execute: async (options: { sql: string }) => (calls.push(`execute ${options.sql}`), options.sql.startsWith("call") ? Promise.reject(signalled) : []),
+    query: async (options: { sql: string }) => (calls.push(`query ${options.sql}`), []),
+  };
+  await execute(conn as never, { dialect: "mysql", sql: "select errors from builds", params: [], source: "queries/list-errors.sql", sqlcommenter: true }, {});
+  await assert.rejects(execute(conn as never, { dialect: "mysql", sql: "call writes_then_signals()", params: [] }, {}) as Promise<unknown>, (e) => e === signalled);
+  await execute(conn as never, q, { n: 1 });
+  assert.deepEqual(calls, ["execute select errors from builds /*file='queries%2Flist-errors.sql'*/", "execute call writes_then_signals()", "execute select ? as n"]);
+});
+
+test("mysql: through mariadb's execute(), a row of objects keeps its value of a name as the last column of that name gave it, whatever an earlier column of that name was", async () => {
+  const meta = [
+    { name: () => "v", type: "TIME", scale: 0 },
+    { name: () => "v", type: "VAR_STRING", scale: 0 },
+  ];
+  const conn = { batch: async () => ({}), query: async () => [], execute: async () => Object.assign([{ v: "literal.with.dot" }], { meta }) };
+  assert.deepEqual(plain((await execute(conn as never, { dialect: "mysql", sql: "select t as v, s as v from t", params: [] }, {})) as object[]), [{ v: "literal.with.dot" }]);
+});
+
+test("mysql: only the server's own refusal of a prepared statement sends mariadb to query(), not a message that quotes a value", async () => {
+  const calls: string[] = [];
+  const duplicate = Object.assign(new Error("(conn:5, no: 1062, SQLState: 23000) Duplicate entry 'COM_STMT_PREPARE' for key 'users.name'\nsql: insert into users (name) values (?)"), { sqlMessage: "Duplicate entry 'COM_STMT_PREPARE' for key 'users.name'", errno: 1062 });
+  const conn = { batch: async () => ({}), query: async () => (calls.push("query"), []), execute: async () => (calls.push("execute"), Promise.reject(duplicate)) };
+  const ins: QueryModule<"mysql"> = { dialect: "mysql", sql: "insert into users (name) values (:name)", params: ["name"] };
+  await assert.rejects(execute(conn as never, ins, { name: "COM_STMT_PREPARE" }) as Promise<unknown>, (e) => e === duplicate);
+  await assert.rejects(execute(conn as never, ins, { name: "COM_STMT_PREPARE" }) as Promise<unknown>, (e) => e === duplicate);
+  assert.deepEqual(calls, ["execute", "execute"]);
+});
+
+test("mysql: mariadb's execute() gets a Date of another realm as one of this realm's and a boxed string as its string, which mariadb 3.5 would bind as quoted JSON", async () => {
+  const given: unknown[][] = [];
+  const conn = { batch: async () => ({}), query: async () => [], execute: async (_options: unknown, values: unknown[]) => (given.push(values), []) };
+  const q: QueryModule<"mysql"> = { dialect: "mysql", sql: "select :a, :b", params: ["a", "b"] };
+  await execute(conn as never, q, { a: runInNewContext("new Date(0)"), b: new String("hello") });
+  assert.ok(given[0]![0] instanceof Date);
+  assert.equal((given[0]![0] as Date).getTime(), 0);
+  assert.equal(given[0]![1], "hello");
+});
+
+test("mysql: through mariadb's execute(), a TIME, a DATETIME and a TIMESTAMP come back with their column's fraction digits, and one of more than six as the driver gives it", async () => {
+  const meta = [
+    { name: () => "t", type: "TIME", scale: 2 },
+    { name: () => "z", type: "TIME", scale: 6 },
+    { name: () => "d", type: "DATETIME", scale: 3 },
+    { name: () => "s", type: "TIMESTAMP", scale: 6 },
+    { name: () => "x", type: "TIME", scale: 31 },
+  ];
+  const conn = { batch: async () => ({}), query: async () => [], execute: async () => Object.assign([{ t: "-00:00:01.500000", z: "00:00:00", d: "2024-01-01 09:31:00", s: "2024-01-01 09:31:00.5", x: "12:00:01.500000" }], { meta }) };
+  const q: QueryModule<"mysql"> = { dialect: "mysql", sql: "select * from t", params: [] };
+  assert.deepEqual(plain((await execute(conn as never, q, {})) as object[]), [{ t: "-00:00:01.50", z: "00:00:00.000000", d: "2024-01-01T09:31:00.000", s: "2024-01-01T09:31:00.500000", x: "12:00:01.500000" }]);
+});
+
+test("mysql: mariadb's execute() runs a statement on an app's pool made with namedPlaceholders, and keeps the order runs were called in on one connection, one prepared already or not", { skip: mariadbLive }, async () => {
+  const own = await mysqlDatabase("reylo_execute_mariadb_prepared", "create table t (id int primary key, s varchar(80))");
+  const u = new URL(MYSQL!);
+  const connection = { host: u.hostname, port: Number(u.port), user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: new URL(own.url).pathname.slice(1) };
+  const ins: QueryModule<"mysql"> = { dialect: "mysql", sql: "insert into t (id, s) values (:id, :s)", params: ["id", "s"] };
+  const all: QueryModule<"mysql"> = { dialect: "mysql", sql: "select s from t order by id", params: [] };
+  try {
+    const pool = driver("mariadb").createPool({ ...connection, connectionLimit: 1, namedPlaceholders: true });
+    try {
+      await execute(pool, ins, { id: 1, s: "ada" });
+      assert.deepEqual(plain((await execute(pool, all, {})) as object[]), [{ s: "ada" }]);
+      // MySQL prepares no statement that reads the session's diagnostics, so one defined by hand is refused as on mysql2.
+      const conn = await pool.getConnection();
+      try {
+        for (const sql of ["show count(*) warnings", "show /* inspect */ count(*)warnings", "select @@session.warning_count"]) {
+          await assert.rejects(execute(conn, { dialect: "mysql", sql, params: [] }, {}) as Promise<unknown>, (e: { errno?: number }) => e.errno === 1295, sql);
+        }
+        // A FLOAT comes back as execute() gives it, whatever words the statement holds.
+        await conn.query("create table warnings (f float)");
+        await conn.query("insert into warnings values (1.1)");
+        assert.deepEqual(plain((await execute(conn, { dialect: "mysql", sql: "select f from warnings", params: [], columns: [["f", "float"]] }, {})) as object[]), [{ f: 1.100000023841858 }]);
+        // Where the driver has no execute(), as mariadb 2, the text goes as it is without values, with no scan for placeholders that reads its strings as another sql_mode would.
+        await conn.query("set session sql_mode = 'NO_BACKSLASH_ESCAPES'");
+        const older = new Proxy(conn, { get: (target, key) => (key === "execute" ? undefined : typeof target[key] === "function" ? target[key].bind(target) : target[key]) });
+        assert.deepEqual(plain((await execute(older, { dialect: "mysql", sql: "select 'C:\\' as label, 'why?' as marker", params: [], text: "select 'C:\\' as label, 'why?' as marker", order: [] }, {})) as object[]), [{ label: "C:\\", marker: "why?" }]);
+        await conn.query("set session sql_mode = default");
+      } finally {
+        await conn.release();
+      }
+    } finally {
+      await pool.end();
+    }
+    // The select is prepared already, the insert not: the driver would send the select's EXECUTE first.
+    const conn = await driver("mariadb").createConnection(connection);
+    try {
+      await execute(conn, all, {});
+      const wrote = execute(conn, ins, { id: 2, s: "grace" });
+      const read = execute(conn, all, {});
+      await wrote;
+      assert.deepEqual(plain((await read) as object[]), [{ s: "ada" }, { s: "grace" }]);
+    } finally {
+      await conn.end();
+    }
+  } finally {
+    await own.drop();
+  }
 });
 
 test("mysql: mariadb's callback API answers through the callback, and its errors reject", async () => {
@@ -831,6 +1787,30 @@ test("mysql: mariadb, which writes a value that is not a Buffer as JSON, gets a 
   }
 });
 
+test("mysql: a DOUBLE of -0 is stored as -0 through mysql2, which binds it as a DOUBLE, at each of its places, each keeping the type it has there", { skip: mariadbLive }, async () => {
+  const own = await mysqlDatabase("reylo_execute_signed_zero", "create table readings (id int primary key, d double, payload json); insert into readings values (1, 7, '[]')");
+  const u = new URL(MYSQL!);
+  const connection = { host: u.hostname, port: Number(u.port), user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: new URL(own.url).pathname.slice(1), connectionLimit: 1 };
+  const twice: QueryModule<"mysql"> = { dialect: "mysql", ...handWritten("update readings set d = :d, payload = json_array(:d)", "mysql"), inputs: { d: { type: myType("double") } } };
+  try {
+    const coalesced = await builtModule(own.url, "coalesced", "select coalesce(:d, d) as x from readings\n");
+    for (const open of [() => driver("mysql2/promise").createPool(connection)]) {
+      const client = open();
+      try {
+        await own.db.query("update readings set d = 7, payload = '[]'");
+        await execute(client, twice, { d: -0 });
+        assert.deepEqual(await own.rows("select cast(d as char) as d, cast(payload as char) as payload from readings"), [{ d: "-0", payload: "[-0.0]" }]);
+        const [{ x }] = await coalesced.run(client, { d: -0 });
+        assert.ok(Object.is(x, -0), `coalesce(:d, d) returned ${typeof x} ${String(x)}`);
+      } finally {
+        await client.end();
+      }
+    }
+  } finally {
+    await own.drop();
+  }
+});
+
 test("postgres: Neon's neon() before 0.10, which sends a Buffer as JSON, gets a binary value in Postgres's hex form", async () => {
   const { plain, view } = binary();
   const seen: unknown[][] = [];
@@ -838,6 +1818,54 @@ test("postgres: Neon's neon() before 0.10, which sends a Buffer as JSON, gets a 
   const q: QueryModule<"postgres"> = { dialect: "postgres", sql: "select :plain::bytea, :view::bytea, :buf::bytea, :empty::bytea, :n", params: ["plain", "view", "buf", "empty", "n"] };
   await execute(sql, q, { plain, view, buf: Buffer.from([0, 16, 171]), empty: new Uint8Array(0), n: 1 });
   assert.deepEqual(seen[0], ["\\x0102ff", "\\x0102ff", "\\x0010ab", "\\x", 1]);
+});
+
+test("postgres: PGlite, which picks a parameter's serializer by the oid the server describes, gets binary data whose toString() is bytea's hex text, so a domain over bytea stores the bytes and keeps its own operators", { skip: !existsSync(join(DRIVERS, "@electric-sql", "pglite")) && "lab/drivers is not installed" }, async () => {
+  const { PGlite } = driver("@electric-sql/pglite");
+  const lite = new PGlite();
+  await lite.exec(`create domain blob as bytea; create domain small_blob as blob check (length(value) < 8);
+    create table b (id int primary key, v blob, s small_blob, raw bytea);
+    create function hex_of(x blob) returns text language sql as 'select encode(x, ''hex'')';
+    create function pick(anyelement, anyelement) returns anyelement language sql as 'select coalesce($1, $2)';
+    create domain digest as bytea;
+    create function same_prefix(digest, digest) returns boolean language sql immutable as 'select substring($1 from 1 for 2) = substring($2 from 1 for 2)';
+    create operator = (leftarg = digest, rightarg = digest, function = same_prefix);
+    create table d (x digest); insert into d values ('\\xdead0000'), ('\\xbeef');
+    create domain mapped as bytea; create domain hexed as bytea; create table m (x mapped, y hexed)`);
+  // 00 and 5c, which the domain refused as text, between bytes that are no UTF-8.
+  const bytes = new Uint8Array([0xde, 0xad, 0x00, 0x5c, 0xbe, 0xef]);
+  const hex = "dead005cbeef";
+  const by = { type: pgType("bytea") };
+  const insert: QueryModule<"postgres"> = { dialect: "postgres", sql: "insert into b (id, v, s, raw) values (:id::int, :v, :s, :raw)", params: ["id", "v", "s", "raw"], inputs: { v: by, s: by, raw: by } };
+  const stored = async (id: number) => (await lite.query("select encode(v, 'hex') as v, encode(s, 'hex') as s, encode(raw, 'hex') as raw from b where id = $1", [id])).rows[0];
+  try {
+    await execute(lite, insert, { id: 1, v: bytes, s: bytes, raw: bytes });
+    assert.deepEqual(await stored(1), { v: hex, s: hex, raw: hex }, "a Uint8Array");
+    await lite.transaction((tx: unknown) => execute(tx as never, insert, { id: 2, v: Buffer.from(bytes), s: null, raw: Buffer.from(bytes) }));
+    assert.deepEqual(await stored(2), { v: hex, s: null, raw: hex }, "a Buffer beside a null, in a transaction");
+    // A row read back goes in again as it came out.
+    const [row] = (await execute(lite, { dialect: "postgres", sql: "select v, s, raw from b where id = :id", params: ["id"] }, { id: 1 })) as Record<string, Uint8Array>[];
+    await execute(lite, insert, { id: 3, ...row! });
+    assert.deepEqual(await stored(3), { v: hex, s: hex, raw: hex }, "the row read back");
+    await assert.rejects(async () => execute(lite, insert, { id: 4, v: bytes, s: new Uint8Array(8), raw: bytes }), /violates check constraint "small_blob_check"/);
+    const one = async (sql: string, params: Record<string, unknown>) => ((await execute(lite, { dialect: "postgres", sql, params: Object.keys(params), inputs: Object.fromEntries(Object.keys(params).map((k) => [k, by])) }, params)) as Record<string, unknown>[])[0];
+    assert.deepEqual(await one("select encode((:p::small_blob)::bytea, 'hex') as h", { p: bytes }), { h: hex }, "a cast");
+    assert.deepEqual(await one("select hex_of(:p) as h", { p: bytes }), { h: hex }, "a function's argument");
+    assert.deepEqual(await one("select count(*)::int as n from b where v = :p", { p: bytes }), { n: 3 }, "a comparison");
+    // The parameter's type stays the server's to infer, as on every other driver: the domain's.
+    assert.deepEqual(await one("select encode(pick(v, :p), 'hex') as h from b where id = 1", { p: new Uint8Array([1]) }), { h: hex }, "an anyelement function, given the domain twice");
+    assert.deepEqual(await one("select count(*)::int as n from d where x = :p", { p: new Uint8Array([0xde, 0xad, 0x11]) }), { n: 1 }, "the domain's own operator");
+    // A domain the app gave bytea's serializer still gets the bytes through it.
+    const oid = async (name: string) => (await lite.query(`select '${name}'::regtype::oid as oid`)).rows[0].oid;
+    lite.serializers[await oid("mapped")] = lite.serializers[17];
+    // A serializer of the app's own that writes a Buffer with toString("hex").
+    lite.serializers[await oid("hexed")] = (b: Buffer) => `\\x${b.toString("hex")}`;
+    await execute(lite, { dialect: "postgres", sql: "insert into m values (:x, :y)", params: ["x", "y"], inputs: { x: by, y: by } }, { x: bytes, y: Buffer.from(bytes) });
+    assert.deepEqual((await lite.query("select encode(x, 'hex') as x, encode(y, 'hex') as y from m")).rows, [{ x: hex, y: hex }], "a domain mapped to bytea's serializer, and one to a serializer that calls toString('hex')");
+    assert.equal(bytes.toString(), "222,173,0,92,190,239", "the app's own value is left as it is");
+  } finally {
+    await lite.close();
+  }
 });
 
 test("every other driver gets a binary value as it is, pg-promise included, since it binds a { text, values } object", async () => {
@@ -1058,7 +2086,7 @@ test("sqlite: Turso's @tursodatabase/database, its Database in every release and
   // A module whose every column is typed reads numbers, as better-sqlite3's statement does.
   await execute(v08 as never, { ...lite, columns: [["id", "int"], ["name", "text"], ["again", "int"]] }, { id: 1, name: "ada" });
   assert.equal((calls.at(-1) as { safe: boolean }).safe, false);
-  await assert.rejects(Promise.resolve().then(() => defineQuery<{}, unknown, "many", "sqlite">({ dialect: "sqlite", sql: "select 1", params: [] }).runSync(v08 as never)), /runSync takes a synchronous SQLite client .*answers through a promise/);
+  await assert.rejects(Promise.resolve().then(() => defineQuery<{}, unknown, "many", "sqlite">({ dialect: "sqlite", sql: "select 1", params: [] }).runSync(v08 as never)), /\.runSync\(\) takes a synchronous SQLite client; this client answers through a promise/);
   // The compat Database (@tursodatabase/database/compat) has batch() as D1 does, and answers at once.
   // It gets a statement per call, closed after it (0.4's, run a second time, lost a subquery's rows).
   let prepared = 0;
@@ -1212,9 +2240,9 @@ test("postgres: Slonik, through a tag from its own createSqlTag that passes ever
 });
 
 test("an unsupported client rejects, naming what it has and what reylo takes", async () => {
-  await assert.rejects(() => execute({ connect() {}, end() {} } as never, pg) as Promise<unknown>, (e: TypeError) => e instanceof TypeError && /postgres statement on an object with connect, end\. It takes a client with query\(text, values\)/.test(e.message));
+  await assert.rejects(() => execute({ connect() {}, end() {} } as never, pg) as Promise<unknown>, (e: TypeError) => e instanceof TypeError && /postgres statement on an object with connect, end\. It takes .*query\(text, values\) as on pg/.test(e.message));
   // An object with Drizzle's select() but no session over a client is no Drizzle database.
-  await assert.rejects(() => execute({ $client: {}, select() {} } as never, pg) as Promise<unknown>, /object with select\. .*or a Drizzle database or Knex instance over one of them\./);
+  await assert.rejects(() => execute({ $client: {}, select() {} } as never, pg) as Promise<unknown>, /object with select\. .*; a Knex instance over one of them; a Drizzle database over one of them\./);
   // Kysely and Prisma decode their values themselves, so each is told to pass the driver's client.
   class Kysely { selectFrom() {} executeQuery() {} transaction() {} }
   await assert.rejects(() => execute(new Kysely() as never, pg) as Promise<unknown>, /object with selectFrom, executeQuery, transaction\. .* Kysely decodes the values of its queries itself: pass the pool or database its dialect was made with\.$/);
@@ -1248,10 +2276,26 @@ test("an unsupported client rejects, naming what it has and what reylo takes", a
   await assert.rejects(one.run(null as never), /reylo cannot run a sqlite statement on null\./);
 });
 
+test("an Effect SQL client is refused before it runs anything: its unsafe() hands back an Effect, which an await never runs", async () => {
+  let ran = 0;
+  // Effect SQL's client is its sql template tag, a function, with its type id and an unsafe() whose statement is an Effect: Effect 4's id a string, Effect 3's (@effect/sql) a symbol.
+  const unsafe = () => (ran++, { "~effect/Effect": {} });
+  const clients = [Object.assign(() => ({}), { "~effect/sql/SqlClient": "~effect/sql/SqlClient", unsafe }), Object.assign(() => ({}), { [Symbol.for("@effect/sql/SqlClient")]: Symbol.for("@effect/sql/SqlClient"), unsafe })];
+  const effectClient = /^TypeError: reylo cannot run a statement on an Effect SQL client: \.run\(\) takes a driver's own client/;
+  const write = defineQuery<{}, unknown, "none", "sqlite">({ dialect: "sqlite", sql: "insert into t values (1)", params: [], cardinality: "none" });
+  const read = defineQuery<{}, unknown, "many", "sqlite">({ dialect: "sqlite", sql: "select 1", params: [] });
+  for (const sql of clients) {
+    await assert.rejects(write.run(sql as never), effectClient);
+    await assert.rejects(read.run(sql as never), effectClient);
+    await assert.rejects(() => execute(sql as never, pg, { id: 1, name: "ada" }) as Promise<unknown>, effectClient);
+  }
+  assert.equal(ran, 0);
+});
+
 test("postgres: a client that is none of the drivers' is refused before it runs anything, a wrapper around one included", async () => {
   let ran = 0;
   const rows = async () => (ran++, { rows: [{ id: "1" }] });
-  const refused = (seen: string) => (e: Error) => e instanceof TypeError && e.message.startsWith(`reylo cannot run a postgres statement on ${seen}. It takes a client with query(text, values) as on pg,`) && /It is none of those drivers' clients\. A wrapper around one hands back the values its driver already converted/.test(e.message);
+  const refused = (seen: string) => (e: Error) => e instanceof TypeError && e.message.startsWith(`reylo cannot run a postgres statement on ${seen}. It takes `) && e.message.includes("; query(text, values) as on pg,") && / A wrapper around a driver's client hands back the values its driver already converted/.test(e.message);
   // A wrapper with a pool's query(), which would hand back pg's Date and its string for an int8.
   await assert.rejects(() => execute({ query: rows }, pg, { id: 1, name: "ada" }) as Promise<unknown>, refused("an object with query"));
   // One with a query() and a transaction() of its own: Neon's neon() is a function.
@@ -1498,7 +2542,7 @@ test("runSync: a client that answers through a promise, or a Postgres or MySQL s
   let called = false;
   const libsql = { execute: async () => ((called = true), { rows: [] }), executeMultiple: async () => {} };
   const lite = defineQuery<{}, unknown, "many", "sqlite">({ dialect: "sqlite", sql: "select 1", params: [] });
-  assert.throws(() => lite.runSync(libsql as never), /runSync takes a synchronous SQLite client .*answers through a promise\. run takes every client/);
+  assert.throws(() => lite.runSync(libsql as never), /\.runSync\(\) takes a synchronous SQLite client; this client answers through a promise.*\. \.run\(\) takes every client/);
   const pgq = defineQuery<{}, unknown, "many", "postgres">({ dialect: "postgres", sql: "select 1", params: [] });
   assert.throws(() => pgq.runSync({ query: async () => ((called = true), { rows: [] }) } as never), /a postgres statement has none/);
   assert.equal(called, false);

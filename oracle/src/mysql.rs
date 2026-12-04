@@ -71,7 +71,7 @@
 //! changes nothing else; a problem found there says so.
 
 use reylo_engine_core::types::{ArrayType, BytesType, DateTimeType, DecimalType, DurationType, InstantType, JsonType, Kind, Size, SizeUnit, TextType, Type};
-use crate::seed::{beyond, decimal_contradiction, fact_contradiction, length_contradiction, literal_contradiction, report, tick_digits, Report, Scenario, Tally, EMPTY, SCENARIOS};
+use crate::seed::{beyond, decimal_contradiction, fact_contradiction, length_contradiction, literal_contradiction, report, tick_digits, Fill, Report, Scenario, Tally, EMPTY, SCENARIOS};
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Opts, OptsBuilder, Statement, Value as My};
 use reylo_engine::clients::mysql_async::{message, quote};
@@ -170,6 +170,105 @@ pub async fn run(case: &Path, server: &mut Server, keep: bool, timeout_ms: u64, 
     }
     let unchecked = crate::seeded(case, lines.len(), report.map_err(|e| format!("seeding: {e}"))?)?;
     Ok((lines, unchecked))
+}
+
+/// A generated case: as [`run`], but a statement the database refuses, or the engine cannot
+/// analyze, is set aside rather than failing the case ([`crate::generate::Checked`]).
+pub(crate) async fn generated(case: &Path, server: &mut Server, statements: &[(String, String)], timeout_ms: u64) -> Result<crate::generate::Checked, String> {
+    let name: String = case.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let db = crate::case_database(case);
+    let setup = fs::read_to_string(case.join("setup.sql")).map_err(|e| e.to_string())?;
+    // A setup the server refused leaves its database, which no later case's name reuses.
+    if let Err(e) = build(server, &db, &setup).await {
+        let _ = server.admin.query_drop(format!("DROP DATABASE IF EXISTS `{db}`")).await;
+        return Err(e);
+    }
+    let outcome = async {
+        let mut conn = session(&server.opts, Some(&db), None).await?;
+        let mut checked = crate::generate::Checked::default();
+        for (file, sql) in statements {
+            match analyze(&mut conn, sql).await {
+                Err(e) => match refused_when_run(&mut conn, sql, &e).await {
+                    Some(why) => checked.refused.push((file.clone(), why)),
+                    None => checked.add(file, sql, Err(e)),
+                },
+                analysis => checked.add(file, sql, analysis),
+            }
+        }
+        if let Err(e) = same_under_other_settings(server, &db, None, &name, &checked.analyzed, &Map::new()).await {
+            checked.problems.push(e);
+        }
+        let mut state = State { db: &db, setup: &setup, mode: None, conn, tables: Vec::new(), counters: HashMap::new() };
+        let report = check(server, &mut state, &checked.analyzed, timeout_ms).await;
+        let _ = state.conn.disconnect().await;
+        // A seeding that stopped keeps what the case found before it, and fails the case.
+        match report {
+            Ok(report) => checked.absorb(report),
+            Err(e) => checked.problems.push(format!("seeding: {e}")),
+        }
+        Ok(checked)
+    }
+    .await;
+    let _ = server.admin.query_drop(format!("DROP DATABASE IF EXISTS `{db}`")).await;
+    outcome
+}
+
+/// The server's error where running a statement fails as the engine's analysis of it did: a probe
+/// the engine prepared hit what the statement's own run hits (`EXTRACTVALUE` and `UPDATEXML` take
+/// an XPath that is no constant at prepare, and refuse it when they run), so the statement is the
+/// database's refusal rather than the engine's failure. Run once, in a transaction rolled back;
+/// a statement with placeholders runs as text the server refuses with an error of its own.
+async fn refused_when_run(conn: &mut Conn, sql: &str, engine_error: &str) -> Option<String> {
+    conn.query_drop("START TRANSACTION").await.ok()?;
+    let run = conn.query_drop(sql).await;
+    let _ = conn.query_drop("ROLLBACK").await;
+    match run {
+        Err(mysql_async::Error::Server(e)) if !e.message.is_empty() && engine_error.contains(&e.message) => Some(format!("{} ({})", e.message, e.code)),
+        _ => None,
+    }
+}
+
+/// The first row of each query on a database built by the case's `setup.sql` alone, each value
+/// as text (`NULL` for NULL): what a generated statement read where it failed.
+pub(crate) async fn first_rows(case: &Path, server: &mut Server, queries: &[String]) -> Result<Vec<Result<Option<Vec<String>>, String>>, String> {
+    let db = crate::case_database(case);
+    let setup = fs::read_to_string(case.join("setup.sql")).map_err(|e| e.to_string())?;
+    build(server, &db, &setup).await?;
+    let mut conn = session(&server.opts, Some(&db), None).await?;
+    let mut out = Vec::with_capacity(queries.len());
+    for q in queries {
+        let row: Result<Option<mysql_async::Row>, _> = conn.query_first(q.as_str()).await;
+        out.push(match row {
+            Ok(Some(row)) => Ok(Some(row.unwrap().into_iter().map(|v| if v == My::NULL { "NULL".to_string() } else { v.as_sql(false) }).collect())),
+            Ok(None) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        });
+    }
+    let _ = conn.disconnect().await;
+    let _ = server.admin.query_drop(format!("DROP DATABASE IF EXISTS `{db}`")).await;
+    Ok(out)
+}
+
+/// Whether the server prepares the statement: for the NULL sweep, which reads no catalog of
+/// MySQL's functions and tries each name with each number of arguments.
+pub(crate) async fn prepares(server: &mut Server, sql: &str) -> bool {
+    match server.admin.prep(sql).await {
+        Ok(statement) => {
+            let _ = server.admin.close(statement).await;
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Each row of a query on the server, each value as text: the NULL sweep's catalog.
+pub(crate) async fn rows(server: &mut Server, sql: &str) -> Result<Vec<Vec<String>>, String> {
+    let rows: Vec<mysql_async::Row> = server.admin.query(sql).await.map_err(|e| e.to_string())?;
+    Ok(rows.into_iter().map(|row| row.unwrap().into_iter().map(|v| match v {
+        My::Bytes(b) => String::from_utf8_lossy(&b).to_string(),
+        My::NULL => "NULL".to_string(),
+        v => v.as_sql(false),
+    }).collect()).collect())
 }
 
 /// A case's mutations, checked over its seeded states as the case's statements are: each statement
@@ -1038,6 +1137,7 @@ async fn check(server: &mut Server, state: &mut State<'_>, statements: &[(String
                         _ if killed => tally.timed_out += 1,
                         Ok((returned, rows)) => {
                             tally.ran += 1;
+                            tally.ran_empty += usize::from(scenario == Scenario::Empty);
                             if beyond(cardinality, rows) {
                                 problems.push(format!("{file}: proven {cardinality}, returned {rows} rows with ({shown})"));
                             }
@@ -1062,39 +1162,56 @@ async fn check(server: &mut Server, state: &mut State<'_>, statements: &[(String
                             // A NULL the engine let a parameter take, which the server refuses
                             // as a NOT NULL column's or a CHECK's, is a parameter typed nullable
                             // that may not be null. The NULLs are to blame where the same run with
-                            // each of them given a value of its pool is not refused so; then each
-                            // that is refused alone, the others given values, is named.
+                            // each of them given values of its pool writes a row, or fails
+                            // otherwise, as on Postgres ([`crate::seed::blamed_values`]); then each
+                            // that is refused alone, the others given those values, is named.
                             if refused {
                                 let nulls: Vec<usize> = (0..params.len()).filter(|&i| values.get(i).is_some_and(|b| b.value == My::NULL) && params[i]["nullable"].as_bool().unwrap_or(false) && pools.get(i).is_some_and(|pool| pool.iter().any(|b| b.value != My::NULL))).collect();
-                                let filled = |keep: Option<usize>| -> Vec<Bound> {
+                                let widest = nulls.iter().map(|&i| pools[i].iter().filter(|b| b.value != My::NULL).count()).max().unwrap_or(0);
+                                // Every NULL but `keep`'s given the k-th value of its pool; past the
+                                // widest pool, every parameter its pool's last value.
+                                let filled = |keep: Option<usize>, k: usize| -> Vec<Bound> {
                                     let mut other = values.clone();
-                                    for &i in nulls.iter().filter(|&&i| Some(i) != keep) {
-                                        if let Some(value) = pools[i].iter().find(|b| b.value != My::NULL) {
-                                            other[i] = value.clone();
+                                    for i in 0..other.len() {
+                                        let pool: Vec<&Bound> = pools.get(i).map(|p| p.iter().filter(|b| b.value != My::NULL).collect()).unwrap_or_default();
+                                        if Some(i) == keep || pool.is_empty() || (k < widest && !nulls.contains(&i)) {
+                                            continue;
                                         }
+                                        other[i] = if k < widest { pool[k % pool.len()].clone() } else { pool[pool.len() - 1].clone() };
                                     }
                                     other
                                 };
-                                // Whether the run with these values is refused so; `None` where the timeout stopped it.
-                                let mut tries: Vec<Vec<Bound>> = Vec::new();
-                                if !nulls.is_empty() {
-                                    tries.push(filled(None));
-                                    if nulls.len() > 1 {
-                                        tries.extend(nulls.iter().map(|&i| filled(Some(i))));
-                                    }
-                                }
-                                // Each try's refusal, `Some(None)` where it was not refused so; `None` where the timeout stopped it.
+                                // The NULLs given values, each pool's in turn, blamed as on Postgres
+                                // ([`Fill`]); then each NULL alone, with the values that blamed them.
+                                // Each run sits in a savepoint of its own, so that none sees what one
+                                // before it wrote. MySQL names the column or the constraint in its
+                                // message.
+                                let before = format!("{} ({})", e.message, e.code);
+                                let mut fills: Vec<Fill> = Vec::new();
+                                // Each NULL's refusal alone: `Some(None)` where it was not refused so, `None` where the timeout stopped it.
                                 let mut answers: Vec<Option<Option<String>>> = Vec::new();
-                                for other in &tries {
-                                    // Past the first, a try is needed only where the first was not refused.
-                                    if answers.first().is_some_and(|a| a.as_ref().is_none_or(Option::is_some)) {
-                                        break;
-                                    }
+                                let mut ran: Option<usize> = None;
+                                // The next NULL to try alone, by its place in `nulls`.
+                                let mut alone = 0;
+                                let mut k = 0;
+                                while !nulls.is_empty() {
+                                    // The tries with values, then, once they say which values, each NULL alone.
+                                    let other = if ran.is_none() {
+                                        if k > widest || (k == widest && !crate::seed::try_fresh(&fills)) {
+                                            break;
+                                        }
+                                        filled(None, k)
+                                    } else {
+                                        let Some(&i) = nulls.get(alone) else { break };
+                                        alone += 1;
+                                        filled(Some(i), ran.unwrap_or(0))
+                                    };
                                     let mut none = |_: &[Returned], _: &[My]| {};
-                                    let literal = literal_of(other);
+                                    let literal = literal_of(&other);
+                                    state.conn.query_drop("SAVEPOINT b").await.map_err(|e| e.to_string())?;
                                     let (again, killed) = {
                                         let mut run: std::pin::Pin<Box<dyn std::future::Future<Output = Result<(Vec<Returned>, usize), mysql_async::Error>> + '_>> = match statement {
-                                            Some(statement) => Box::pin(execute(&mut state.conn, statement, bind(other), &mut none)),
+                                            Some(statement) => Box::pin(execute(&mut state.conn, statement, bind(&other), &mut none)),
                                             None => Box::pin(query(&mut state.conn, &literal, &mut none)),
                                         };
                                         match tokio::time::timeout(Duration::from_millis(timeout_ms), &mut run).await {
@@ -1107,17 +1224,38 @@ async fn check(server: &mut Server, state: &mut State<'_>, statements: &[(String
                                     };
                                     if killed {
                                         let _ = state.conn.query_drop("DO 0").await;
-                                        answers.push(None);
-                                    } else {
-                                        answers.push(Some(match &again {
-                                            Err(mysql_async::Error::Server(e)) if refuses_null(e.code) => Some(format!("{} ({})", e.message, e.code)),
-                                            _ => None,
-                                        }));
+                                    }
+                                    let wrote = again.is_ok() && state.conn.affected_rows() > 0;
+                                    // A savepoint a run's end of the transaction took with it is no matter here.
+                                    let _ = state.conn.query_drop("ROLLBACK TO SAVEPOINT b").await;
+                                    let refusal = match &again {
+                                        Err(mysql_async::Error::Server(f)) if !killed && refuses_null(f.code) => Some(format!("{} ({})", f.message, f.code)),
+                                        _ => None,
+                                    };
+                                    if ran.is_some() {
+                                        answers.push(if killed { None } else { Some(refusal) });
+                                        continue;
+                                    }
+                                    let fill = match &again {
+                                        _ if killed => Fill::Nothing,
+                                        Ok(_) if wrote => Fill::Wrote,
+                                        Err(_) if refusal.as_deref() == Some(before.as_str()) => Fill::Refused,
+                                        Err(_) if refusal.is_some() => Fill::Past,
+                                        _ => Fill::Nothing,
+                                    };
+                                    fills.push(fill);
+                                    k += 1;
+                                    let decided = fill == Fill::Refused || k > widest || (k == widest && !crate::seed::try_fresh(&fills));
+                                    if decided {
+                                        ran = crate::seed::blamed_values(&fills);
+                                        if ran.is_none() || nulls.len() == 1 {
+                                            break;
+                                        }
                                     }
                                 }
-                                if answers.first() == Some(&Some(None)) {
+                                if ran.is_some() {
                                     for (k, &i) in nulls.iter().enumerate() {
-                                        let why = if nulls.len() == 1 { Some(format!("{} ({})", e.message, e.code)) } else { answers.get(k + 1).cloned().flatten().flatten() };
+                                        let why = if nulls.len() == 1 { Some(format!("{} ({})", e.message, e.code)) } else { answers.get(k).cloned().flatten().flatten() };
                                         if let Some(why) = why {
                                             problems.push(format!("{file}: parameter {} typed nullable, and the database refuses its NULL: {why} with ({shown})", params[i]["name"].as_str().unwrap_or("?")));
                                         }

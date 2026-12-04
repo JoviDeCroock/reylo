@@ -269,6 +269,11 @@ test("every catalog query answers the same rows under a search path that puts a 
           again = ownRows(again);
           expected = ownRows(expected);
         }
+        // The functions query says which names have a function of a user's, as the hostile ones are.
+        if (kind === "FUNCTIONS_QUERY") {
+          const defined = new Set([...hostile().matchAll(/create (?:function|aggregate) \w+\.(\w+)\(/g)].map((m) => m[1]));
+          expected = expected.map((r) => [...r.slice(0, 4), r[4] === true || defined.has(r[0] as string)]);
+        }
         const sorted = (rs: unknown[][]) => rs.map((r) => JSON.stringify(plain(r))).sort();
         assert.deepEqual(sorted(again), sorted(expected), `${kind} answers otherwise under the hostile path, for ${JSON.stringify(params)}`);
       }
@@ -301,6 +306,31 @@ test("no catalog query converts a value implicitly, so each operator and functio
         if (implicit.length) converting.push(`${kindOf(sql)}: ${implicit.length} implicit conversion(s)`);
       }
       assert.deepEqual(converting, []);
+    } finally {
+      await db.end();
+    }
+  });
+});
+
+// The unique-key query runs for the relations of every statement analyzed, so its cost must not
+// grow with the database's catalog: each `pg_attribute` row it reads is found through the index on
+// `(attrelid, attnum)`, never by a scan of every column of every relation.
+test("the unique-key query reads pg_attribute through its index, never by a scan of every column", { skip: live }, async () => {
+  await withAsked(async (url, asked, postgres) => {
+    const db = postgres(url, { max: 1 });
+    try {
+      const scans = (node: unknown): string[] =>
+        Array.isArray(node) ? node.flatMap(scans)
+        : node && typeof node === "object" ? [...(((node as any)["Node Type"] === "Seq Scan" && (node as any)["Relation Name"] === "pg_attribute") ? [(node as any).Alias as string] : []), ...Object.values(node).flatMap(scans)]
+        : [];
+      let checked = 0;
+      for (const { sql, params } of asked.values()) {
+        if (kindOf(sql) !== "UNIQUE_KEYS_QUERY") continue;
+        const [row] = await db.unsafe(`explain (format json) ${sql}`, params);
+        assert.deepEqual(scans(row["QUERY PLAN"]), [], `the unique-key query scans pg_attribute for ${JSON.stringify(params)}`);
+        checked++;
+      }
+      assert.ok(checked > 0);
     } finally {
       await db.end();
     }

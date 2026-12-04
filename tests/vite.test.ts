@@ -54,13 +54,20 @@ test("reylo/vite fills reylo's migrations placeholder with the project's, and ke
   assert.deepEqual(plugin.configEnvironment().optimizeDeps.exclude, ["reylo"]);
   const placeholder = join(import.meta.dirname, "..", "src", "embedded-migrations.ts");
   const watched: string[] = [];
-  const load = (id: string) => plugin.load.handler.call({ addWatchFile: (f: string) => watched.push(f) }, id) as Promise<{ code: string } | null>;
+  const load = (id: string) => plugin.load.handler.call({ addWatchFile: (f: string) => watched.push(f), warn: (message: string) => assert.fail(message) }, id) as Promise<{ code: string } | null>;
   for (const id of [placeholder, `${placeholder}?v=1a2b3c`]) {
     assert.ok(plugin.load.filter.id.test(id), id);
-    assert.equal((await load(id))?.code, `export const embedded = [{"name":"init.sql","sql":"create table users (id integer primary key);\\n"}];\n`);
+    // The locked migrations, for a Durable Object, and the files as they are, which `migrate(client)` hands the deploy.
+    assert.equal((await load(id))?.code, `export const embedded = [{"name":"init.sql","sql":"create table users (id integer primary key);\\n"}];\nexport const files = {"files":[["init.sql","create table users (id integer primary key);\\n"]]};\n`);
   }
   assert.ok(watched.includes(join(root, "reylo", "migrations", "init.sql")));
   // A project's own file by that name is the project's.
   writeFileSync(join(root, "embedded-migrations.ts"), "export const mine = 1;\n");
   assert.equal(await load(join(root, "embedded-migrations.ts")), null);
+});
+
+// Rollup and Rolldown run Vite's plugin as it is: their entry points name the same function.
+test("reylo/rollup and reylo/rolldown are reylo/vite's plugin", async () => {
+  assert.equal((await import("reylo/rollup")).default, reylo);
+  assert.equal((await import("reylo/rolldown")).default, reylo);
 });

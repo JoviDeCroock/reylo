@@ -10,7 +10,7 @@ use crate::{Failure, Program};
 use mysql_async::prelude::Queryable;
 use mysql_async::{ClientIdentity, Conn, Opts, OptsBuilder, SslOpts};
 use crate::clients::mysql_async::{self as answers, Describe};
-use crate::{AnswerCache, ReplayError};
+use crate::{AnswerCache, HostErrorKind, ReplayError};
 use reylo_engine_core::api::Analysis;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -24,6 +24,14 @@ const ACCESS_DENIED: u16 = 1045;
 
 /// The connection attribute that carries the token of the host's bridge to a Unix socket.
 const BRIDGE_ATTRIBUTE: &str = "reylo_bridge";
+
+/// What every analysis connection runs once it opens: a `lock_wait_timeout` as long as a connection
+/// may take to open, so that a metadata lock on a table a statement names ends the analysis with a
+/// message rather than stalling the type check until it is released. The usual one is an `alter
+/// table` waiting behind another session's open transaction, behind which every new statement on the
+/// table queues, a prepare included. MySQL's own default waits a year. A shorter one the session
+/// already has is kept.
+const LOCK_WAIT: &str = "set session lock_wait_timeout = cast(least(@@session.lock_wait_timeout, 10) as unsigned)";
 
 #[derive(Default)]
 pub struct Mysql {
@@ -43,6 +51,63 @@ struct Connection {
 }
 
 impl Connection {
+    /// The tables the statement reads every row of where an index could narrow the read
+    /// ([`crate::scans::mysql`]), from `explain format=json` of its rewritten text. MySQL plans with
+    /// the parameters' values, so each is bound to a value of its type (a null would make every
+    /// comparison false and the plan empty). A statement MySQL won't plan so reports none; one
+    /// whose plan ends at a key lookup that finds no row (`no matching row in const table`) reports
+    /// none of the tables joined after it.
+    async fn scans(&mut self, analysis: &Analysis) -> Result<crate::scans::Planned, Failure> {
+        let conn = &mut self.conn;
+        // MySQL resolves a key lookup with its value while it plans, so each parameter takes a value
+        // of its own: two bound to one value would make a range empty and end the plan there.
+        let values: Vec<mysql_async::Value> = analysis.rewritten.order.iter().enumerate().map(|(i, name)| example(analysis.params.iter().find(|p| p.name == *name).map(|p| &p.ty.kind), i)).collect();
+        let explained: Result<Option<String>, mysql_async::Error> = conn.exec_first(format!("explain format=json {}", analysis.rewritten.sql), values).await;
+        let plan = match explained {
+            Ok(Some(text)) => text,
+            Ok(None) => return Ok(Default::default()),
+            // Only a connection lost is a failure: a statement the server or the driver won't
+            // explain (one whose text the driver reads a `:name` in) has no plan to read.
+            Err(e @ mysql_async::Error::Io(_)) => return Err(Failure::Unreachable(e.to_string())),
+            Err(e) => return Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with an error: {e}")) }),
+        };
+        let Ok(plan) = serde_json::from_str::<Value>(&plan) else { return Ok(Default::default()) };
+        let lost = |e: mysql_async::Error| Failure::Unreachable(e.to_string());
+        // The statement as MySQL rewrote it, which names each alias's table.
+        let notes: Vec<(String, u32, String)> = conn.query("show warnings").await.map_err(lost)?;
+        let rewritten = notes.iter().find(|(_, code, _)| *code == 1003).map_or("", |(_, _, text)| text.as_str());
+        // Each table with its database, as the rewritten statement names it, and the first column of
+        // each index MySQL can read a comparison through (not a FULLTEXT or SPATIAL index, nor an
+        // invisible one), from each of those databases.
+        let tables = crate::scans::mysql_aliases(rewritten);
+        let mut databases: Vec<String> = tables.values().map(|(db, _)| db.clone()).collect();
+        databases.sort();
+        databases.dedup();
+        let mut leading: HashMap<(String, String), HashMap<String, String>> = HashMap::new();
+        if !databases.is_empty() {
+            let marks = vec!["?"; databases.len()].join(", ");
+            let first: Vec<(String, String, String, String)> = conn
+                .exec(format!("select table_schema, table_name, index_name, column_name from information_schema.statistics where table_schema in ({marks}) and seq_in_index = 1 and column_name is not null and index_type not in ('FULLTEXT', 'SPATIAL') and is_visible = 'YES'"), databases)
+                .await
+                .map_err(lost)?;
+            for (db, table, index, column) in first {
+                leading.entry((db, table)).or_default().insert(index, column);
+            }
+        }
+        Ok(crate::scans::mysql(&plan, &tables, &leading))
+    }
+
+    /// A query's rows, as mysql2 reads them, over the connection opened again once where it was
+    /// lost; a failure is the answer the program gives for it.
+    async fn rows(&mut self, text: String) -> Result<Vec<Vec<Value>>, Value> {
+        let mut result = rows(&mut self.conn, text.clone()).await;
+        if matches!(result, Err(ref e) if !matches!(e, mysql_async::Error::Server(_))) && self.lost().await {
+            self.reopen().await?;
+            result = rows(&mut self.conn, text).await;
+        }
+        result.map_err(|e| failure(&e))
+    }
+
     /// Whether the connection is gone, after a call failed with something other than the server's
     /// answer: mysql_async tells a lost connection apart from no other failure, so it is asked.
     async fn lost(&mut self) -> bool {
@@ -69,9 +134,11 @@ impl Connection {
         }
         match result {
             Ok(analysis) => Ok(analysis),
+            // Another session's lock: the database answers, and the next analysis asks again.
+            Err(ReplayError::Host(e)) if e.kind == HostErrorKind::Locked => Err(crate::locked(&e.message)),
             // The connection went while the engine asked: the database cannot be reached.
-            Err(ReplayError::Host(e)) if e.0.starts_with("the prepare did not reach the server") || self.lost().await => {
-                Err(json!({ "status": "unreachable", "message": e.0.lines().next().unwrap_or_default() }))
+            Err(ReplayError::Host(e)) if e.kind == HostErrorKind::Lost || self.lost().await => {
+                Err(json!({ "status": "unreachable", "message": e.message.lines().next().unwrap_or_default() }))
             }
             Err(e) => Err(json!({ "status": "error", "message": e.to_string() })),
         }
@@ -94,8 +161,9 @@ pub struct Session {
 
 impl Session {
     pub async fn open(url: &str) -> Result<Session, Failure> {
-        let (conn, version) = open(url).await?;
-        Ok(Session { connection: Connection { conn, url: url.to_string(), bridge: None, answers: AnswerCache::until_cleared(), setup: None }, version })
+        let (mut conn, version) = open(url).await?;
+        let setup = lock_wait(&mut conn).await;
+        Ok(Session { connection: Connection { conn, url: url.to_string(), bridge: None, answers: AnswerCache::until_cleared(), setup }, version })
     }
 
     /// Drops the answers kept from earlier statements, for a caller that outlives a schema change.
@@ -114,11 +182,50 @@ impl Session {
     pub async fn analyze(&mut self, sql: &str) -> Result<Analysis, Failure> {
         self.connection.analyze(sql).await.map_err(|answer| Failure::of(&answer))
     }
+
+    /// The tables the statement reads every row of where an index could narrow the read
+    /// ([`Connection::scans`]).
+    pub async fn scans(&mut self, analysis: &Analysis) -> Result<crate::scans::Planned, Failure> {
+        self.connection.scans(analysis).await
+    }
+}
+
+/// A value of a parameter's type for MySQL to plan with, the `n`th of its kind: one no comparison
+/// it plans for is sure to rule out, as a null would.
+fn example(kind: Option<&reylo_engine_core::types::Kind>, n: usize) -> mysql_async::Value {
+    use reylo_engine_core::types::Kind;
+    let day = n % 28 + 1;
+    match kind {
+        Some(Kind::Boolean(_) | Kind::Integer(_) | Kind::Float(_) | Kind::Decimal(_)) => mysql_async::Value::Int(n as i64 + 1),
+        Some(Kind::Date(_)) => mysql_async::Value::from(format!("2000-01-{day:02}")),
+        Some(Kind::Time(_) | Kind::Duration(_)) => mysql_async::Value::from(format!("00:00:{day:02}")),
+        Some(Kind::DateTime(_) | Kind::Instant(_) | Kind::ZonedDateTime(_)) => mysql_async::Value::from(format!("2000-01-{day:02} 00:00:00")),
+        Some(Kind::Json(_)) => mysql_async::Value::from((n + 1).to_string()),
+        _ => mysql_async::Value::from(format!("a{n}")),
+    }
+}
+
+/// What names this program's analyses in `reylo/.cache/` beside the statement and the schema
+/// ([`Program::fingerprint`]), whichever host writes them: this program for the type check, or a Rust
+/// build (reylo-build).
+pub fn cache_fingerprint() -> String {
+    crate::cache_fingerprint(crate::engines::mysql::FINGERPRINT, &[])
+}
+
+/// The schema's fingerprint, read over `conn` as every host reads it, each value as mysql2 decodes
+/// it, so that each reads the entries the others write ([`crate::Schema`],
+/// [`crate::engines::mysql::schema_fingerprint`]).
+pub async fn schema(conn: &mut Conn) -> mysql_async::Result<crate::Schema> {
+    Ok(crate::Schema::of(&rows(conn, crate::engines::mysql::schema_fingerprint::QUERY.to_string()).await?, None))
 }
 
 impl Program for Mysql {
     fn call(&self, request: &str) -> String {
         reylo_engine_core::api::call::<crate::engines::mysql::Mysql>(request)
+    }
+
+    fn fingerprint(&self) -> String {
+        cache_fingerprint()
     }
 
     async fn serve(&mut self, request: &Value) -> Option<Value> {
@@ -130,9 +237,10 @@ impl Program for Mysql {
                 let url = request["url"].as_str().unwrap_or_default();
                 let bridge = request["bridge"].as_str().map(String::from);
                 match connect(url, bridge.as_deref()).await {
-                    Ok((conn, version)) => {
+                    Ok((mut conn, version)) => {
+                        let setup = lock_wait(&mut conn).await;
                         self.next += 1;
-                        self.connections.insert(self.next, Connection { conn, url: url.to_string(), bridge, answers: AnswerCache::until_cleared(), setup: None });
+                        self.connections.insert(self.next, Connection { conn, url: url.to_string(), bridge, answers: AnswerCache::until_cleared(), setup });
                         json!({ "status": "opened", "conn": self.next, "version": version })
                     }
                     Err(failure) => failure,
@@ -141,33 +249,41 @@ impl Program for Mysql {
             "run" => match self.connections.get_mut(&id) {
                 None => closed(id),
                 Some(c) => match c.analyze(sql).await {
-                    Ok(analysis) => json!({ "status": "analysis", "analysis": analysis }),
+                    Ok(mut analysis) => {
+                        // A table read whole is a note of the analysis, for the type check's hover.
+                        // A plan that fails says nothing, and fails nothing.
+                        if analysis.diagnostics.is_empty() {
+                            if let Ok(planned) = c.scans(&analysis).await {
+                                crate::scans::note(&mut analysis, &planned.scans, "MySQL");
+                            }
+                        }
+                        json!({ "status": "analysis", "analysis": analysis })
+                    }
                     Err(failure) => failure,
                 },
             },
-            // A query the host runs itself (the schema's fingerprint), its rows as mysql2 reads them,
-            // and its failure told apart as `open`'s is: a refused login, a lost server, an error.
+            // A query the host runs itself (a host's own catalog query), its rows as mysql2 reads
+            // them, and its failure told apart as `open`'s is: a refused login, a lost server, an error.
             "query" => match self.connections.get_mut(&id) {
                 None => closed(id),
                 Some(c) => {
                     let params = request["params"].as_array().cloned().unwrap_or_default();
                     match answers::interpolate(sql, &params) {
                         None => json!({ "status": "error", "message": format!("cannot write {params:?} into the query") }),
-                        Some(text) => {
-                            let mut result = rows(&mut c.conn, text.clone()).await;
-                            if matches!(result, Err(ref e) if !matches!(e, mysql_async::Error::Server(_))) && c.lost().await {
-                                if let Err(failure) = c.reopen().await {
-                                    return Some(failure);
-                                }
-                                result = rows(&mut c.conn, text).await;
-                            }
-                            match result {
-                                Ok(rows) => json!({ "status": "rows", "rows": rows }),
-                                Err(e) => failure(&e),
-                            }
-                        }
+                        Some(text) => match c.rows(text).await {
+                            Ok(rows) => json!({ "status": "rows", "rows": rows }),
+                            Err(failure) => failure,
+                        },
                     }
                 }
+            },
+            // The schema's fingerprint, as every host reads it ([`schema`]).
+            "schema" => match self.connections.get_mut(&id) {
+                None => closed(id),
+                Some(c) => match c.rows(crate::engines::mysql::schema_fingerprint::QUERY.to_string()).await {
+                    Ok(rows) => crate::Schema::of(&rows, None).answer(),
+                    Err(failure) => failure,
+                },
             },
             // The schema changed: what the engine was told about the old one is stale.
             "forget" => match self.connections.get_mut(&id) {
@@ -197,6 +313,18 @@ async fn rows(conn: &mut Conn, text: String) -> mysql_async::Result<Vec<Vec<Valu
         rows.push(row.unwrap().into_iter().zip(&types).map(|(value, code)| answers::decoded(value, *code)).collect());
     }
     Ok(rows)
+}
+
+/// Runs [`LOCK_WAIT`] on a connection that analyzes, and says whether the server took it. A server
+/// that refuses it is analyzed as before, under its own setting.
+pub async fn bound_lock_wait(conn: &mut Conn) -> bool {
+    conn.query_drop(LOCK_WAIT).await.is_ok()
+}
+
+/// [`LOCK_WAIT`] run on a new connection, and kept as what a connection that replaces it runs, where
+/// the server took it.
+async fn lock_wait(conn: &mut Conn) -> Option<String> {
+    bound_lock_wait(conn).await.then(|| LOCK_WAIT.to_string())
 }
 
 fn closed(id: u64) -> Value {
@@ -236,6 +364,14 @@ fn mariadb(version: &str) -> Option<String> {
     Some(if number.is_empty() { "MariaDB".to_string() } else { format!("MariaDB {number}") })
 }
 
+/// Where a MySQL URL connects, as this engine reads it: the socket, the host and port, the user and
+/// the database, which a test holds the names of a cache's entries to, as [`super::postgres::target`].
+#[doc(hidden)]
+pub fn target(url: &str) -> Result<String, String> {
+    let opts = parse(url)?;
+    Ok(format!("{:?} {} {} {:?} {:?}", opts.socket(), opts.ip_or_hostname(), opts.tcp_port(), opts.user(), opts.db_name()))
+}
+
 /// The URL as mysql_async's options. The TLS settings mysql2 projects write are read here: mysql2's
 /// `ssl` (`true`, or JSON with `rejectUnauthorized`, `ca`, `cert` and `key`, each certificate and
 /// key as PEM text), MySQL's own `ssl-mode`, and `sslaccept`; mysql2's `socketPath` is the socket.
@@ -254,8 +390,9 @@ fn parse(url: &str) -> Result<Opts, String> {
     let (mut roots, mut identity) = (Vec::new(), None::<ClientIdentity>);
     for pair in query.split('&').filter(|p| !p.is_empty()) {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        let value = crate::decode(value);
-        match key {
+        // A name is read decoded, as mysql2 reads the URL's parameters.
+        let (key, value) = (crate::decode(key), crate::decode(value));
+        match key.as_str() {
             "ssl" => {
                 tls = match value.trim() {
                     "" | "false" | "0" => None,
@@ -385,11 +522,15 @@ mod tests {
             "mysql://root@localhost/app?socket=/tmp/mysql.sock&ssl=true",
             "mysql://root@localhost/app?socketPath=%2Ftmp%2Fmysql.sock&ssl-mode=REQUIRED",
             r#"mysql://root@localhost/app?ssl={"rejectUnauthorized":true}&socketPath=/tmp/mysql.sock"#,
+            // A parameter's name read decoded, as mysql2 reads it.
+            "mysql://root@localhost/app?%73ocketPath=/tmp/mysql.sock",
         ] {
             let opts = parse(url).unwrap();
             assert_eq!(opts.socket(), Some("/tmp/mysql.sock"), "{url}");
             assert!(opts.ssl_opts().is_none(), "{url}");
         }
         assert!(parse("mysql://root@localhost/app?ssl=true").unwrap().ssl_opts().is_some());
+        // A + in the path is a space, as mysql2 reads a URL's parameters.
+        assert_eq!(parse("mysql://root@localhost/app?socketPath=/tmp/a+b.sock").unwrap().socket(), Some("/tmp/a b.sock"));
     }
 }

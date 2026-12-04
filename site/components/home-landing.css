@@ -69,7 +69,8 @@
 }
 
 .dark .rh-star-note {
-  filter: drop-shadow(0 0 5px rgb(255 184 0 / 0.5));
+  color: #ffd43b;
+  filter: var(--saber-glow);
 }
 
 /* ── Code ── */
@@ -133,34 +134,13 @@
   padding-bottom: 0.25rem;
 }
 
-/* The docs' database switch (docs-kit's `.dk-variant-switch`). */
-.rh-switch {
+/* The docs' database switch (components/database-menu.tsx, `.reylo-db-*` in app/global.css), on the
+   Query label's line, the ink of its name ending where the code's padding does. */
+.rh-card .rh-switch {
   position: absolute;
-  top: 0.625rem;
-  right: 0.75rem;
+  top: 0.75rem;
+  right: 1.25rem;
   z-index: 1;
-  display: inline-flex;
-  gap: 1px;
-  padding: 2px;
-  border: 1px solid var(--color-fd-border);
-  border-radius: 7px;
-}
-
-.rh-switch button {
-  padding: 4px 7px;
-  border-radius: 5px;
-  font: 500 0.6875rem/1 var(--font-code);
-  color: var(--color-fd-muted-foreground);
-  white-space: nowrap;
-}
-
-.rh-switch button:hover {
-  color: var(--color-fd-foreground);
-}
-
-.rh-switch button[data-state='active'] {
-  color: var(--color-fd-primary);
-  background: color-mix(in oklab, var(--color-fd-primary) 14%, transparent);
 }
 
 /* A table's name in a statement: a dotted underline, as Twoslash marks what it can show; on hover or
@@ -200,8 +180,72 @@
 }
 
 /* ── Heroes ── */
+
+/* The pill above the headline (NewsPill), to the latest launch's post: a "New" badge in the accent, its title, the one part that shrinks, ellipsized on a narrow window, and an arrow that moves on hover. */
+.rh-news {
+  display: inline-flex;
+  max-width: 100%;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0 0 1.75rem;
+  padding: 0.25rem 0.75rem 0.25rem 0.25rem;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 999px;
+  background: color-mix(in oklab, var(--color-fd-card) 50%, transparent);
+  font-size: 0.875rem;
+  line-height: 1;
+  color: var(--color-fd-muted-foreground);
+  text-decoration: none;
+}
+
+.rh-news:hover {
+  border-color: color-mix(in oklab, var(--dk-accent) 50%, transparent);
+}
+
+/* The badge's capitals sat 1.1px high in it, measured by their ink, so its text sits a pixel lower: 5px over it, 3px under. */
+.rh-news-badge {
+  flex: none;
+  padding: 0.3125rem 0.625rem 0.1875rem;
+  border-radius: 999px;
+  background: var(--dk-accent);
+  font-family: var(--font-code);
+  font-size: 0.7rem;
+  font-weight: 500;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: #160c08;
+}
+
+/* A line taller than the pill's 1, so the box its ellipsis clips to holds the descenders: under
+   line-height 1, the g of "migrations" was cut off. The badge stays the taller item, so the pill
+   keeps its height. */
+.rh-news-title {
+  min-width: 0;
+  overflow: hidden;
+  line-height: 1.3;
+  color: var(--color-fd-foreground);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The arrow's ink sat 1.4px under the pill's centre, so a transform, which moves no layout, lifts it. */
+.rh-news-arrow {
+  flex: none;
+  transform: translateY(-1.375px);
+  transition: transform 150ms;
+}
+
+.rh-news:hover .rh-news-arrow {
+  transform: translate(2px, -1.375px);
+}
 .rh-h1 em {
   white-space: nowrap;
+}
+
+/* The Migrate landing's headline, "SQL-first schema and migrations.", whose yellow line is too long to
+   keep whole: it wraps into two, three lines in all, as the homepage's are. */
+.rh-h1.ml-h1-migrate em {
+  white-space: normal;
 }
 
 /* The headline is three lines, each kept whole, at the size that fits its longest, "into
@@ -211,7 +255,7 @@
 }
 
 .rh .ml-hero-words .rh-h1 {
-  --rh-h1: min(5rem, 14.6cqi);
+  --rh-h1: min(4.375rem, 12.8cqi);
 }
 
 .rh-hero-split {
@@ -227,6 +271,178 @@
     padding-top: 4rem;
     padding-bottom: 4rem;
     align-content: center;
+  }
+}
+
+/* ── Two-pillar cards under the logo rows ──
+   Half-width side by side on desktop, stacked full-width on narrow screens, each with a 3-line
+   dark code peek so visitors see query typing vs schema migrations immediately. */
+.rh-pillars {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1.5rem;
+  max-width: 1280px;
+  margin: 0 auto;
+  padding: 0 3rem 1rem;
+}
+
+.rh-pillar {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  padding: 1.625rem 1.75rem;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 0.875rem;
+  background: var(--color-fd-card);
+  text-decoration: none;
+  color: inherit;
+  transition: border-color 150ms, transform 150ms;
+}
+
+.rh-pillar:hover {
+  border-color: color-mix(in oklab, var(--dk-accent) 60%, var(--color-fd-border));
+  transform: translateY(-1px);
+}
+
+.rh-pillar:focus-visible {
+  outline: 2px solid var(--dk-accent);
+  outline-offset: 2px;
+}
+
+.rh-pillar-chip {
+  align-self: flex-start;
+  /* Symmetric 4px padding on a 14px line centres Geist Mono capitals to +0.06px (ink-align.mjs). */
+  padding: 4px 10px 4px;
+  border: 1px solid color-mix(in oklab, var(--dk-accent) 45%, transparent);
+  border-radius: 999px;
+  background: color-mix(in oklab, var(--dk-accent) 10%, transparent);
+  font: 500 0.6875rem/14px var(--font-code);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--color-fd-primary);
+}
+
+.dark .rh-pillar-chip {
+  color: #ffd43b;
+}
+
+.rh-pillar-title {
+  margin: 0;
+  font-size: 1.5rem;
+  font-weight: 600;
+  line-height: 1.875rem;
+  letter-spacing: -0.025em;
+  color: var(--color-fd-headings);
+}
+
+.rh-pillar-body {
+  margin: 0;
+  font-size: 0.9375rem;
+  line-height: 1.5rem;
+  color: var(--color-fd-muted-foreground);
+}
+
+.rh-pillar-body code {
+  font-family: var(--font-code);
+  font-size: 0.88em;
+  padding: 0.08rem 0.34rem;
+  border-radius: 0.3125rem;
+  background: color-mix(in oklab, var(--dk-code-tint, currentColor) 7%, transparent);
+  color: var(--color-fd-headings);
+}
+
+.rh-pillar-code {
+  margin: 0.375rem 0 0.25rem;
+  padding: 0.75rem 0.9375rem;
+  border: 1px solid var(--ml-win-border, var(--color-fd-border));
+  border-radius: 0.5rem;
+  background: var(--ml-win-bg, hsl(0 0% 5%));
+  font: 400 0.75rem/1.25rem var(--font-code);
+  font-variant-ligatures: none;
+  color: #e1e4e8;
+  white-space: pre;
+  overflow-x: auto;
+}
+
+.rh-pillar-line {
+  display: block;
+}
+
+.rh-pk-kw { color: #f97583; }
+.rh-pk-fn { color: #79b8ff; }
+.rh-pk-str { color: #9ecbff; }
+.rh-pk-ok { color: #85e89d; }
+.rh-pk-mu { color: #8b949e; }
+
+.rh-pillar-cta {
+  margin-top: auto;
+  padding-top: 0.375rem;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4375rem;
+  font-size: 0.9375rem;
+  font-weight: 500;
+  line-height: 1.25rem;
+  color: var(--color-fd-headings);
+  transition: color 150ms;
+}
+
+.rh-pillar:hover .rh-pillar-cta {
+  color: var(--color-fd-primary);
+}
+
+.rh-pillar-arrow {
+  flex: none;
+  width: 0.9375rem;
+  height: 0.9375rem;
+  /* Arrows sat 0.81px low beside the label's cap band (ink-align.mjs); translate stays independent of hover transform. */
+  translate: 0 -0.75px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition: transform 150ms;
+}
+
+.rh-pillar:hover .rh-pillar-arrow:not(.rh-pillar-arrow-down) {
+  transform: translateX(2px);
+}
+
+.rh-pillar:hover .rh-pillar-arrow-down {
+  transform: translateY(2px);
+}
+
+@media (max-width: 1023px) {
+  .rh-pillars {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 1rem;
+    padding: 0 1.25rem 3.5rem;
+  }
+}
+
+@media (max-width: 699px) {
+  .rh-pillar {
+    padding: 1.25rem;
+    gap: 0.625rem;
+  }
+
+  .rh-pillar-title {
+    font-size: 1.375rem;
+    line-height: 1.75rem;
+  }
+
+  .rh-pillar-body {
+    font-size: 0.9375rem;
+    line-height: 1.4375rem;
+  }
+
+  .rh-pillar-code {
+    padding: 0.625rem 0.625rem;
+    font-size: clamp(0.59375rem, 2.48vw, 0.75rem);
+    line-height: 1.125rem;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
   }
 }
 
@@ -274,6 +490,140 @@
   padding: 0.5rem 0.875rem;
 }
 
+/* The headline for both tools: two lines, "Type-safe SQL tooling" and "for the modern era", each
+   kept whole, at the size that fits the longer, the first (9.22 times the font size), in the words'
+   column. */
+.rh .rh-h1-both span,
+.rh .rh-h1-both em {
+  display: block;
+  white-space: nowrap;
+}
+
+.rh .ml-hero-words .rh-h1-both {
+  --rh-h1: min(4.375rem, 10.7cqi);
+}
+
+/* The lede in even lines, so no word is left alone on the last. */
+.rh .ml-hero-words .ml-lede {
+  text-wrap: balance;
+}
+
+/* ── A tool's part of the page ──
+   Centred, with wide room above and below, so the page reads as entering a new part: a chip naming
+   what the tool is, its headline and a sentence. */
+.rh-part-head {
+  max-width: 1280px;
+  margin: 0 auto;
+  padding: 12rem 3rem 5rem;
+}
+
+.rh-chip {
+  display: inline-block;
+  margin-bottom: 1.5rem;
+  /* The capitals sat 0.7–1.1px high in the box (ink-align.mjs, 2026-11-24), so a pixel more over them than under. */
+  padding: 0.4375rem 0.875rem 0.3125rem;
+  border: 1px solid color-mix(in oklab, var(--dk-accent) 45%, transparent);
+  border-radius: 999px;
+  background: color-mix(in oklab, var(--dk-accent) 10%, transparent);
+  font: 500 0.8125rem/1.25rem var(--font-code);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--color-fd-primary);
+}
+
+.dark .rh-chip {
+  color: #ffd43b;
+}
+
+/* Reylo Migrate's comparison and the call to action are centred sections too, with the same room. */
+.rh .ml-table {
+  padding-top: 10rem;
+  border-top: 0;
+}
+
+.rh .ml-end {
+  padding-block: 12rem 10rem;
+  border-top: 0;
+}
+
+/* The examples follow their part's head, and the rows follow the examples. */
+.rh-part .rh-examples {
+  padding-top: 0;
+  padding-bottom: 2.5rem;
+}
+
+.rh-part .ml-row:first-of-type {
+  padding-top: 3rem;
+}
+
+/* ── Reylo's rows' windows ── */
+
+/* The misspelled statement: the misspelling under a red wave, and under its line the error, as an
+   editor's hover shows it. */
+.rh-error {
+  position: relative;
+}
+
+.rh-error > .rh-code {
+  padding-bottom: 5.5rem;
+}
+
+.rh-squiggle {
+  text-decoration: underline wavy hsl(2 80% 62%);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.3em;
+}
+
+/* Under the error's line, a character in from where the misspelling starts. */
+.rh-diag {
+  position: absolute;
+  top: calc(2.375rem + 1.25rem + (var(--rh-at) + 1) * var(--rh-lh) + 6px);
+  left: calc(1.5rem + var(--rh-col) * 1ch - 0.875rem);
+  max-width: calc(100% - 2rem);
+  padding: 0.5rem 0.875rem;
+  border: 1px solid hsl(0 0% 22%);
+  border-radius: 0.5rem;
+  background: hsl(0 0% 11%);
+  box-shadow: 0 12px 30px -8px rgb(0 0 0 / 0.6);
+  font: 400 var(--rh-code) / var(--rh-lh) var(--font-code);
+  color: #e1e4e8;
+}
+
+.rh-diag-src {
+  color: var(--ml-win-dim);
+}
+
+/* The agent's edit: get_author.sql as a diff, wide enough for its longest line, over main.ts and the
+   type of `author`, a line longer than the hero's, the added line on green. */
+.rh-agent .ml-editor {
+  width: 88%;
+}
+
+.rh-agent .ml-code {
+  padding-bottom: 2.25rem;
+  font: 400 var(--rh-code) / var(--rh-lh) var(--font-code);
+}
+
+.rh-agent .rh-import-ts > .rh-code {
+  padding-bottom: calc(9.5rem + var(--rh-lh));
+}
+
+.rh-tline {
+  display: block;
+}
+
+.rh-added {
+  margin-inline: -0.875rem;
+  padding-inline: 0.875rem;
+  background: rgb(46 160 67 / 0.2);
+}
+
+/* The drivers' main.ts: each driver's file in one cell, so the window holds the tallest. */
+.rh-drivers .ml-stack > pre {
+  padding: 1.125rem 1.5rem 1.25rem;
+  font: 400 var(--rh-code) / var(--rh-lh) var(--font-code);
+}
+
 /* ── The examples ── */
 .rh-examples {
   max-width: 1280px;
@@ -293,6 +643,7 @@
   font-size: 2.75rem;
   font-weight: 600;
   letter-spacing: -0.03em;
+  text-wrap: balance;
 }
 
 .rh-section-head p {
@@ -302,150 +653,83 @@
   text-wrap: balance;
 }
 
-/* The card centred, between the names in the left gutter and a right gutter as wide. */
+/* Before the call to action, a short blade, about a lightsaber's proportions, in the yellow, lit by
+   night with the strongest of the saber glows (app/global.css): the one place a rule parts the page. */
+.rh-blade {
+  display: block;
+  width: 4.5rem;
+  height: 3px;
+  margin: 10rem auto 0;
+  border-radius: 999px;
+  background: var(--dk-accent);
+}
+
+.dark .rh-blade {
+  filter: var(--saber-glow-strongest);
+}
+
+/* The call to action's room above it is the blade's. */
+.rh .rh-blade + .ml-end {
+  padding-top: 8rem;
+}
+
+/* The subqueries, and under them the type they return, the editor wide enough for its longest line. */
+.rh-sqlfirst .ml-editor {
+  width: 80%;
+}
+
+.rh-sqlfirst .ml-editor > .rh-code {
+  padding-bottom: 2.25rem;
+}
+
+/* One card, centred, as wide as the docs' column: the examples' names as tabs across its top, in
+   rows the browser balances so no name sits alone on one, the picked one raised on a lighter pill;
+   the example's lede as a caption under the card. */
 .rh-ex {
-  display: grid;
-  grid-template-columns: 11rem minmax(0, 1fr) 11rem;
-  gap: 2.5rem;
-  max-width: var(--rh-max);
+  max-width: 47rem;
   margin: 0 auto;
 }
 
-/* The picked example alone, at its own height: the section grows and shrinks with it, and the
-   browser's scroll anchoring keeps whatever the reader is looking at from moving. */
-.rh-ex-card {
-  display: none;
+.rh-tabs {
+  padding: 0.5625rem 0.75rem 0.5rem;
+  border-bottom: 1px solid var(--color-fd-border);
+  background: var(--color-fd-muted);
+  text-align: center;
+  text-wrap: balance;
+  line-height: 1.875rem;
 }
 
-/* At least as tall as the list of names beside it, the room past its own lines in the query, so the
-   card and the list end together; an example longer than the list grows the card past it. */
-.rh-ex-cards {
-  display: flex;
-  flex-direction: column;
-}
-
-.rh-ex-card[data-on] {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-}
-
-.rh-ex-card > .rh-card {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-}
-
-.rh-ex-card > .rh-card > .rh-card-row {
-  flex: 1;
-}
-
-/* The list: the names in the left gutter, the picked one lit with the yellow rule the docs' sidebar uses. */
-.rh-ex-list {
-  display: flex;
-  flex-direction: column;
-  /* Spaced so the list is as tall as the longest card, Subqueries', and no card runs past it. */
-  gap: 0.5rem;
-  /* At the top of the card, which grows and shrinks with the picked example, so the names never move. */
-  align-self: start;
-}
-
-.rh-ex-list button {
-  position: relative;
-  padding: 0.375rem 0.75rem 0.375rem 1rem;
-  border-radius: 0.5rem;
-  text-align: left;
-  font-size: 0.9375rem;
-  line-height: 1.25rem;
+.rh-tabs button {
+  display: inline-block;
+  margin: 0 0.0625rem;
+  padding: 0.375rem 0.5625rem;
+  border-radius: 0.4375rem;
+  font-size: 0.8125rem;
+  line-height: 1;
+  white-space: nowrap;
   color: var(--color-fd-muted-foreground);
+  transition: color 120ms, background-color 120ms;
 }
 
-.rh-ex-list button:hover {
+.rh-tabs button:hover {
   color: var(--color-fd-foreground);
 }
 
-.rh-ex-list button.on {
+.rh-tabs button.on {
+  background: color-mix(in oklab, var(--color-fd-foreground) 9%, transparent);
   color: var(--color-fd-foreground);
-  background: var(--color-fd-secondary);
-  font-weight: 500;
 }
 
-.rh-ex-list button.on::before {
-  content: '';
-  position: absolute;
-  left: 0.3125rem;
-  top: 0.5rem;
-  bottom: 0.5rem;
-  width: 2px;
-  border-radius: 2px;
-  background: var(--color-fd-primary);
-}
-
-.dark .rh-ex-list button.on::before {
-  box-shadow: 0 0 8px rgb(255 184 0 / 0.65);
-}
-
-/* ── Features ── */
-.rh-features {
-  max-width: 1280px;
-  margin: 0 auto;
-  /* No rule above it: the hero's "Works with" row parts the two. */
-  padding: 4rem 3rem 7rem;
-}
-
-.rh-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 1rem;
-  max-width: var(--rh-max);
-  margin: 0 auto;
-}
-
-.rh-feature {
-  padding: 1.75rem 1.75rem 1.875rem;
-  border: 1px solid var(--color-fd-border);
-  border-radius: 1rem;
-  background: var(--color-fd-card);
-}
-
-.rh-feature svg {
-  width: 1.625rem;
-  height: 1.625rem;
-  fill: none;
-  stroke: var(--color-fd-primary);
-  stroke-width: 1.6;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-
-.dark .rh-feature svg {
-  filter: drop-shadow(0 0 4px rgb(255 200 31 / 0.45));
-}
-
-.rh-feature h3 {
-  margin: 1.125rem 0 0.5rem;
-  font-size: 1.1875rem;
-  font-weight: 600;
-  letter-spacing: -0.01em;
-}
-
-.rh-feature p {
-  margin: 0;
-  font-size: 1rem;
+.rh-ex-caption {
+  margin: 0.75rem 0 0;
+  text-align: center;
+  font-size: 0.8125rem;
   color: var(--color-fd-muted-foreground);
-  text-wrap: pretty;
+  text-wrap: balance;
 }
 
-.dark .rh-feature p {
-  color: hsl(0 0% 72%);
-}
-
-.rh-feature p code {
-  padding: 0.15em 0.35em;
-  border-radius: 0.3rem;
-  background: color-mix(in oklab, var(--color-fd-foreground) 11%, transparent);
-  font-size: 0.86em;
-  color: var(--color-fd-foreground);
+.rh-ex-caption code {
+  font-size: 0.9em;
 }
 
 /* Under the hero, the databases and hosts in two rows, each centred, under a small title in petite caps. */
@@ -466,6 +750,11 @@
   font-variant-caps: all-petite-caps;
   letter-spacing: 0.14em;
   color: var(--color-fd-muted-foreground);
+}
+
+.rh-logos-rows {
+  display: grid;
+  gap: 1.25rem;
 }
 
 .rh-logos-row {
@@ -496,13 +785,23 @@
    page. Every block of text and every box here is a whole number of pixels tall (ink-align.mjs,
    2026-11-19). */
 .rh .ml-h1 {
-  --rh-h1: clamp(2.25rem, 5.4vw, 5rem);
+  --rh-h1: clamp(2.25rem, 4.75vw, 4.375rem);
   font-size: var(--rh-h1);
   line-height: round(calc(var(--rh-h1) * 0.98), 1px);
 }
 
 .rh .ml-lede {
   line-height: 2.125rem;
+}
+
+/* The Migrate landing's rows, whose 1.08 and 1.6 line heights fell between pixels and left the icons in
+   their windows' bars a pixel low. Whole-pixel lines keep the display rhythm tight. */
+.rh .ml-row-text h2 {
+  line-height: 2.75rem;
+}
+
+.rh .ml-row-text p {
+  line-height: 1.875rem;
 }
 
 .rh .ml-seg button {
@@ -518,53 +817,64 @@
   line-height: 1.875rem;
 }
 
-.rh .rh-feature h3 {
-  line-height: 1.75rem;
-}
-
-.rh .rh-feature p {
-  line-height: 1.5rem;
-}
-
 /* ── Optical nudges, each measured with ink-align.mjs on 2026-11-19 ──
-   main.ts's icon in hero B sat 1.06px low (a 0.5px lift lands it, the svg snapping on its own); the
-   arrow of a centred "Get started" (4rem tall, 17px) 1.3px low. */
+   main.ts's icon in hero B sat 1.06px low (a 0.5px lift lands it, the svg snapping on its own). */
 .rh-import-ts .ml-bar svg {
   translate: 0 -0.5px;
 }
 
-.rh .ml-centered .ml-docs-primary svg {
-  translate: 0 -0.94px;
+
+/* Words a heading keeps on one line, as "via reylo.lock", so the file's name never sits alone. */
+.ml-keep {
+  white-space: nowrap;
 }
 
 /* ── Narrower windows ── */
+
+/* Below 1280px a row's words column is too narrow for its heading on one line, and a two-line
+   heading of three words leaves one alone, so each row stacks its words over what it does. */
+@media (max-width: 1279px) {
+  .rh-home .ml-row,
+  .rh-home .ml-flip {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2.5rem;
+    padding-block: 3.5rem;
+  }
+
+  .rh-home .ml-flip .ml-row-text {
+    order: 0;
+  }
+
+  .rh-home .ml-row-text {
+    max-width: 40rem;
+  }
+}
+
 @media (max-width: 1023px) {
   .rh-examples,
-  .rh-features {
+  .rh-part-head {
     padding-inline: 1.25rem;
   }
 
-  .rh-ex {
-    grid-template-columns: minmax(0, 1fr);
+  .rh-part-head {
+    padding-top: 8rem;
+    padding-bottom: 3.5rem;
   }
 
-
-  .rh-ex-list {
-    flex-direction: row;
-    overflow-x: auto;
-    gap: 0.25rem;
+  .rh .ml-table {
+    padding-top: 6rem;
   }
 
-  .rh-ex-list button {
-    flex: none;
+  .rh .ml-end {
+    padding-block: 8rem 7rem;
   }
 
-  .rh-ex-list button.on::before {
-    display: none;
+  .rh-blade {
+    margin-top: 6rem;
   }
 
-  .rh-grid {
-    grid-template-columns: minmax(0, 1fr);
+  .rh .rh-blade + .ml-end {
+    padding-top: 5rem;
   }
 
   .rh-star-note {
@@ -572,10 +882,203 @@
   }
 }
 
-/* A phone's bar holds the brand, Docs and the star pill. */
+/* Mobile-native layout for `/` and `/migrate`: centred hero, full-width stacked actions,
+   full-width editors with no overlap padding, zero horizontal scroll on the hero code blocks,
+   tight whole-pixel H2 line-heights, and a balanced 3-up database / 2×4 host logo grid. */
+@media (max-width: 699px) {
+  .rh-hero-split {
+    padding-top: 2.25rem;
+    padding-bottom: 3rem;
+    gap: 2.25rem;
+  }
+
+  .rh .ml-hero-words {
+    text-align: center;
+  }
+
+  .rh .ml-hero-words .ml-lede {
+    margin: 0 auto 1.75rem;
+    font-size: 1.0625rem;
+    line-height: 1.5625rem;
+  }
+
+  .rh .ml-hero .ml-big {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.75rem;
+  }
+
+  .rh .ml-hero .ml-box {
+    width: 100%;
+    align-items: stretch;
+  }
+
+  .rh .ml-hero .ml-cmd {
+    width: 100%;
+    height: 3.25rem;
+    padding: 0 0.5rem 0 1rem;
+    font-size: 0.9375rem;
+  }
+
+  .rh .ml-hero .ml-docs {
+    width: 100%;
+    height: 3.25rem;
+    justify-content: center;
+  }
+
+  .rh .ml-hero .ml-docs-primary {
+    height: calc(3.25rem - 1px);
+  }
+
+  .rh .ml-agent {
+    margin-inline: auto;
+  }
+
+  /* Reset desktop narrow-editor widths and overlap padding so stacked phone editors span full width. */
+  .rh-sqlfirst .ml-editor,
+  .rh-agent .ml-editor {
+    width: auto;
+  }
+
+  .rh-sqlfirst .ml-editor > .rh-code,
+  .rh-import .ml-editor > .rh-code,
+  .rh-agent .ml-code {
+    padding-bottom: 1rem;
+  }
+
+  /* Fit both hero code blocks (51-char SQL & 50-char TS) inside 350px without horizontal scrolling. */
+  .rh-import {
+    --rh-code: clamp(0.6rem, 2.62vw, 0.75rem);
+    --rh-lh: 1.125rem;
+  }
+
+  .rh-import .ml-win > .rh-code,
+  .rh-agent .ml-code {
+    padding: 0.875rem 0.75rem;
+  }
+
+  .rh-import .rh-import-ts > .rh-code {
+    padding-bottom: 8.5rem;
+  }
+
+  .rh-agent .rh-import-ts > .rh-code {
+    padding-bottom: calc(8.5rem + var(--rh-lh));
+  }
+
+  .rh-import .rh-hover {
+    top: calc(2.375rem + 0.875rem + 5 * var(--rh-lh) + 4px);
+    left: 0.75rem;
+  }
+
+  .rh-drivers .ml-stack > pre {
+    padding: 0.875rem 0.875rem 1rem;
+    --rh-code: 0.75rem;
+    --rh-lh: 1.25rem;
+  }
+
+  /* Tight whole-pixel H2 line-heights on narrow screens (was 3rem / 48px on 32px text). */
+  .rh .ml-row-text h2,
+  .rh .ml-end h2,
+  .rh .ml-table h2 {
+    font-size: 1.75rem;
+    line-height: 2rem;
+  }
+
+  .rh .rh-section-head h2 {
+    font-size: 2rem;
+    line-height: 2.25rem;
+  }
+
+  .rh .rh-section-head p,
+  .rh .ml-row-text p {
+    font-size: 1rem;
+    line-height: 1.5625rem;
+  }
+}
+
+/* A phone's bar holds the brand, Docs and the star pill, and the logo section forms a clean 3-up
+   database row over a symmetric 2×4 host grid. */
 @media (max-width: 639px) {
   .rh-links > a:not(:first-child) {
     display: none;
   }
 
+  .rh-logos {
+    padding: 0 1.25rem 3.5rem;
+    gap: 1rem;
+    font-size: 0.8125rem;
+  }
+
+  .rh-logos-rows {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 0.875rem 0.5rem;
+    justify-items: center;
+  }
+
+  .rh-logos-row {
+    display: contents;
+  }
+
+  .rh-logo-db {
+    grid-column: span 2;
+  }
+
+  .rh-logo-host {
+    grid-column: span 3;
+  }
+
+  .rh-logos svg {
+    height: 1.125rem;
+    max-width: 2rem;
+  }
+}
+
+/* "Copy agent prompt" under the hero's install row (components/home-chrome.tsx): a quiet link with a
+   dotted underline, the sparkles in the accent. Both labels share one grid cell, so "Copied" moves nothing. */
+.ml-agent {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 1.25rem;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: 1rem;
+  color: var(--color-fd-muted-foreground);
+  cursor: pointer;
+}
+.ml-agent svg {
+  flex: none;
+  width: 1rem;
+  height: 1rem;
+  color: var(--dk-accent);
+  /* centred on the label's capitals, which sit low in IBM Plex Sans's line box */
+  translate: 0 0.375px;
+}
+.ml-agent-label {
+  display: grid;
+  justify-items: start;
+  text-decoration: underline dotted;
+  text-decoration-color: color-mix(in oklab, currentColor 55%, transparent);
+  text-decoration-thickness: 1.5px;
+  text-underline-offset: 0.3em;
+}
+.ml-agent-label > span {
+  grid-area: 1 / 1;
+  visibility: hidden;
+}
+.ml-agent-label > [data-shown] {
+  visibility: visible;
+}
+.ml-agent:hover {
+  color: var(--color-fd-foreground);
+}
+.ml-agent:hover .ml-agent-label {
+  text-decoration-color: currentColor;
+}
+.ml-agent:focus-visible {
+  outline: 2px solid var(--dk-accent);
+  outline-offset: 3px;
+  border-radius: 2px;
 }

@@ -1,9 +1,9 @@
 import browserCollections from 'collections/browser';
-import type { CompiledMDXProperties } from 'fumadocs-mdx';
+import type { MdxModule } from 'darjeeling/collections';
 import { PAGE_SECTIONS } from '@/lib/page-sections';
 
 /** One file of a page as the browser loads it: its content (`default`) and its table of contents. */
-export type PageFile = Pick<CompiledMDXProperties, 'default' | 'toc'>;
+export type PageFile = Pick<MdxModule, 'default' | 'toc'>;
 
 const sections = browserCollections.sections.raw;
 const loaded = new Map<string, Promise<PageFile[]>>();

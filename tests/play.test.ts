@@ -113,5 +113,5 @@ test("reylo play says, as reylo analyze does, that a project file's url alone is
 
 test("reylo play refuses a project that names no database, and says where to try Reylo without one", async () => {
   const root = project({});
-  await assert.rejects(startPlay({ cwd: root, port: 0, env: {} }), /^Error: No database URL: .*reylo play reads the project's own database; to try Reylo without one, open https:\/\/reylo\.dev\/play\.$/);
+  await assert.rejects(startPlay({ cwd: root, port: 0, env: {} }), /^Error: No database URL: .*The playground reads the project's database; to try Reylo without one, open https:\/\/reylo\.dev\/play\.$/);
 });

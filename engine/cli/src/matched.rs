@@ -41,9 +41,9 @@ const EXE: &str = if cfg!(windows) { "reylo.exe" } else { "reylo" };
 /// Where the project in the working directory locks another version of `reylo` than this one: that
 /// version's exit status, having run it with `args`. `None` runs this one: outside a Rust project,
 /// in one that locks this version or holds `reylo` by path (a checkout of Reylo's own repository),
-/// with [`MATCHED`] set, and for `reylo engine`, which a frontend starts and pins itself.
+/// with [`MATCHED`] set, and for `reylo engine` and `reylo shell`, which a frontend starts and pins itself.
 pub fn elsewhere(args: &[String]) -> Option<i32> {
-    if std::env::var_os(MATCHED).is_some() || args.first().is_some_and(|a| a == "engine") {
+    if std::env::var_os(MATCHED).is_some() || args.first().is_some_and(|a| a == "engine" || a == "shell") {
         return None;
     }
     let (lock, wanted) = locked(&std::env::current_dir().ok()?)?;
@@ -53,7 +53,7 @@ pub fn elsewhere(args: &[String]) -> Option<i32> {
     match binary(&wanted, &lock) {
         Ok(path) => Some(run(&path, args)),
         Err(why) => {
-            eprintln!("reylo: {} locks reylo {wanted}, and this is reylo {VERSION}, so it runs reylo {wanted}: {why}. Install reylo {wanted}, or set {MATCHED}=1 to run reylo {VERSION}.", lock.display());
+            eprintln!("reylo: {} locks reylo {wanted}, which couldn't be set up: {why}. Install reylo {wanted}, or set {MATCHED}=1 to run this reylo {VERSION}.", lock.display());
             Some(1)
         }
     }
@@ -104,7 +104,7 @@ fn binary(version: &str, lock: &Path) -> Result<PathBuf, String> {
     }
     let base = format!("{}/releases/download/v{version}", env!("CARGO_PKG_REPOSITORY"));
     let asset = format!("reylo-{platform}.tar.gz");
-    eprintln!("reylo: {} locks reylo {version}: fetching it once, into {}", lock.display(), dir.display());
+    eprintln!("reylo: {} locks reylo {version}: downloading it once, into {}", lock.display(), dir.display());
     let sums = String::from_utf8(fetch(&format!("{base}/SHA256SUMS"))?).map_err(|_| "the release's SHA256SUMS is not text")?;
     let expected = sums
         .lines()

@@ -4,7 +4,8 @@
 use crate::api::{Analysis, Diagnostic, Param};
 use crate::dialect::Dialect;
 use crate::lex::{self, Lexed, Style};
-use crate::types::{Cardinality, Type};
+use crate::lexical::Rules;
+use crate::types::{Cardinality, Kind, Type};
 
 /// The statement's placeholders, or the bare analysis that reports why they cannot be read: a
 /// lex error, named and positional parameters mixed, or a parameter used more than once.
@@ -30,77 +31,40 @@ pub fn repeated(sql: &str, lexed: &Lexed) -> Vec<Diagnostic> {
     lex::repeated(sql, lexed).into_iter().map(|r| diag(r.message, r.start, r.end - r.start, 3)).collect()
 }
 
-/// Each call of one of `names` written with an odd number of arguments: the constructors of a JSON
-/// object take keys and values in pairs, and a database prepares a call with an odd count and
-/// refuses it only when it runs. Read from the text outside the lexer's strings and comments
-/// ([`Lexed::opaque`]); a name qualified with a schema is somebody else's function, and a
-/// `VARIADIC` argument is an array whose length the text does not say.
-pub fn odd_pairs(sql: &str, lexed: &Lexed, names: &[&str]) -> Vec<Diagnostic> {
-    let bytes = sql.as_bytes();
-    let opaque_at = |i: usize| lexed.opaque.iter().find(|(s, e)| *s <= i && i < *e).map(|(_, e)| *e);
-    // Postgres and SQLite read every byte past ASCII as part of a name (`café`, `éjson_build_object`).
-    // The scan steps byte by byte and compares bytes, so it never slices inside a character.
-    let is_name = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80;
+/// A call of a JSON object constructor, as the dialect's parse tree holds it: how many arguments it
+/// is given, whether one is `VARIADIC` (an array whose length the statement does not say), and
+/// where the statement writes its name, `(start, length)` in bytes, or the view the call is in,
+/// whose text is the view's own.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PairedCall {
+    pub name: String,
+    pub count: usize,
+    pub variadic: bool,
+    pub at: Option<(usize, usize)>,
+    pub view: Option<String>,
+}
+
+/// Each of `calls` given an odd number of arguments: the constructors of a JSON object take keys
+/// and values in pairs, and a database prepares a call with an odd count and refuses it only when
+/// it runs. The error is at the call's name, or over the whole statement for a call in a view.
+pub fn odd_pairs(sql: &str, calls: &[PairedCall]) -> Vec<Diagnostic> {
     let mut found = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if let Some(end) = opaque_at(i) {
-            i = end;
+    // A database may hold one call in two places of its tree (a SET an UPDATE ... FROM copies, an
+    // alias a WHERE reads, a view read twice): it is one error.
+    let mut seen: Vec<&PairedCall> = Vec::new();
+    for call in calls.iter().filter(|c| !c.variadic && c.count % 2 == 1) {
+        if seen.contains(&call) {
             continue;
         }
-        let starts_word = is_name(bytes[i]) && (i == 0 || !(is_name(bytes[i - 1]) || bytes[i - 1] == b'.'));
-        let Some(name) = names.iter().find(|n| starts_word && bytes.get(i..i + n.len()).is_some_and(|w| w.eq_ignore_ascii_case(n.as_bytes())) && !bytes.get(i + n.len()).is_some_and(|b| is_name(*b))) else {
-            i += 1;
-            continue;
-        };
-        let mut j = i + name.len();
-        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-            j += 1;
-        }
-        if bytes.get(j) != Some(&b'(') {
-            i += name.len();
-            continue;
-        }
-        // The arguments: the commas at the call's own depth, past every string and comment.
-        let (mut depth, mut commas, mut empty, mut variadic, mut k) = (0usize, 0usize, true, false, j);
-        while k < bytes.len() {
-            if let Some(end) = opaque_at(k) {
-                if depth == 1 {
-                    empty = false;
-                }
-                k = end;
-                continue;
+        seen.push(call);
+        let arguments = format!("{} argument{}", call.count, if call.count == 1 { "" } else { "s" });
+        match (call.at.filter(|&(start, length)| sql.get(start..start + length).is_some()), &call.view) {
+            (Some((start, length)), _) => found.push(diag(format!("{} takes keys and values in pairs, and this call has {arguments}, which the database refuses when it runs.", &sql[start..start + length]), start, length, 15)),
+            (None, view) => {
+                let place = view.as_ref().map_or(String::new(), |v| format!(" in the view {v}"));
+                found.push(diag(format!("{} takes keys and values in pairs, and its call{place} has {arguments}, which the database refuses when it runs.", call.name), 0, sql.trim_end().len(), 15));
             }
-            match bytes[k] {
-                b'(' | b'[' => {
-                    if depth == 1 {
-                        empty = false;
-                    }
-                    depth += 1;
-                }
-                b')' | b']' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
-                }
-                b',' if depth == 1 => commas += 1,
-                b if depth == 1 && !b.is_ascii_whitespace() => {
-                    empty = false;
-                    if !is_name(bytes[k - 1]) && bytes.get(k..k + 8).is_some_and(|w| w.eq_ignore_ascii_case(b"variadic")) && !bytes.get(k + 8).is_some_and(|b| is_name(*b)) {
-                        variadic = true;
-                    }
-                }
-                _ => {}
-            }
-            k += 1;
         }
-        let count = if empty { 0 } else { commas + 1 };
-        if k < bytes.len() && !variadic && count % 2 == 1 {
-            let written = &sql[i..i + name.len()];
-            found.push(diag(format!("{written} takes keys and values in pairs, and this call has {count} argument{}, which the database refuses when it runs.", if count == 1 { "" } else { "s" }), i, name.len(), 15));
-        }
-        i = j + 1;
     }
     found
 }
@@ -138,7 +102,8 @@ fn is_identifier(name: &str) -> bool {
 /// no name at all ([`Analysis::value`]), and among several columns such a name that is no
 /// identifier is an error. Two columns of one name are an error too, since a driver builds each row
 /// as an object keyed by name, which keeps the last of them, and nothing a type says of the first
-/// is true of the row.
+/// is true of the row. The same holds inside a column: a row value or a JSON object that names a
+/// field twice reaches JavaScript as an object that keeps one of them ([`repeated_field`]).
 pub fn names(sql: &str, dialect: Dialect, analysis: &mut Analysis, targets: Option<&[ResultTarget]>, at: &dyn Fn(usize) -> Option<(usize, usize)>) {
     // Only a list of this one expression: a `*` beside it may stand for no column today and for one
     // once the table has one.
@@ -168,9 +133,30 @@ pub fn names(sql: &str, dialect: Dialect, analysis: &mut Analysis, targets: Opti
             let (start, length) = at(i).unwrap_or_else(|| first_word(sql));
             let message = format!("Columns {} and {} are both named \"{}\", and a row keeps only the last of them. Give one of them another name with `as`.", first + 1, i + 1, column.name);
             found.push(diag(message, start, length, 14));
+            refused[i] = true;
+        }
+    }
+    for (i, column) in analysis.columns.iter().enumerate() {
+        if refused[i] {
+            continue;
+        }
+        if let Some(name) = repeated_field(&column.ty) {
+            let (start, length) = at(i).unwrap_or_else(|| first_word(sql));
+            let message = format!("Column {} holds a row or a JSON object that names \"{}\" twice, and JavaScript keeps only one of them. Give one of them another name.", i + 1, name);
+            found.push(diag(message, start, length, 14));
         }
     }
     analysis.diagnostics.extend(found);
+}
+
+/// The first name a row value or a JSON object inside `ty` gives two of its fields, at any depth.
+pub fn repeated_field(ty: &Type) -> Option<String> {
+    if let Kind::Struct(s) = &ty.kind {
+        if let Some((_, field)) = s.fields.iter().enumerate().find(|(k, f)| s.fields[..*k].iter().any(|g| g.name == f.name)) {
+            return Some(field.name.clone());
+        }
+    }
+    ty.inner().into_iter().find_map(repeated_field)
 }
 
 /// Each result column's target and its index, as far as the targets place it: from the left up to
@@ -202,75 +188,58 @@ fn placed_columns(columns: usize, targets: Option<&[ResultTarget]>) -> Vec<Optio
 /// Where each item of the statement's result list is written, trimmed of whitespace and comments:
 /// the list after its `RETURNING`, else after its first `select` outside parentheses, up to the
 /// clause that ends it; inside the parentheses of a statement or a first arm written in them. `None`
-/// where the text has no such list, or an item is empty.
+/// where the text has no such list, an item is empty, or the lexer refuses the text. Strings,
+/// quoted names, dollar quotes, comments and placeholders are the lexer's spans
+/// ([`Lexed::opaque`], [`Lexed::placeholders`]), read by the dialect's rules, and so is whitespace.
 pub fn result_items(sql: &str, dialect: Dialect) -> Option<Vec<(usize, usize)>> {
+    // A placeholder is code read whole, as ClickHouse's `{e:Enum8('(' = 1)}` holds a type whose
+    // strings and parentheses are no part of the list's.
+    let lexed = lex::lex(sql, dialect).ok()?;
+    let mut spans = lexed.opaque;
+    spans.extend(lexed.placeholders.iter().map(|p| (p.start, p.end)));
+    spans.sort_unstable();
+    items_of(sql, &Rules::of(dialect), &spans)
+}
+
+fn items_of(sql: &str, rules: &Rules, opaque: &[(usize, usize)]) -> Option<Vec<(usize, usize)>> {
     const MODIFIERS: [&str; 11] = ["distinct", "all", "distinctrow", "high_priority", "straight_join", "sql_small_result", "sql_big_result", "sql_buffer_result", "sql_no_cache", "sql_cache", "sql_calc_found_rows"];
     const ENDS: [&str; 16] = ["from", "where", "group", "having", "window", "order", "limit", "offset", "fetch", "union", "intersect", "except", "into", "qualify", "for", "returning"];
     const SET_OPERATIONS: [&str; 3] = ["union", "intersect", "except"];
+    let dialect = rules.dialect;
     let bytes = sql.as_bytes();
     // The words and commas outside parentheses, strings and comments; which bytes are code (not a
-    // comment, not whitespace); the first group of parentheses outside all others; and the end.
+    // comment, not whitespace), and which of those are a string's or a quoted name's; the first
+    // group of parentheses outside all others; and the end.
     let mut words: Vec<(usize, usize)> = Vec::new();
     let mut commas = Vec::new();
     let mut code = vec![false; bytes.len()];
+    let mut quoted = vec![false; bytes.len()];
     let mut group: Option<(usize, usize)> = None;
     let mut open_at = 0;
     let mut end = bytes.len();
     let mut depth = 0usize;
     let mut i = 0;
-    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80;
+    let mut span = 0;
+    let ident = |b: u8| rules.name_part(b);
     while i < bytes.len() {
+        // A comment is neither code nor whitespace; a string, a quoted name and a dollar quote are
+        // code, and quoted.
+        if let Some(&(from, to)) = opaque.get(span).filter(|(from, _)| *from <= i) {
+            span += 1;
+            if !lex::is_comment(&sql[from..]) {
+                code[from..to].fill(true);
+                quoted[from..to].fill(true);
+            }
+            i = to.max(i);
+            continue;
+        }
         let b = bytes[i];
-        match b {
-            b'\'' | b'"' | b'`' => {
-                // MySQL reads a backslash in a string as an escape, and so does Postgres in E'…'.
-                let escapes = (dialect == Dialect::Mysql && b != b'`') || (b == b'\'' && i > 0 && matches!(bytes[i - 1], b'e' | b'E') && (i < 2 || !ident(bytes[i - 2])));
-                let from = i;
-                i += 1;
-                while i < bytes.len() && bytes[i] != b {
-                    i += if escapes && bytes[i] == b'\\' { 2 } else { 1 };
-                }
-                i = (i + 1).min(bytes.len());
-                code[from..i].fill(true);
-                continue;
-            }
-            b'-' if bytes.get(i + 1) == Some(&b'-') => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            b'#' if dialect == Dialect::Mysql => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                i += 2;
-                while i < bytes.len() && !bytes[i..].starts_with(b"*/") {
-                    i += 1;
-                }
-                i = (i + 2).min(bytes.len());
-                continue;
-            }
-            // A dollar-quoted string, `$$…$$` or `$tag$…$tag$`; `$1` is a parameter.
-            b'$' if dialect == Dialect::Postgres && (i == 0 || !ident(bytes[i - 1])) && bytes.get(i + 1).is_some_and(|c| *c == b'$' || c.is_ascii_alphabetic() || *c == b'_') => {
-                let tag_end = bytes[i + 1..].iter().position(|c| !(c.is_ascii_alphanumeric() || *c == b'_')).map(|p| i + 1 + p);
-                if let Some(t) = tag_end.filter(|t| bytes[*t] == b'$') {
-                    let tag = &bytes[i..=t];
-                    let close = bytes[t + 1..].windows(tag.len()).position(|w| w == tag);
-                    let to = close.map_or(bytes.len(), |c| t + 1 + c + tag.len());
-                    code[i..to].fill(true);
-                    i = to;
-                    continue;
-                }
-            }
-            _ => {}
+        let space = rules.space_at(bytes, i);
+        if space > 0 {
+            i += space;
+            continue;
         }
-        if !b.is_ascii_whitespace() {
-            code[i] = true;
-        }
+        code[i] = true;
         match b {
             b'(' | b'[' | b'{' => {
                 if depth == 0 {
@@ -314,14 +283,15 @@ pub fn result_items(sql: &str, dialect: Dialect) -> Option<Vec<(usize, usize)>> 
         let distinct = is(w, "from") && k > 0 && is(words[k - 1], "distinct") && ((k > 1 && is(words[k - 2], "is")) || (k > 2 && is(words[k - 2], "not") && is(words[k - 3], "is")));
         !operand && !distinct
     };
-    let returning = words.iter().enumerate().position(|(k, w)| dialect != Dialect::Mysql && is(*w, "returning") && clause(k));
+    let returning = words.iter().enumerate().position(|(k, w)| matches!(dialect, Dialect::Postgres | Dialect::Sqlite) && is(*w, "returning") && clause(k));
     let select = words.iter().position(|w| is(*w, "select"));
     let first_arm = select.is_some_and(|s| words[..s].iter().any(|w| SET_OPERATIONS.iter().any(|o| is(*w, o))));
     // A statement, or its first arm, in parentheses: its list is inside them.
     if returning.is_none() && (select.is_none() || first_arm) {
         let first_code = code.iter().position(|c| *c)?;
         let (open, close) = group.filter(|(open, _)| *open == first_code)?;
-        return result_items(&sql[open + 1..close], dialect).map(|items| items.into_iter().map(|(s, l)| (s + open + 1, l)).collect());
+        let inner: Vec<(usize, usize)> = opaque.iter().filter(|(from, to)| *from > open && *to <= close).map(|(from, to)| (from - open - 1, to - open - 1)).collect();
+        return items_of(&sql[open + 1..close], rules, &inner).map(|items| items.into_iter().map(|(s, l)| (s + open + 1, l)).collect());
     }
     let (mut start, from_returning) = match returning {
         Some(k) => (k, true),
@@ -342,8 +312,8 @@ pub fn result_items(sql: &str, dialect: Dialect) -> Option<Vec<(usize, usize)>> 
             let mut d = 0;
             let close = (open..bytes.len()).find(|&j| {
                 d += match bytes[j] {
-                    b'(' if code[j] => 1,
-                    b')' if code[j] => -1,
+                    b'(' if code[j] && !quoted[j] => 1,
+                    b')' if code[j] && !quoted[j] => -1,
                     _ => 0,
                 };
                 d == 0
@@ -366,7 +336,7 @@ pub fn result_items(sql: &str, dialect: Dialect) -> Option<Vec<(usize, usize)>> 
 
 /// The statement's first word, past any whitespace.
 fn first_word(sql: &str) -> (usize, usize) {
-    let start = sql.len() - sql.trim_start().len();
+    let start = sql.len() - sql.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '\u{b}').len();
     let length = sql[start..].bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count();
     (start, length.max(1))
 }
@@ -447,6 +417,7 @@ pub fn bare(sql: &str, lexed: &Lexed, dialect: Dialect, diagnostics: Vec<Diagnos
         notes: Vec::new(),
         tables: None,
         domains: Default::default(),
+        does: None,
     }
 }
 
@@ -463,34 +434,21 @@ mod tests {
 
     #[test]
     fn a_json_object_of_an_odd_count_of_arguments_is_an_error_at_its_name() {
-        let names = ["json_build_object", "jsonb_build_object"];
-        let at = |sql: &str| {
-            let lexed = lex::lex(sql, Dialect::Postgres).unwrap();
-            odd_pairs(sql, &lexed, &names).iter().map(|d| (sql[d.start..d.start + d.length].to_string(), d.message.clone(), d.code)).collect::<Vec<_>>()
-        };
-        let found = at("select json_build_object('a', 1, 'b'), JSONB_BUILD_OBJECT('k')");
-        assert_eq!(found.iter().map(|(w, _, code)| (w.as_str(), *code)).collect::<Vec<_>>(), [("json_build_object", 15), ("JSONB_BUILD_OBJECT", 15)]);
+        let sql = "select json_build_object('a', 1, 'b'), JSONB_BUILD_OBJECT('k'), json_build_object('a', 1), jsonb_build_object(variadic x) from v";
+        let call = |name: &str, count: usize, variadic: bool, at: Option<(usize, usize)>, view: Option<&str>| PairedCall { name: name.into(), count, variadic, at, view: view.map(String::from) };
+        let calls = [
+            call("json_build_object", 3, false, Some((7, 17)), None),
+            call("jsonb_build_object", 1, false, Some((39, 18)), None),
+            call("json_build_object", 2, false, Some((64, 17)), None),
+            call("jsonb_build_object", 1, true, Some((91, 18)), None),
+            call("json_build_object", 1, false, None, Some("v")),
+            call("json_build_object", 3, false, Some((7, 17)), None),
+        ];
+        let found: Vec<_> = odd_pairs(sql, &calls).into_iter().map(|d| (sql[d.start..d.start + d.length].to_string(), d.message, d.code)).collect();
+        assert_eq!(found.iter().map(|(w, _, code)| (w.as_str(), *code)).collect::<Vec<_>>(), [("json_build_object", 15), ("JSONB_BUILD_OBJECT", 15), (sql, 15)]);
         assert_eq!(found[0].1, "json_build_object takes keys and values in pairs, and this call has 3 arguments, which the database refuses when it runs.");
         assert!(found[1].1.contains("this call has 1 argument,"));
-        // Pairs, nested calls, commas inside strings, arrays and comments, no arguments at all,
-        // a VARIADIC array, another schema's function and a name inside a string are all fine.
-        for sql in [
-            "select json_build_object('a', f(1, 2), 'b,c', array[1, 2])",
-            "select json_build_object()",
-            "select json_build_object( )",
-            "select jsonb_build_object(variadic array['a', 'b'])",
-            "select app.json_build_object('a')",
-            "select 'json_build_object(1)' as t",
-            "select json_build_object('a', /* , */ 1)",
-            "select json_build_object('a', café, 'b', 1)",
-            "select éjson_build_object('a')",
-            "select json_build_objecté('a')",
-        ] {
-            assert!(at(sql).is_empty(), "{sql}");
-        }
-        // A name past ASCII among the arguments is one argument, and the scan never splits it.
-        assert_eq!(at("select json_build_object('a', café, 'b')").len(), 1);
-        assert_eq!(at("select json_build_object(variadicé, 'a', 1)").len(), 1);
+        assert_eq!(found[2].1, "json_build_object takes keys and values in pairs, and its call in the view v has 1 argument, which the database refuses when it runs.");
     }
 
     #[test]
@@ -586,9 +544,12 @@ mod result_items {
         assert_eq!(pg("select a, f(b, c), 'x, y' from t").unwrap(), ["a", "f(b, c)", "'x, y'"]);
         assert_eq!(pg("with w as (select 1, 2) select a, b from w").unwrap(), ["a", "b"]);
         assert_eq!(pg("select distinct on (a, b) a, b from t order by a").unwrap(), ["a", "b"]);
+        assert_eq!(pg("select distinct on (')'::text) 1 + 2, 3 as n").unwrap(), ["1 + 2", "3 as n"]);
+        assert_eq!(pg("select distinct on ($本文$/*)*/$本文$::text) 1 + 2, 3 as n").unwrap(), ["1 + 2", "3 as n"]);
         assert_eq!(pg("select all a /* , */, b -- , c\n from t").unwrap(), ["a", "b"]);
         assert_eq!(pg("insert into t select 1, 2 returning id, x + 1").unwrap(), ["id", "x + 1"]);
         assert_eq!(pg("select $$a, b$$, $1 from t").unwrap(), ["$$a, b$$", "$1"]);
+        assert_eq!(pg("select $本文$a, b$本文$ as s, 2 as t").unwrap(), ["$本文$a, b$本文$ as s", "2 as t"]);
         assert_eq!(pg("select a, b union select c, d").unwrap(), ["a", "b"]);
         assert_eq!(pg("select a, b;").unwrap(), ["a", "b"]);
         assert_eq!(texts("select 'it\\'s', b into @x, @y from t", Dialect::Mysql).unwrap(), ["'it\\'s'", "b"]);
@@ -610,5 +571,27 @@ mod result_items {
         assert_eq!(pg("values (1, 2)"), None);
         assert_eq!(pg("select offset from t"), None);
         assert_eq!(pg("select a, , b"), None);
+    }
+
+    #[test]
+    fn each_dialect_reads_its_own_comments_and_strings() {
+        // A Postgres and a ClickHouse block comment nests; a SQLite and a MySQL one ends at its first `*/`.
+        assert_eq!(texts("select 1 /* a /* b */ , c */ as x, 2 as y", Dialect::Postgres).unwrap(), ["1 /* a /* b */ , c */ as x", "2 as y"]);
+        assert_eq!(texts("SELECT 1 /* a /* b */ , c */ AS x, 2 AS y", Dialect::Clickhouse).unwrap(), ["1 /* a /* b */ , c */ AS x", "2 AS y"]);
+        assert_eq!(texts("select 1 /* a /* b */ , 2 as y", Dialect::Sqlite).unwrap(), ["1", "2 as y"]);
+        // A Postgres `--` comment ends at a carriage return, elsewhere at the line feed.
+        assert_eq!(texts("select 1 -- a\r, 2\n, 3", Dialect::Postgres).unwrap(), ["1", "2", "3"]);
+        assert_eq!(texts("select 1 -- a\r, 2\n, 3", Dialect::Sqlite).unwrap(), ["1", "3"]);
+        // MySQL's `--x` is two minus signs.
+        assert_eq!(texts("select 1 --x, 2", Dialect::Mysql).unwrap(), ["1 --x", "2"]);
+        // SQLite has no `E''` string, and a ClickHouse heredoc is one string.
+        assert_eq!(texts(r"select e'\', 2 as x, '\' from (select 1 as e)", Dialect::Sqlite).unwrap(), [r"e'\'", "2 as x", r"'\'"]);
+        assert_eq!(texts("SELECT $h$a, b$h$ AS s, 2 AS t", Dialect::Clickhouse).unwrap(), ["$h$a, b$h$ AS s", "2 AS t"]);
+        assert_eq!(texts("SELECT 1 AS a // , b\n, ‘x, y’ AS s", Dialect::Clickhouse).unwrap(), ["1 AS a", "‘x, y’ AS s"]);
+        // A placeholder is read whole, its type's strings and parentheses too.
+        assert_eq!(texts("SELECT {x:Enum8('(' = 1)} AS \"a b\", 2 AS y", Dialect::Clickhouse).unwrap(), ["{x:Enum8('(' = 1)} AS \"a b\"", "2 AS y"]);
+        // A vertical tab is whitespace, and a no-break space is a name's on Postgres.
+        assert_eq!(texts("select\u{b}a,\u{b}b\u{b}from t", Dialect::Postgres).unwrap(), ["a", "b"]);
+        assert_eq!(texts("select a,\u{a0}b from t", Dialect::Postgres).unwrap(), ["a", "\u{a0}b"]);
     }
 }

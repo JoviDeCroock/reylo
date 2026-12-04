@@ -1,5 +1,5 @@
-import { toAgentMarkdown } from 'docs-kit/remark-sections';
-import { hashOf, INFERENCE_CARD, readModules, type Dialect, type Modules } from './remark-mapper.ts';
+import { toAgentMarkdown } from 'darjeeling/remark-sections';
+import { hashOf, INFERENCE_CARD, nativeText, readModules, type Dialect, type Modules } from './remark-mapper.ts';
 import { DIALECTS } from './dialects.ts';
 import { formatType, resultType } from '../../src/type-format.ts';
 
@@ -20,11 +20,12 @@ function cardMarkdown(body: string, modules: Modules): string {
   const statements = new Map<Dialect, { name: string; text: string }>();
   for (const [, meta = '', text = ''] of body.matchAll(FENCE)) {
     const dialect = metaOf(meta, 'dialect') ?? 'all';
-    const dialects = dialect === 'all' ? ALL : [dialect as Dialect];
+    const dialects = dialect === 'all' ? ALL : (dialect.split(',').map((d) => d.trim()) as Dialect[]);
     if (/(?:^|\s)schema(?:\s|$)/.test(meta)) for (const d of dialects) schemas.set(d, text);
     else {
       const name = metaOf(meta, 'file');
-      if (name) for (const d of dialects) statements.set(d, { name, text });
+      // A statement shared with SQL Server is written there with `@name` (lib/remark-mapper.ts).
+      if (name) for (const d of dialects) statements.set(d, { name, text: d === 'sqlserver' && dialects.length > 1 ? nativeText(text) : text });
     }
   }
   const name = (d: Dialect) => DIALECTS.find((n) => n.toLowerCase() === d)!;
@@ -40,7 +41,7 @@ function cardMarkdown(body: string, modules: Modules): string {
     if (module === undefined) return body;
     const params = /^export type Params = (.*);$/m.exec(module)?.[1];
     const row = /^export type Row = (.*);$/m.exec(module)?.[1] ?? 'never';
-    const cardinality = /, "(one|maybeOne|many|none)", "(?:postgres|mysql|sqlite)", QueryError> & \{/.exec(module)?.[1] ?? 'many';
+    const cardinality = /, "(one|maybeOne|many|none)", "(?:postgres|mysql|sqlite|clickhouse|sqlserver)", QueryError> & \{/.exec(module)?.[1] ?? 'many';
     const types = [
       `// Params\n${params && params !== 'Record<never, never>' ? formatType(params, 64) : 'void'}`,
       `// Returns\n${formatType(resultType(row, cardinality), 64)}`,
@@ -66,7 +67,7 @@ export function expandInferenceCards(source: string, modules: Modules = readModu
 type Element = { properties?: Record<string, unknown>; children?: Element[] };
 
 /**
- * After docs-kit's rehypeSections has put each heading's section Markdown on it (`data-section`),
+ * After Darjeeling's rehypeSections has put each heading's section Markdown on it (`data-section`),
  * each card's text there is replaced by the card with its types, as the page's Markdown has it.
  */
 export function rehypeInferenceCardSections() {

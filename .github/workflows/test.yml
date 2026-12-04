@@ -6,9 +6,25 @@ on:
   push:
     branches:
       - main
+  # A pull request that changes only Markdown, the docs site or the examples runs none of this: Vercel's build of the site checks the site (its type check, links, headings and routes, and that the captured types are current), play.yml builds reylo play's page from it, and no job here reads an example. The site's files that the loader's tests or the package build read otherwise still run it: its install, the published type descriptor schema and the CLI pages the CLI's help is held to, and the notice the engine's packages carry, engine/syntax/NOTICE.md.
   pull_request:
     branches:
       - main
+    paths:
+      - "**"
+      - ".cargo/**"
+      - ".github/**"
+      - "!**/*.md"
+      - engine/syntax/NOTICE.md
+      - "!examples/**"
+      - "!site/**"
+      - site/package.json
+      - site/pnpm-lock.yaml
+      - site/play-page/**
+      - site/vite.play.config.ts
+      - site/public/typedefs/**
+      - site/content/docs/cli.mdx
+      - site/content/docs/migrate-cli.mdx
   # release.yml runs the whole of this before it stages anything, so a release passes every check
   workflow_call:
   # A branch's checks with no pull request, and so no review: `gh workflow run test.yml --ref <branch>`. A release's run reads as this event too, since a called workflow takes its caller's, so what tells the two apart is `inputs.scope`, which only a dispatch of this file sets.
@@ -25,9 +41,11 @@ on:
 permissions:
   contents: read
 
-# A pull request's new commit cancels the run of its last one, which checked code that is gone.
+# A pull request's new commit cancels the run of its last one, which checked code that is gone. Main's runs
+# queue: one runs at a time, and a newer push takes the place of the one waiting, whose commit it contains, so
+# a batch of merges is checked once, at its last commit.
 concurrency:
-  group: test-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}', github.event_name, github.sha) }}
+  group: test-${{ github.event_name == 'push' && 'main' || github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}', github.event_name, github.sha) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -43,8 +61,10 @@ jobs:
     outputs:
       engine: ${{ steps.scope.outputs.engine }}
       tests: ${{ steps.scope.outputs.tests }}
+      engine_parts: ${{ steps.scope.outputs.engine_parts }}
       shards: ${{ steps.scope.outputs.shards }}
       playground: ${{ steps.scope.outputs.playground }}
+      postgres19: ${{ steps.scope.outputs.postgres19 }}
     steps:
       # A pull request's run checks out the merge of it into main: its first parent is main, so the
       # files between the two are the ones the pull request changes, without a token that reads pull requests.
@@ -64,9 +84,11 @@ jobs:
           # the docs claim.
           everything() {
             echo engine=true
-            echo 'tests=-p reylo-engine-core -p reylo-engine-syntax -p reylo-engine-postgres -p reylo-engine-sqlite -p reylo-engine-mysql -p reylo-engine -p reylo-migrate -p reylo-cli -p reylo-oracle -p reylo-build -p reylo --features reylo/mysql,reylo/sqlite'
-            echo "shards=[\"postgres\",\"sqlite\",\"mysql-1\",\"mysql-2\",\"mysql-slow\"${1-}]"
+            echo 'tests=-p reylo-engine-core -p reylo-sql -p reylo-engine-postgres -p reylo-engine-sqlite -p reylo-engine-mysql -p reylo-engine-clickhouse -p reylo-engine-sqlserver -p reylo-engine -p reylo-cli -p reylo-oracle -p reylo-build -p reylo --features reylo/mysql,reylo/sqlite,reylo-build/mysql,reylo-build/sqlite'
+            echo 'engine_parts=["crates","migrate","scenarios-1","scenarios-2","diff-1","diff-2"]'
+            echo "shards=[\"postgres-1\",\"postgres-2\",\"sqlite\",\"mysql-1\",\"mysql-2\",\"mysql-slow\",\"clickhouse\",\"sqlserver\"${1-}]"
             echo playground=true
+            echo postgres19=true
           }
           if [ "$SCOPE" = changed ]; then
             base=$(git merge-base origin/main HEAD)
@@ -78,44 +100,53 @@ jobs:
             exit 0
           fi
           # A renamed file counts at both paths, so a file moved out of a path that runs everything still does.
-          files=$(git diff --name-only --no-renames "$base" HEAD)
+          # Markdown reaches no build or test of the engine.
+          files=$(git diff --name-only --no-renames "$base" HEAD | grep -v '\.md$' || true)
           echo "$files"
           # Core, the syntax crate, the crate the oracle answers through, the oracle's own code and its mutations, the build, the code lists the
           # oracle reads, the format's schema and examples the engine's tests and the oracle read, the validators'
-          # measurements the engine's tests read, and CI itself reach every database.
-          if grep -qE '^(\.cargo/|engine/(core|syntax|build-support|native|wasip2)/|engine/build\.sh$|oracle/src/|oracle/Cargo\.toml$|oracle/mutations\.json$|Cargo\.(toml|lock)$|rust-toolchain|src/error-codes-|spec/typedefs\.schema\.json$|spec/examples\.json$|wiki/json-schema-checks/|\.github/)' <<<"$files"; then
+          # measurements the engine's tests read, and this workflow and the scripts its jobs run reach every database.
+          # The other workflows and their scripts run none of these jobs, so they reach none.
+          if grep -qE '^(\.cargo/|engine/(core|syntax|build-support|native|wasip2)/|engine/build\.sh$|oracle/src/|oracle/Cargo\.toml$|oracle/mutations\.json$|Cargo\.(toml|lock)$|rust-toolchain|src/error-codes-|spec/typedefs\.schema\.json$|spec/examples\.json$|wiki/json-schema-checks/|\.github/workflows/test\.yml$|\.github/actions/|\.github/scripts/(build-playground|json-schema-validators|oracle-shard|postgres-19-extensions|rust-demos|rust-package-check|test-shard)\.sh$)' <<<"$files"; then
             everything >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          postgres=false mysql=false sqlite=false binary=false rust=false
+          postgres=false mysql=false sqlite=false clickhouse=false sqlserver=false binary=false rust=false migrate=false
           while read -r file; do
             case "$file" in
               engine/postgres/*) postgres=true ;;
               engine/mysql/* | oracle/cases/mysql_*) mysql=true ;;
               engine/sqlite/* | oracle/cases/sqlite_*) sqlite=true ;;
+              engine/sqlserver/* | oracle/cases/sqlserver_*) sqlserver=true ;;
+              engine/clickhouse/* | oracle/cases/clickhouse_*) clickhouse=true ;;
               engine/cli/*) binary=true ;;
               # The migrations, which the Rust crate's reylo::migrate!() runs from an app too.
-              engine/migrate/*) binary=true rust=true ;;
+              engine/migrate/*) binary=true rust=true migrate=true ;;
               # The Rust crate, whose generator the binary's reylo generate runs.
               rust/*) rust=true binary=true ;;
-              oracle/cases/*) postgres=true ;;
+              oracle/cases/* | oracle/overloads.txt) postgres=true ;;
             esac
           done <<<"$files"
           tests='' shards=''
-          $postgres && { tests="$tests -p reylo-engine-postgres"; shards="$shards,\"postgres\""; }
+          $postgres && { tests="$tests -p reylo-engine-postgres"; shards="$shards,\"postgres-1\",\"postgres-2\""; }
           $sqlite && { tests="$tests -p reylo-engine-sqlite"; shards="$shards,\"sqlite\""; }
           $mysql && { tests="$tests -p reylo-engine-mysql"; shards="$shards,\"mysql-1\",\"mysql-2\",\"mysql-slow\""; }
-          # The binary's own crates, the migrations and the command line, which link every database.
-          $binary && tests="$tests -p reylo-migrate -p reylo-cli"
+          $sqlserver && { tests="$tests -p reylo-engine-sqlserver"; shards="$shards,\"sqlserver\""; }
+          $clickhouse && { tests="$tests -p reylo-engine-clickhouse"; shards="$shards,\"clickhouse\""; }
+          # The binary's own crates, the migrations and the command line, which link every database; the
+          # migrations' tests run in parts of their own.
+          parts='["crates"]'
+          $binary && { tests="$tests -p reylo-cli"; parts='["crates","migrate","scenarios-1","scenarios-2","diff-1","diff-2"]'; }
           # The Rust crate on each of its databases, whose own tests (tests/migrate.rs) run on all three.
-          $rust && tests="$tests -p reylo-build -p reylo --features reylo/mysql,reylo/sqlite"
+          $rust && tests="$tests -p reylo-build -p reylo --features reylo/mysql,reylo/sqlite,reylo-build/mysql,reylo-build/sqlite"
           if [ -z "$tests" ]; then
-            { echo engine=false; echo tests=; echo 'shards=[]'; } >> "$GITHUB_OUTPUT"
+            { echo engine=false; echo tests=; echo 'engine_parts=[]'; echo 'shards=[]'; } >> "$GITHUB_OUTPUT"
           else
-            { echo engine=true; echo "tests=$tests"; echo "shards=[${shards#,}]"; } >> "$GITHUB_OUTPUT"
+            { echo engine=true; echo "tests=$tests"; echo "engine_parts=$parts"; echo "shards=[${shards#,}]"; } >> "$GITHUB_OUTPUT"
           fi
-          # The playground's engine is Postgres's alone.
+          # The playground's engine is Postgres's alone, and the Postgres 19 job runs Postgres's engine and the migrations.
           echo "playground=$postgres" >> "$GITHUB_OUTPUT"
+          if $postgres || $migrate; then echo postgres19=true; else echo postgres19=false; fi >> "$GITHUB_OUTPUT"
 
   # The `reylo` binary the loader's tests run (REYLO_ENGINE_PATH), built once per run from this commit's
   # sources, on every pull request: the loader has no engine of its own. It is the release build
@@ -145,23 +176,35 @@ jobs:
       - run: engine/build.sh --prepare
       - run: cargo build --release --locked -p reylo-cli
       - run: target/release/reylo --version
+      # Reylo Migrate's deploy as WebAssembly, which `migrate(client)` runs (REYLO_MIGRATE_WASM).
+      - name: Build the deploy's WebAssembly module
+        run: |
+          .github/scripts/build-migrate-wasm.sh target/release/reylo_migrate_wasm.wasm
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: reylo-test-linux-x64
-          path: target/release/reylo
+          path: |
+            target/release/reylo
+            target/release/reylo_migrate_wasm.wasm
           if-no-files-found: error
           retention-days: 3
       - if: always()
         run: sccache --show-stats
 
+  # The loader's tests in two halves, each on a runner of its own: Node's test runner gives each half every
+  # other test file. The type check and the build run in the first.
   test:
     # A private copy of this repository runs none of these jobs.
     if: ${{ !github.event.repository.private }}
-    name: Typecheck, test and build on Node 24
+    name: Typecheck, test and build on Node 24 (${{ matrix.half }} of 2)
     needs: binary
+    strategy:
+      fail-fast: false
+      matrix:
+        half: [1, 2]
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    # Throwaway servers for the tests that run statements, on ports clear of the defaults and below Linux's ephemeral range (32768 to 60999), where a connection made before a server starts can take its port: the loader's tests skip each database whose URL is unset, and this job fails on any skip. Postgres 18 is pgvector's image of it, Postgres 18 with the extension installed, which a spec example's statement reads (spec/examples.ts).
+    # Throwaway servers for the tests that run statements, on ports clear of the defaults and below Linux's ephemeral range (32768 to 60999), where a connection made before a server starts can take its port: the loader's tests skip each database whose URL is unset, and this job fails on any skip. Postgres 18 is pgvector's image of it, Postgres 18 with the extension installed, which a spec example's statement reads (spec/examples.ts). ClickHouse is 26.8, its long-term-support release, reached over HTTP; the image opens its default user to the network only with a password.
     services:
       postgres:
         image: pgvector/pgvector:pg18
@@ -185,9 +228,38 @@ jobs:
           --health-interval 2s
           --health-timeout 5s
           --health-retries 60
+      # SQL Server 2022 for Linux, on x86-64 alone. Its sa password is the run's own, never a secret kept anywhere.
+      sqlserver:
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        env:
+          ACCEPT_EULA: "Y"
+          MSSQL_SA_PASSWORD: Rx-${{ github.run_id }}-pw
+        ports:
+          - 14333:1433
+        options: >-
+          --health-cmd "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P \"$MSSQL_SA_PASSWORD\" -Q 'select 1' -b -o /dev/null"
+          --health-interval 3s
+          --health-timeout 10s
+          --health-retries 60
+      clickhouse:
+        image: clickhouse/clickhouse-server:26.8
+        env:
+          CLICKHOUSE_PASSWORD: reylo
+          # A test makes an account of its own (clickhouseAccount, tests/helpers.ts).
+          CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
+        ports:
+          - 28123:8123
+        options: >-
+          --health-cmd "clickhouse-client --password reylo --query 'SELECT 1'"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 60
+          --ulimit nofile=262144:262144
     env:
       REYLO_TEST_PG: postgres://postgres@127.0.0.1:25432/postgres
       REYLO_TEST_MYSQL: mysql://root@127.0.0.1:23306
+      REYLO_TEST_SQLSERVER: sqlserver://sa:Rx-${{ github.run_id }}-pw@127.0.0.1:14333/master?encrypt=true&trustServerCertificate=true
+      REYLO_TEST_CLICKHOUSE: http://default:reylo@127.0.0.1:28123
       REYLO_TEST_PG_TLS: postgres://postgres:reylo@127.0.0.1:25434/postgres
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -198,7 +270,7 @@ jobs:
         run: |
           read -r low high < /proc/sys/net/ipv4/ip_local_port_range
           echo "ephemeral range: $low to $high"
-          for port in 25432 23306 25434; do
+          for port in 25432 23306 25434 28123 14333; do
             [ "$port" -lt "$low" ] || { echo "::error::port $port is inside the ephemeral range $low to $high"; exit 1; }
           done
       # A Postgres that takes TLS and asks for a password, as a hosted one does, for the test of channel
@@ -215,6 +287,12 @@ jobs:
         with:
           nub-version: "0.9.6"
           node-version: "24"
+          # Each job keeps its own cache, keyed on every lockfile in the repository, so the store it restores holds
+          # whatever it installs, with no list of its installs to keep current.
+          cache-key-prefix: ${{ github.job }}
+          cache-dependency-path: |
+            **/pnpm-lock.yaml
+            **/package-lock.json
       # The binary the job above built, which every test that analyzes a statement starts. An artifact
       # keeps no file mode, so its execute bit is set again.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -226,6 +304,7 @@ jobs:
           chmod +x "$RUNNER_TEMP/engine/reylo"
           "$RUNNER_TEMP/engine/reylo" --version
           echo "REYLO_ENGINE_PATH=$RUNNER_TEMP/engine/reylo" >> "$GITHUB_ENV"
+          echo "REYLO_MIGRATE_WASM=$RUNNER_TEMP/engine/reylo_migrate_wasm.wasm" >> "$GITHUB_ENV"
       - run: nub install --frozen-lockfile
       # The docs site's toolchain, which builds reylo play's page into the reylo package.
       - run: nub install --frozen-lockfile
@@ -239,13 +318,19 @@ jobs:
       - name: Link the lab the tests load
         run: ln -sfn ../../.. lab/jest/node_modules/reylo
       - run: nub run typecheck
+        if: matrix.half == 1
+      # The test runner's own sharding, which splits by file, taken from NODE_OPTIONS since an option written
+      # after the script's file pattern is ignored.
       - name: Run the tests, none skipped
+        env:
+          NODE_OPTIONS: --test-shard=${{ matrix.half }}/2
         run: |
           set -o pipefail
           nub run test 2>&1 | tee "$RUNNER_TEMP/test.log"
           grep -q '^ℹ skipped 0$' "$RUNNER_TEMP/test.log" || { echo "::error::a test was skipped"; exit 1; }
       # dist/reylo and this machine's platform package, around the binary the tests ran.
       - run: nub scripts/build.ts --binary "$REYLO_ENGINE_PATH"
+        if: matrix.half == 1
 
   # The type check on Windows (windows.yml): on each push to main, within each release and on a dispatch
   # of everything, never on a pull request, which does not wait on it.
@@ -257,17 +342,26 @@ jobs:
   # with no warning, and the tests of the crates the change reaches run. sccache keeps each crate's and
   # each C file's object between runs, SQLite's included, which rust-cache does not keep, since they
   # are the workspace's own.
+  # In parts side by side, each on a runner of its own: the crates' tests, the build with no warning and the
+  # demos; and the migrations' tests (engine/migrate/tests), where a change reaches them, as their scenarios and
+  # their diff corpus, each in two halves, and the rest, since cargo runs a crate's test files one after another.
   engine:
     needs: scope
     if: ${{ !github.event.repository.private && needs.scope.outputs.engine == 'true' }}
-    name: Build and test the engine
+    name: Build and test the engine (${{ matrix.part }})
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-    # The migrations' tests (engine/migrate/tests) build schemas on these and skip each database whose URL is
-    # unset; their Turso scenarios start a libSQL server each, the sqld that REYLO_TEST_SQLD names.
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(needs.scope.outputs.engine_parts) }}
+    # The migrations' tests build schemas on these and skip each database whose URL is unset, and the Rust
+    # demos read pgvector's vectors from the Postgres; their Turso scenarios start a libSQL server each, the
+    # sqld that REYLO_TEST_SQLD names. The editor server's ClickHouse test (engine/cli/tests/lsp.rs) runs on
+    # the ClickHouse, which only the crates' part starts.
     services:
       postgres:
-        image: postgres:18
+        image: pgvector/pgvector:pg18
         env:
           POSTGRES_HOST_AUTH_METHOD: trust
         ports:
@@ -288,21 +382,58 @@ jobs:
           --health-interval 2s
           --health-timeout 5s
           --health-retries 60
+      # SQL Server 2022 for Linux, on x86-64 alone. Its sa password is the run's own, never a secret kept anywhere.
+      sqlserver:
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        env:
+          ACCEPT_EULA: "Y"
+          MSSQL_SA_PASSWORD: Rx-${{ github.run_id }}-pw
+        ports:
+          - 14333:1433
+        options: >-
+          --health-cmd "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P \"$MSSQL_SA_PASSWORD\" -Q 'select 1' -b -o /dev/null"
+          --health-interval 3s
+          --health-timeout 10s
+          --health-retries 60
+      clickhouse:
+        image: ${{ matrix.part == 'crates' && 'clickhouse/clickhouse-server:26.8' || '' }}
+        env:
+          CLICKHOUSE_PASSWORD: reylo
+        ports:
+          - 28123:8123
+        options: >-
+          --health-cmd "clickhouse-client --password reylo --query 'SELECT 1'"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 60
+          --ulimit nofile=262144:262144
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
       CARGO_INCREMENTAL: "0"
       REYLO_TEST_PG: postgres://postgres@127.0.0.1:25432/postgres
       REYLO_TEST_MYSQL: mysql://root@127.0.0.1:23306
+      REYLO_TEST_SQLSERVER: sqlserver://sa:Rx-${{ github.run_id }}-pw@127.0.0.1:14333/master?encrypt=true&trustServerCertificate=true
+      REYLO_TEST_CLICKHOUSE: http://default:reylo@127.0.0.1:28123
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # The servers are throwaway: a sync to disk keeps nothing, and the migrations' corpora, which build
+      # databases side by side, would wait on each.
+      - name: Turn off the servers' syncs to disk
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+          MYSQL_CONTAINER: ${{ job.services.mysql.id }}
+        run: |
+          docker exec "$PG_CONTAINER" psql -U postgres -c "alter system set fsync = off" -c "alter system set synchronous_commit = off" -c "alter system set full_page_writes = off" -c "select pg_reload_conf()"
+          docker exec "$MYSQL_CONTAINER" mysql -uroot -e "set global innodb_flush_log_at_trx_commit = 0, sync_binlog = 0"
       # The SQLite amalgamation: cargo resolves nothing without it.
       - run: engine/build.sh --prepare
       - name: Build the workspace, with no warning
+        if: matrix.part == 'crates'
         run: |
           set -o pipefail
           cargo build --workspace --all-targets 2>&1 | tee "$RUNNER_TEMP/build.log"
@@ -318,7 +449,21 @@ jobs:
           sudo apt-get install -y --no-install-recommends postgresql-client-18
           /usr/lib/postgresql/18/bin/pg_dump --version
           echo /usr/lib/postgresql/18/bin >> "$GITHUB_PATH"
+      # pg_cron makes itself only in the database cron.database_name names, which no shadow is, and a server
+      # loads it only at start: a cluster of its own, for the migrations' pg_cron scenario.
+      - name: Start a Postgres 18 that loads pg_cron
+        if: startsWith(matrix.part, 'scenarios')
+        run: |
+          # The package would make and start a cluster of its own too.
+          echo 'create_main_cluster = false' | sudo tee -a /etc/postgresql-common/createcluster.conf
+          sudo apt-get install -y --no-install-recommends postgresql-18 postgresql-18-cron
+          dir="$RUNNER_TEMP/pgcron"
+          /usr/lib/postgresql/18/bin/initdb -D "$dir" -U postgres --auth=trust -E UTF8 --locale=C
+          printf "shared_preload_libraries = 'pg_cron'\ncron.database_name = 'reylo_cron'\nport = 25435\nlisten_addresses = '127.0.0.1'\nunix_socket_directories = '%s'\n" "$dir" >> "$dir/postgresql.conf"
+          /usr/lib/postgresql/18/bin/pg_ctl -D "$dir" -l "$dir/log" -w start
+          echo "REYLO_TEST_PG_CRON=postgres://postgres@127.0.0.1:25435/postgres" >> "$GITHUB_ENV"
       - name: Install sqld, libSQL's server
+        if: startsWith(matrix.part, 'scenarios')
         run: |
           curl -fsSL -o "$RUNNER_TEMP/sqld.tar.xz" https://github.com/tursodatabase/libsql/releases/download/libsql-server-v0.24.32/libsql-server-x86_64-unknown-linux-gnu.tar.xz
           echo "71720fc8648c19efef416efebd47145ef59b62e198770533530a858e1336879f  $RUNNER_TEMP/sqld.tar.xz" | sha256sum -c
@@ -326,10 +471,29 @@ jobs:
           sqld=$(find "$RUNNER_TEMP" -name sqld -type f | head -1)
           "$sqld" --version
           echo "REYLO_TEST_SQLD=$sqld" >> "$GITHUB_ENV"
-      - run: cargo test ${{ needs.scope.outputs.tests }}
+      - name: Test the crates the change reaches
+        if: matrix.part == 'crates'
+        run: cargo test ${{ needs.scope.outputs.tests }}
+      # Every target of the migrations' crate that `cargo test` runs but the scenarios and the diff corpus,
+      # which run beside it, as cargo lists them, so a new one runs with no change to this.
+      - name: Test the migrations, but their scenarios and diff corpus
+        if: matrix.part == 'migrate'
+        run: |
+          mapfile -t targets < <(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "reylo-migrate") | .targets[] | select(.test and .name != "scenarios" and .name != "diff") | if (.kind[0] | test("lib")) then "--lib" else ("--" + .kind[0]), .name end')
+          [ ${#targets[@]} -gt 0 ] || { echo "::error::cargo metadata listed no target of reylo-migrate"; exit 1; }
+          echo "${targets[*]}"
+          cargo test -p reylo-migrate "${targets[@]}"
+          cargo test -p reylo-migrate --doc
+      # Each of the two runs half the target's tests, which it lists itself (.github/scripts/test-shard.sh).
+      - name: Test the migrations' ${{ matrix.part }}
+        if: startsWith(matrix.part, 'scenarios') || startsWith(matrix.part, 'diff')
+        env:
+          PART: ${{ matrix.part }}
+        run: .github/scripts/test-shard.sh reylo-migrate "${PART%-*}" "${PART##*-}" 2
       # Each demo's statements typed by the macro as it compiles, and the modules reylo generate and
       # reylo-build write, built and run, on these servers: the engine's every change reaches them.
       - name: Build and run the Rust crate's demos
+        if: matrix.part == 'crates'
         env:
           MYSQL_CONTAINER: ${{ job.services.mysql.id }}
         run: .github/scripts/rust-demos.sh
@@ -337,16 +501,19 @@ jobs:
         run: sccache --show-stats
 
   # Reylo's Rust crates as crates.io would serve them: each packed and built from its own tarball, then a
-  # new project outside the workspace that depends on them by version, built and run on Postgres.
+  # new project outside the workspace that depends on them by version, built and run on Postgres. Like the
+  # oracle and Postgres 19, it runs on each push to main, each release and a dispatch, and never on a pull
+  # request, whose checks are the ones that catch most breaks; main's runs catch the rest, fixed forward.
   package:
     needs: scope
-    if: ${{ !github.event.repository.private && needs.scope.outputs.engine == 'true' }}
+    if: ${{ !github.event.repository.private && github.event_name != 'pull_request' && needs.scope.outputs.engine == 'true' }}
     name: Build a project from the packed Rust crates
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    # pgvector's image, for the projects' vectors.
     services:
       postgres:
-        image: postgres:18
+        image: pgvector/pgvector:pg18
         env:
           POSTGRES_HOST_AUTH_METHOD: trust
         ports:
@@ -404,20 +571,27 @@ jobs:
         with:
           nub-version: "0.9.6"
           node-version: "24"
+          # Each job keeps its own cache, keyed on every lockfile in the repository, so the store it restores holds
+          # whatever it installs, with no list of its installs to keep current.
+          cache-key-prefix: ${{ github.job }}
+          cache-dependency-path: |
+            **/pnpm-lock.yaml
+            **/package-lock.json
       - run: nub install --frozen-lockfile
       - run: .github/scripts/build-playground.sh "$RUNNER_TEMP/playground"
 
-  # The soundness oracle (oracle/): every statement of oracle/cases is analyzed by the engine's sources and
-  # run on live servers over seeded edge values, and a value that contradicts its inferred type or row count
-  # fails the case. The cases run in shards side by side: Postgres's, SQLite's, and MySQL's in three, one of
-  # them mysql_types alone, which takes as long as half the others together. Where no change is being checked
+  # The soundness oracle (oracle/), on each push to main, each release and a dispatch, never on a pull
+  # request: every statement of oracle/cases is analyzed by the engine's sources and run on live servers over
+  # seeded edge values, and a value that contradicts its inferred type or row count fails the case. The cases run in shards side by side (.github/scripts/oracle-shard.sh): Postgres's in two,
+  # SQLite's, ClickHouse's, SQL Server's, and MySQL's in three, one of them mysql_types alone, which takes as long as half the
+  # others together. Where no change is being checked
   # (scope above), two more run every case of a database on the oldest version the docs claim, Postgres 14
   # and MySQL 8.0.38, skipping what a case's min_version says that version lacks. Postgres runs on the
   # runner rather than in a container, because the json_schema_* cases call five validator extensions built
   # into it; its packages are cached, since Ubuntu's mirror has taken half an hour to send them.
   oracle:
     needs: scope
-    if: ${{ !github.event.repository.private && needs.scope.outputs.shards != '[]' }}
+    if: ${{ !github.event.repository.private && github.event_name != 'pull_request' && needs.scope.outputs.shards != '[]' }}
     name: Soundness oracle (${{ matrix.shard }})
     # Ubuntu 24.04, not the latest image: on 26.04 pgrx 0.16 cannot build the JSON Schema validators against
     # Postgres 18's headers, and PostGIS's packages conflict with the image's MySQL server.
@@ -440,6 +614,32 @@ jobs:
           --health-interval 2s
           --health-timeout 5s
           --health-retries 60
+      sqlserver:
+        # No container for a shard without SQL Server's cases.
+        image: ${{ matrix.shard == 'sqlserver' && 'mcr.microsoft.com/mssql/server:2022-latest' || '' }}
+        env:
+          ACCEPT_EULA: "Y"
+          MSSQL_SA_PASSWORD: Rx-${{ github.run_id }}-pw
+        ports:
+          - 14333:1433
+        options: >-
+          --health-cmd "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P \"$MSSQL_SA_PASSWORD\" -Q 'select 1' -b -o /dev/null"
+          --health-interval 3s
+          --health-timeout 10s
+          --health-retries 60
+      clickhouse:
+        # No container for a shard without ClickHouse's cases.
+        image: ${{ matrix.shard == 'clickhouse' && 'clickhouse/clickhouse-server:26.8' || '' }}
+        env:
+          CLICKHOUSE_PASSWORD: reylo
+        ports:
+          - 28123:8123
+        options: >-
+          --health-cmd "clickhouse-client --password reylo --query 'SELECT 1'"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 60
+          --ulimit nofile=262144:262144
     env:
       PG_MAJOR: ${{ matrix.shard == 'postgres-14' && '14' || '18' }}
       PG_BIN: /usr/lib/postgresql/${{ matrix.shard == 'postgres-14' && '14' || '18' }}/bin
@@ -514,35 +714,25 @@ jobs:
         run: |
           sudo cp -R ~/json-schema-validators/. /
           "$PG_BIN/initdb" -D "$RUNNER_TEMP/pg" -U postgres --auth=trust --no-sync -E UTF8 --locale=C
-          "$PG_BIN/pg_ctl" -D "$RUNNER_TEMP/pg" -o "-p 25432 -c listen_addresses=localhost -c unix_socket_directories=$RUNNER_TEMP" -l "$RUNNER_TEMP/postgres.log" -w start
+          "$PG_BIN/pg_ctl" -D "$RUNNER_TEMP/pg" -o "-p 25432 -c listen_addresses=localhost -c unix_socket_directories=$RUNNER_TEMP -c fsync=off -c synchronous_commit=off -c full_page_writes=off" -l "$RUNNER_TEMP/postgres.log" -w start
+      - name: Turn off MySQL's syncs to disk
+        if: startsWith(matrix.shard, 'mysql')
+        env:
+          MYSQL_CONTAINER: ${{ job.services.mysql.id }}
+        run: docker exec "$MYSQL_CONTAINER" mysql -uroot -e "set global innodb_flush_log_at_trx_commit = 0, sync_binlog = 0"
       - run: engine/build.sh --prepare
       - name: The shard's cases
         id: shard
         env:
           SHARD: ${{ matrix.shard }}
+          SQLSERVER_PASSWORD: Rx-${{ github.run_id }}-pw
         run: |
-          # A case's database is its name's prefix (`mysql_`, `sqlite_`, Postgres's none), as its `dialect` file says.
-          cases='' n=0
-          for dir in oracle/cases/*/; do
-            name=${dir%/}
-            name=${name##*/}
-            case "$name" in mysql_*) dialect=mysql ;; sqlite_*) dialect=sqlite ;; *) dialect=postgres ;; esac
-            case "$SHARD" in
-              postgres | sqlite) [ "$dialect" != "$SHARD" ] || cases="$cases ${dir%/}" ;;
-              postgres-14) [ "$dialect" != postgres ] || cases="$cases ${dir%/}" ;;
-              mysql-8.0) [ "$dialect" != mysql ] || cases="$cases ${dir%/}" ;;
-              mysql-slow) [ "$name" != mysql_types ] || cases="$cases ${dir%/}" ;;
-              mysql-1 | mysql-2)
-                if [ "$dialect" = mysql ] && [ "$name" != mysql_types ]; then
-                  n=$((n + 1))
-                  [ $((n % 2)) -ne $((${SHARD#mysql-} % 2)) ] || cases="$cases ${dir%/}"
-                fi
-                ;;
-            esac
-          done
+          cases=$(.github/scripts/oracle-shard.sh "$SHARD" | tr '\n' ' ')
           case "$SHARD" in
             postgres*) servers="--url postgres://postgres@localhost:25432/postgres" ;;
             sqlite) servers='' ;;
+            sqlserver) servers="--sqlserver-url sqlserver://sa:$SQLSERVER_PASSWORD@127.0.0.1:14333/master?encrypt=true&trustServerCertificate=true" ;;
+            clickhouse) servers="--clickhouse-url http://default:reylo@127.0.0.1:28123" ;;
             *) servers="--mysql-url mysql://root@127.0.0.1:23306" ;;
           esac
           echo "cases=$cases" >> "$GITHUB_OUTPUT"
@@ -569,16 +759,60 @@ jobs:
       - if: always()
         run: sccache --show-stats
 
-  # Postgres 19: the oracle's Postgres cases and the loader's tests, on a server the other jobs, on 18, leave
-  # untested. PGDG packages Postgres 19 and not yet its pgvector and PostGIS, so those and the five JSON Schema
-  # validators are built here (.github/scripts/postgres-19-extensions.sh) and cached, keyed on the exact release
-  # and runner image. It runs when the oracle's Postgres shard does, and on every push to main and release.
+  # Postgres 19: the oracle's Postgres cases, in two halves, and Reylo Migrate's scenarios and diff corpus, with
+  # 19's pg_dump, on a server the other jobs, on 18, leave untested, each part on a runner of its own; the
+  # loader's tests on it are the job after this one, which alone waits for the binary. It runs on each push to
+  # main, each release and a dispatch that changes Postgres's engine or the migrations, never on a pull request.
   postgres-19:
-    needs: [scope, binary]
-    if: ${{ !github.event.repository.private && contains(needs.scope.outputs.shards, 'postgres') }}
-    name: Postgres 19, the oracle and the loader's tests
+    needs: scope
+    if: ${{ !github.event.repository.private && github.event_name != 'pull_request' && needs.scope.outputs.postgres19 == 'true' }}
+    name: Postgres 19 (${{ matrix.part }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [oracle-1, oracle-2, scenarios, diff]
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: sccache
+      CARGO_INCREMENTAL: "0"
+      REYLO_TEST_PG: postgres://postgres@127.0.0.1:25432/postgres
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: ./.github/actions/postgres-19
+      - run: engine/build.sh --prepare
+      - name: Run the oracle's Postgres cases, half of them
+        if: startsWith(matrix.part, 'oracle')
+        env:
+          SHARD: postgres-${{ matrix.part == 'oracle-1' && '1' || '2' }}
+        run: |
+          # shellcheck disable=SC2046
+          cargo run -q -p reylo-oracle -- --url postgres://postgres@localhost:25432/postgres --strict-coverage $(.github/scripts/oracle-shard.sh "$SHARD")
+      - name: Run Reylo Migrate's ${{ matrix.part }} on Postgres
+        if: matrix.part == 'scenarios' || matrix.part == 'diff'
+        env:
+          PART: ${{ matrix.part }}
+        # With 19's own pg_dump.
+        run: PGBIN="$PG_BIN" cargo test -p reylo-migrate --test "$PART"
+      - name: Print Postgres 19's logs
+        if: failure()
+        run: tail -n 200 "$RUNNER_TEMP/postgres.log"
+      - if: always()
+        run: sccache --show-stats
+
+  # The loader's tests on Postgres 19, none skipped, with MySQL 8.4 and ClickHouse 26.8 beside it and the
+  # second Postgres 19, over TLS, for the test of channel binding.
+  postgres-19-loader:
+    needs: [scope, binary]
+    if: ${{ !github.event.repository.private && github.event_name != 'pull_request' && needs.scope.outputs.postgres19 == 'true' }}
+    name: Postgres 19 (loader)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     services:
       mysql:
         image: mysql:8.4
@@ -591,97 +825,52 @@ jobs:
           --health-interval 2s
           --health-timeout 5s
           --health-retries 60
+      sqlserver:
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        env:
+          ACCEPT_EULA: "Y"
+          MSSQL_SA_PASSWORD: Rx-${{ github.run_id }}-pw
+        ports:
+          - 14333:1433
+        options: >-
+          --health-cmd "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P \"$MSSQL_SA_PASSWORD\" -Q 'select 1' -b -o /dev/null"
+          --health-interval 3s
+          --health-timeout 10s
+          --health-retries 60
+      clickhouse:
+        image: clickhouse/clickhouse-server:26.8
+        env:
+          CLICKHOUSE_PASSWORD: reylo
+          CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
+        ports:
+          - 28123:8123
+        options: >-
+          --health-cmd "clickhouse-client --password reylo --query 'SELECT 1'"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 60
+          --ulimit nofile=262144:262144
     env:
-      PG_BIN: /usr/lib/postgresql/19/bin
-      # Postgres 19, and the libraries the cached PostGIS links at run time, GEOS, PROJ and json-c, which the
-      # runner image doesn't have.
-      PG19_DEBS: postgresql-19 libgeos-c1t64 libproj25 libjson-c5
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
       REYLO_TEST_PG: postgres://postgres@127.0.0.1:25432/postgres
       REYLO_TEST_MYSQL: mysql://root@127.0.0.1:23306
+      REYLO_TEST_SQLSERVER: sqlserver://sa:Rx-${{ github.run_id }}-pw@127.0.0.1:14333/master?encrypt=true&trustServerCertificate=true
+      REYLO_TEST_CLICKHOUSE: http://default:reylo@127.0.0.1:28123
       REYLO_TEST_PG_TLS: postgres://postgres:reylo@127.0.0.1:25434/postgres
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: The key of the Postgres packages
-        id: debs
-        run: |
-          test -n "$ImageOS" && test -n "$ImageVersion"
-          echo "key=postgres-19-debs-$ImageOS-$ImageVersion-$(echo "$PG19_DEBS" | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        id: debs-cache
-        with:
-          path: ~/postgres-debs
-          key: ${{ steps.debs.outputs.key }}
-      - name: Download Postgres 19 and PostGIS's libraries
-        if: steps.debs-cache.outputs.cache-hit != 'true'
-        run: |
-          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
-          mkdir -p ~/postgres-debs/partial
-          # shellcheck disable=SC2086
-          sudo apt-get install -y --no-install-recommends --download-only -o Dir::Cache::archives="$HOME/postgres-debs" $PG19_DEBS
-          sudo rm -rf ~/postgres-debs/partial ~/postgres-debs/lock
-          sudo chown -R "$USER" ~/postgres-debs
-      - if: steps.debs-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/postgres-debs
-          key: ${{ steps.debs.outputs.key }}
-      - name: Install Postgres 19 and PostGIS's libraries
-        id: pg
-        run: |
-          sudo DEBIAN_FRONTEND=noninteractive dpkg -i ~/postgres-debs/*.deb
-          version=$("$PG_BIN/postgres" --version | awk '{print $3}')
-          test -n "$version"
-          echo "key=$ImageOS-pg$version" >> "$GITHUB_OUTPUT"
-      # The extensions are compiled against the server's headers, and saved as soon as they are built rather than
-      # only when the job passes; the headers and the libraries PostGIS links are installed only to build them.
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        id: extensions
-        with:
-          path: ~/postgres-19-extensions
-          key: postgres-19-extensions-${{ steps.pg.outputs.key }}-${{ hashFiles('.github/scripts/postgres-19-extensions.sh') }}
-      - name: Build pgvector, PostGIS and the JSON Schema validators
-        if: steps.extensions.outputs.cache-hit != 'true'
-        run: |
-          [ -f /etc/apt/sources.list.d/pgdg.sources ] || [ -f /etc/apt/sources.list.d/pgdg.list ] || sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
-          sudo apt-get install -y --no-install-recommends postgresql-server-dev-19 libgeos-dev libproj-dev libgmp-dev libjson-c-dev libxml2-dev libclang-dev pkg-config
-          sh .github/scripts/postgres-19-extensions.sh ~/postgres-19-extensions "$RUNNER_TEMP/extensions" "$PG_BIN/pg_config"
-      - if: steps.extensions.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/postgres-19-extensions
-          key: ${{ steps.extensions.outputs.cache-primary-key }}
-      # One server for the oracle and the loader's tests, and a second over TLS that asks for a password, as a
-      # hosted one does, for the test of channel binding, with a certificate made here, since it checks none.
-      - name: Install the extensions and start Postgres 19
-        run: |
-          sudo cp -R ~/postgres-19-extensions/. /
-          "$PG_BIN/initdb" -D "$RUNNER_TEMP/pg" -U postgres --auth=trust --no-sync -E UTF8 --locale=C
-          "$PG_BIN/pg_ctl" -D "$RUNNER_TEMP/pg" -o "-p 25432 -c listen_addresses=localhost -c unix_socket_directories=$RUNNER_TEMP" -l "$RUNNER_TEMP/postgres.log" -w start
-          openssl req -new -x509 -days 2 -nodes -subj /CN=localhost -keyout "$RUNNER_TEMP/tls.key" -out "$RUNNER_TEMP/tls.crt" 2> /dev/null
-          chmod 600 "$RUNNER_TEMP/tls.key"
-          echo reylo > "$RUNNER_TEMP/password"
-          "$PG_BIN/initdb" -D "$RUNNER_TEMP/pg-tls" -U postgres --auth-local=trust --auth-host=scram-sha-256 --pwfile="$RUNNER_TEMP/password" --no-sync -E UTF8 --locale=C
-          "$PG_BIN/pg_ctl" -D "$RUNNER_TEMP/pg-tls" -o "-p 25434 -c listen_addresses=127.0.0.1 -c unix_socket_directories=$RUNNER_TEMP -c ssl=on -c ssl_cert_file=$RUNNER_TEMP/tls.crt -c ssl_key_file=$RUNNER_TEMP/tls.key" -l "$RUNNER_TEMP/postgres-tls.log" -w start
-      - run: engine/build.sh --prepare
-      - name: Run the oracle's Postgres cases
-        run: |
-          cases=''
-          for dir in oracle/cases/*/; do
-            case "${dir%/}" in */mysql_* | */sqlite_*) ;; *) cases="$cases ${dir%/}" ;; esac
-          done
-          # shellcheck disable=SC2086
-          cargo run -q -p reylo-oracle -- --url postgres://postgres@localhost:25432/postgres --strict-coverage $cases
+      - uses: ./.github/actions/postgres-19
       - uses: nubjs/setup-nub@c7b970ec04655a2f0a111cd436cc182a3b660e7a # v0.6.0
         with:
           nub-version: "0.9.6"
           node-version: "24"
+          # Each job keeps its own cache, keyed on every lockfile in the repository, so the store it restores holds
+          # whatever it installs, with no list of its installs to keep current.
+          cache-key-prefix: ${{ github.job }}
+          cache-dependency-path: |
+            **/pnpm-lock.yaml
+            **/package-lock.json
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: reylo-test-linux-x64
@@ -690,6 +879,7 @@ jobs:
         run: |
           chmod +x "$RUNNER_TEMP/engine/reylo"
           echo "REYLO_ENGINE_PATH=$RUNNER_TEMP/engine/reylo" >> "$GITHUB_ENV"
+          echo "REYLO_MIGRATE_WASM=$RUNNER_TEMP/engine/reylo_migrate_wasm.wasm" >> "$GITHUB_ENV"
       - run: nub install --frozen-lockfile
       - run: nub install --frozen-lockfile
         working-directory: site
@@ -707,5 +897,3 @@ jobs:
       - name: Print Postgres 19's logs
         if: failure()
         run: tail -n 200 "$RUNNER_TEMP/postgres.log" "$RUNNER_TEMP/postgres-tls.log"
-      - if: always()
-        run: sccache --show-stats

@@ -52,7 +52,7 @@ datetime_concat.sql: at_most_one (a: varchar, b: varchar) -> { at: datetime }
 datetime_micro.sql: at_most_one (at: datetime) -> { at6: datetime }
 datetime_micro_decimal.sql: at_most_one () -> { at6: datetime }
 datetime_micro_double.sql: at_most_one () -> { at6: datetime }
-datetime_micro_number.sql: at_most_one (n: int32) -> { at6: datetime }
+datetime_micro_number.sql: many (n: int32) -> { at6: datetime }
 datetime_micro_scan.sql: at_most_one (at: datetime) -> { at6: datetime }
 datetime_now.sql: many () -> { at: datetime }
 datetime_number.sql: at_most_one () -> { at: datetime }
@@ -145,7 +145,7 @@ text_from_base64.sql: at_most_one (e: varchar) -> { id: int }
 text_hex_literal.sql: at_most_one () -> { id: int }
 text_literal.sql: at_most_one () -> { id: int }
 text_lower.sql: at_most_one (e: varchar) -> { id: int }
-text_md5.sql: many (e: varchar) -> { id: int }
+text_md5.sql: at_most_one (e: varchar) -> { id: int }
 text_nullable_key.sql: at_most_one (nick: varchar) -> { id: int }
 text_nullable_key_is_null.sql: many () -> { id: int }
 text_nullable_key_null_safe.sql: many (nick: varchar) -> { id: int }

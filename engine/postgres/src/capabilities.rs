@@ -9,9 +9,8 @@ use crate::cardinality::{names, relation_named};
 use crate::errors;
 use crate::host::Host;
 use syntax::postgres::protobuf::node::Node as NodeEnum;
+use syntax::postgres::protobuf::CmdType;
 use reylo_engine_core::api::{Analysis, Scope};
-use reylo_engine_core::dialect::Dialect;
-use reylo_engine_core::errors::has_word;
 use reylo_engine_core::host::Lazy;
 use reylo_engine_core::types::{Access, Capabilities};
 use serde_json::{json, Value};
@@ -77,8 +76,10 @@ macro_rules! harmless_function {
 /// column) and whether it is a foreign table.
 ///
 /// A write reaches the written relations, their partitions and inheritance children, a view's base
-/// relations, the tables a foreign key's action writes in turn where `$3`, and, where `$6`, the
-/// sequences a written relation's or one of its ancestors' defaults call or its identity columns own;
+/// relations, the tables a foreign key's action writes in turn where `$3`, and the sequences the
+/// defaults the statement may run call or their identity columns own: where `$6`, a written
+/// relation's or one of its ancestors', and where `$3`, those of a table whose foreign key's action
+/// sets its columns to their defaults (`ON DELETE SET DEFAULT`, `ON UPDATE SET DEFAULT`);
 /// it locks the rows a foreign key checks, in the table the key refers to and, where `$3`, in the
 /// tables that refer to it. A read reaches the read relations, their partitions and inheritance
 /// children, and through views and policies the relations they read, as
@@ -109,14 +110,17 @@ pub const TABLES_QUERY: &str = concat!(
     w(oid) AS (SELECT n.oid FROM named n WHERE n.written UNION SELECT e.child FROM edge e JOIN w ON e.parent OPERATOR(pg_catalog.=) w.oid WHERE e.written), \
     r(oid) AS (SELECT n.oid FROM named n UNION SELECT e.child FROM edge e JOIN r ON e.parent OPERATOR(pg_catalog.=) r.oid WHERE e.read), \
     up(oid) AS (SELECT w.oid FROM w UNION SELECT h.inhparent FROM pg_catalog.pg_inherits h JOIN up ON h.inhrelid OPERATOR(pg_catalog.=) up.oid), \
+    defaulted(oid) AS (SELECT up.oid FROM up WHERE $6::pg_catalog.bool \
+      UNION SELECT k.conrelid FROM pg_catalog.pg_constraint k JOIN w ON k.confrelid OPERATOR(pg_catalog.=) w.oid WHERE $3::pg_catalog.bool AND k.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" \
+        AND (k.confdeltype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" OR k.confupdtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\")), \
     reached(oid, access) AS ( \
       SELECT w.oid, 2 FROM w \
-      UNION ALL SELECT d.refobjid, 2 FROM pg_catalog.pg_attrdef ad JOIN up ON ad.adrelid OPERATOR(pg_catalog.=) up.oid \
+      UNION ALL SELECT d.refobjid, 2 FROM pg_catalog.pg_attrdef ad JOIN defaulted x ON ad.adrelid OPERATOR(pg_catalog.=) x.oid \
         JOIN pg_catalog.pg_depend d ON d.classid OPERATOR(pg_catalog.=) ", catalog!("pg_attrdef"), " AND d.objid OPERATOR(pg_catalog.=) ad.oid \
           AND d.refclassid OPERATOR(pg_catalog.=) ", catalog!("pg_class"), " \
-        WHERE $6::pg_catalog.bool AND EXISTS (SELECT 1 FROM pg_catalog.pg_class s WHERE s.oid OPERATOR(pg_catalog.=) d.refobjid AND s.relkind OPERATOR(pg_catalog.=) 'S'::pg_catalog.\"char\") \
-      UNION ALL SELECT d.objid, 2 FROM pg_catalog.pg_depend d JOIN up ON d.refobjid OPERATOR(pg_catalog.=) up.oid \
-        WHERE $6::pg_catalog.bool AND d.classid OPERATOR(pg_catalog.=) ", catalog!("pg_class"), " AND d.refclassid OPERATOR(pg_catalog.=) ", catalog!("pg_class"), " \
+        WHERE EXISTS (SELECT 1 FROM pg_catalog.pg_class s WHERE s.oid OPERATOR(pg_catalog.=) d.refobjid AND s.relkind OPERATOR(pg_catalog.=) 'S'::pg_catalog.\"char\") \
+      UNION ALL SELECT d.objid, 2 FROM pg_catalog.pg_depend d JOIN defaulted x ON d.refobjid OPERATOR(pg_catalog.=) x.oid \
+        WHERE d.classid OPERATOR(pg_catalog.=) ", catalog!("pg_class"), " AND d.refclassid OPERATOR(pg_catalog.=) ", catalog!("pg_class"), " \
           AND d.deptype OPERATOR(pg_catalog.=) ANY ('{a,i}'::pg_catalog.\"char\"[]) \
           AND EXISTS (SELECT 1 FROM pg_catalog.pg_class s WHERE s.oid OPERATOR(pg_catalog.=) d.objid AND s.relkind OPERATOR(pg_catalog.=) 'S'::pg_catalog.\"char\") \
       UNION ALL SELECT pg_catalog.to_regclass(x.name)::pg_catalog.oid, 2 FROM ",
@@ -163,12 +167,44 @@ pub const IMMUTABLE_QUERY: &str = concat!(
       WHERE o.oprname OPERATOR(pg_catalog.=) x.name AND o.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND NOT ", harmless_function!("p"), ")"
 );
 
-/// Every relation an extension owns, qualified by its schema: the tables its code may read, as
-/// PostGIS's functions read `spatial_ref_sys`, where a statement sets off code of an extension's.
+/// A join to `d`, the `pg_depend` row that says an extension made the object `$oid` of the catalog
+/// `$class`: `d.refobjid` is the extension.
+macro_rules! made_by_extension {
+    ($class:literal, $oid:literal) => {
+        concat!(
+            "JOIN pg_catalog.pg_depend d ON d.classid OPERATOR(pg_catalog.=) ", catalog!($class), " AND d.objid OPERATOR(pg_catalog.=) ", $oid, " \
+              AND d.refclassid OPERATOR(pg_catalog.=) ", catalog!("pg_extension"), " AND d.deptype OPERATOR(pg_catalog.=) 'e'::pg_catalog.\"char\""
+        )
+    };
+}
+
+/// `$1` and `$2` are `text[]` of what [`crate::errors::ERRORS_QUERY`] found the statement sets off
+/// that a user or an extension wrote, each `open` row's kind and name, and `$3` how many. Every
+/// relation an extension that wrote any of it owns, qualified by its schema: the tables its code may
+/// read, as PostGIS's functions read `spatial_ref_sys`. A type counts with its element and, for a
+/// domain, its base. Another extension's relations are none of the statement's, as
+/// `pg_stat_statements`'s views are none of a statement that calls pgvector's operators.
 pub const EXTENSION_TABLES_QUERY: &str = concat!(
-    "SELECT ", qualified!(), " \
+    "WITH RECURSIVE open(what, name) AS (SELECT ($1::pg_catalog.text[])[n], ($2::pg_catalog.text[])[n] FROM pg_catalog.generate_series(1, $3::pg_catalog.int4) AS n), \
+    types(oid) AS ( \
+      SELECT t.oid FROM pg_catalog.pg_type t JOIN open o ON o.what OPERATOR(pg_catalog.=) ANY ('{type,column type}'::pg_catalog.text[]) AND t.typname OPERATOR(pg_catalog.=) o.name \
+      UNION SELECT u.oid FROM types JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) types.oid, LATERAL (VALUES (t.typelem), (t.typbasetype)) AS u(oid) \
+        WHERE u.oid OPERATOR(pg_catalog.<>) '0'::pg_catalog.oid), \
+    made(ext) AS ( \
+      SELECT d.refobjid FROM open o JOIN pg_catalog.pg_depend d ON d.objid OPERATOR(pg_catalog.=) CASE WHEN o.what OPERATOR(pg_catalog.=) ANY ('{depends on,cast}'::pg_catalog.text[]) THEN o.name::pg_catalog.oid END \
+        AND d.classid OPERATOR(pg_catalog.=) ANY (ARRAY[", catalog!("pg_proc"), ", ", catalog!("pg_operator"), ", ", catalog!("pg_opclass"), ", ", catalog!("pg_opfamily"), ", ", catalog!("pg_cast"), "]) \
+        AND d.refclassid OPERATOR(pg_catalog.=) ", catalog!("pg_extension"), " AND d.deptype OPERATOR(pg_catalog.=) 'e'::pg_catalog.\"char\" \
+      UNION SELECT d.refobjid FROM open o JOIN pg_catalog.pg_proc p ON o.what OPERATOR(pg_catalog.=) 'function'::pg_catalog.text AND p.proname OPERATOR(pg_catalog.=) o.name ",
+    made_by_extension!("pg_proc", "p.oid"),
+    " UNION SELECT d.refobjid FROM open o JOIN pg_catalog.pg_operator p ON o.what OPERATOR(pg_catalog.=) 'operator'::pg_catalog.text AND p.oprname OPERATOR(pg_catalog.=) o.name ",
+    made_by_extension!("pg_operator", "p.oid"),
+    " UNION SELECT d.refobjid FROM types t ",
+    made_by_extension!("pg_type", "t.oid"),
+    ") \
+    SELECT ", qualified!(), " \
     FROM pg_catalog.pg_depend d JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) d.objid JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace \
     WHERE d.classid OPERATOR(pg_catalog.=) ", catalog!("pg_class"), " AND d.refclassid OPERATOR(pg_catalog.=) ", catalog!("pg_extension"), " \
+      AND d.refobjid OPERATOR(pg_catalog.=) ANY (SELECT made.ext FROM made) \
       AND d.deptype OPERATOR(pg_catalog.=) 'e'::pg_catalog.\"char\" AND c.relkind OPERATOR(pg_catalog.=) ANY ('{r,p,v,m,f}'::pg_catalog.\"char\"[])"
 );
 
@@ -318,21 +354,38 @@ fn tables_params(sql: &str, node: &NodeEnum, parsed: &analyze::Analysis) -> (Vec
     read.sort_unstable();
     read.dedup();
     let keys = !parsed.write_set.is_empty() && parsed.changes_keys;
-    // An insert, a MERGE's, or a column set to its DEFAULT, in the statement or one of its WITH queries.
-    let inserts = !parsed.write_set.is_empty() && has_word(sql, Dialect::Postgres, &["insert", "merge", "default"]);
+    let inserts = !parsed.write_set.is_empty() && runs_defaults(sql);
     (vec![json!(written), json!(read), json!(keys), json!(written.len()), json!(read.len()), json!(inserts), json!(sequences), json!(sequences.len())], named_sequences)
 }
 
-/// Asks [`TABLES_QUERY`] and [`EXTENSION_TABLES_QUERY`] in the statement's first round, beside its
-/// other needs, as [`crate::errors::prefetch`] asks the errors' query: asked only once the analysis
-/// is done, each would take a round of its own.
+/// Whether the statement may run a written relation's defaults itself: an INSERT, a MERGE's INSERT,
+/// or a column set to its DEFAULT (an UPDATE's or a MERGE's, alone or in a row), in the statement
+/// or one of its WITH queries, as its tree says, read whole; also where it does not parse.
+fn runs_defaults(sql: &str) -> bool {
+    let Ok(tree) = crate::stack::parse(sql) else { return true };
+    let Ok(tree) = serde_json::to_value(&tree.protobuf) else { return true };
+    fn walk(v: &Value) -> bool {
+        match v {
+            Value::Object(map) => {
+                let inserts = map.get("MergeWhenClause").and_then(|c| c.get("command_type")).and_then(Value::as_i64) == Some(CmdType::CmdInsert as i64);
+                inserts || map.contains_key("InsertStmt") || map.contains_key("SetToDefault") || map.values().any(walk)
+            }
+            Value::Array(items) => items.iter().any(walk),
+            _ => false,
+        }
+    }
+    walk(&tree)
+}
+
+/// Asks [`TABLES_QUERY`] in the statement's first round, beside its other needs, as
+/// [`crate::errors::prefetch`] asks the errors' query: asked only once the analysis is done, it
+/// would take a round of its own.
 pub fn prefetch(sql: &str, host: &Host) {
     let Ok(tree) = crate::stack::parse(sql) else { return };
     let [stmt] = tree.protobuf.stmts.as_slice() else { return };
     let Some(node @ (NodeEnum::SelectStmt(_) | NodeEnum::InsertStmt(_) | NodeEnum::UpdateStmt(_) | NodeEnum::DeleteStmt(_) | NodeEnum::MergeStmt(_))) = stmt.stmt.as_ref().and_then(|n| n.node.as_ref()) else { return };
     let Ok(parsed) = analyze::analyze(sql) else { return };
     let _ = host.query(TABLES_QUERY, tables_params(sql, node, &parsed).0, Scope::Statement);
-    let _ = host.query(EXTENSION_TABLES_QUERY, Vec::new(), Scope::Session);
 }
 
 /// What a statement that reads or writes rows reaches: its relations as the catalog expands them,
@@ -349,10 +402,9 @@ fn reached(sql: &str, node: &NodeEnum, host: &Host, capabilities: &mut Capabilit
     };
     let (params, named_sequences) = tables_params(sql, node, &parsed);
     let tables = host.query(TABLES_QUERY, params, Scope::Statement);
-    let extensions = host.query(EXTENSION_TABLES_QUERY, Vec::new(), Scope::Session);
     let opened = errors::catalog_rows(request, host);
-    let (tables, extensions, opened) = (tables?, extensions?, opened?);
-    let (Ok(tables), Ok(extensions), Some(opened)) = (tables, extensions, opened) else {
+    let (tables, opened) = (tables?, opened?);
+    let (Ok(tables), Some(opened)) = (tables, opened) else {
         unread(capabilities);
         return Some(());
     };
@@ -399,13 +451,6 @@ fn reached(sql: &str, node: &NodeEnum, host: &Host, capabilities: &mut Capabilit
     }
     // The code of a user's or an extension's the statement sets off, unless it cannot touch a table.
     let open: Vec<(&str, &str)> = opened.iter().filter(|row| row.first().and_then(Value::as_str) == Some("open")).filter_map(|row| Some((row.get(1)?.as_str()?, row.get(2).and_then(Value::as_str).unwrap_or("")))).collect();
-    // Code of a user's or an extension's that touches no table of the statement's may still read an
-    // extension's own, as PostGIS's output of a geometry reads `spatial_ref_sys`.
-    if !open.is_empty() {
-        for name in extensions.iter().filter_map(|row| row.first().and_then(Value::as_str)) {
-            capabilities.touch(name, Access::Read);
-        }
-    }
     if open.iter().any(|(what, _)| *what == "foreign table") {
         capabilities.external = true;
     }
@@ -416,18 +461,27 @@ fn reached(sql: &str, node: &NodeEnum, host: &Host, capabilities: &mut Capabilit
         found
     };
     let (depends, functions, casts, operators) = (asked("depends on"), asked("function"), asked("cast"), asked("operator"));
-    let touch_nothing = if depends.is_empty() && functions.is_empty() && casts.is_empty() && operators.is_empty() {
-        Vec::new()
+    // Code of an extension's that touches no table of the statement's may still read the extension's
+    // own, as PostGIS's output of a geometry reads `spatial_ref_sys`; asked in the same round.
+    let extensions = if open.is_empty() {
+        Some(Ok(Vec::new()))
+    } else {
+        host.query(EXTENSION_TABLES_QUERY, vec![json!(open.iter().map(|(what, _)| *what).collect::<Vec<_>>()), json!(open.iter().map(|(_, name)| *name).collect::<Vec<_>>()), json!(open.len())], Scope::Statement)
+    };
+    let immutable = if depends.is_empty() && functions.is_empty() && casts.is_empty() && operators.is_empty() {
+        Some(Ok(Vec::new()))
     } else {
         let params = vec![json!(depends), json!(functions), json!(casts), json!(operators), json!(depends.len()), json!(functions.len()), json!(casts.len()), json!(operators.len())];
-        match host.query(IMMUTABLE_QUERY, params, Scope::Statement)? {
-            Ok(rows) => rows,
-            Err(_) => {
-                unread(capabilities);
-                return Some(());
-            }
-        }
+        host.query(IMMUTABLE_QUERY, params, Scope::Statement)
     };
+    let (extensions, immutable) = (extensions?, immutable?);
+    let (Ok(extensions), Ok(touch_nothing)) = (extensions, immutable) else {
+        unread(capabilities);
+        return Some(());
+    };
+    for name in extensions.iter().filter_map(|row| row.first().and_then(Value::as_str)) {
+        capabilities.touch(name, Access::Read);
+    }
     let harmless = |what: &str, name: &str| touch_nothing.iter().any(|row| row.first().and_then(Value::as_str) == Some(what) && row.get(1).and_then(Value::as_str) == Some(name));
     // A type's input and output, which a column of a user's type calls, touch no table; neither
     // does a foreign table, whose effects `external` says.
@@ -590,4 +644,26 @@ fn locked(l: &syntax::postgres::protobuf::LockStmt, host: &Host, capabilities: &
 /// A relation's name as a statement qualifies it.
 fn qualified(rv: &syntax::postgres::protobuf::RangeVar) -> String {
     analyze::relation_name(&rv.schemaname, &rv.relname)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_write_runs_defaults_where_its_tree_inserts_or_sets_a_default_anywhere() {
+        for runs in [
+            "insert into t (a) values (1)",
+            "update t set a = default",
+            "update t set (a, b) = (default, 'x')",
+            "merge into t using s on t.id = s.id when matched then update set a = default",
+            "merge into t using s on t.id = s.id when not matched then insert (id) values (s.id)",
+            "with x as (insert into t (a) values (1) returning a) select a from x",
+        ] {
+            assert!(runs_defaults(runs), "{runs}");
+        }
+        for quiet in ["update t set a = 1 where \"default\" = 'insert'", "delete from t", "merge into t using s on t.id = s.id when matched then delete"] {
+            assert!(!runs_defaults(quiet), "{quiet}");
+        }
+    }
 }

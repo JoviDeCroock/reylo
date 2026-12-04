@@ -1,0 +1,6 @@
+delete_triggered.sql 180000
+merge_returning_star.sql 170000
+merge_source_join.sql 170000
+merge_with_source_by_source.sql 170000
+merge_with_source_matched.sql 170000
+update_old_new.sql 180000

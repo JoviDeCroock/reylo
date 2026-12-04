@@ -1,4 +1,4 @@
-import { Variant, VariantSwitch, VariantTabs } from 'docs-kit/components';
+import { Variant, VariantSwitch, VariantTabs } from 'darjeeling/components';
 import type { ReactNode } from 'react';
 import { DIALECTS } from '@/lib/dialects';
 import { LANGUAGES, type LanguageName } from '@/lib/languages';

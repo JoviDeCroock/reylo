@@ -32,6 +32,11 @@ impl Obj {
         }
     }
 
+    /// Every field set on the node, in the order it was first set.
+    pub fn fields(&self) -> Vec<(u16, V)> {
+        self.fields.borrow().clone()
+    }
+
     /// An integer, boolean, character or enum field.
     pub fn int(&self, field: u16) -> i64 {
         self.value(field).int()

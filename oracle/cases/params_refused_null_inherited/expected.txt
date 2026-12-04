@@ -1,0 +1,5 @@
+child_column_update.sql: none (x: int4) -> {  }
+inherited_update.sql: none (x: int4) -> {  }
+loose_partition_insert.sql: none (k: int4?, x: int4?) -> {  }
+loose_partition_update.sql: none (x: int4?) -> {  }
+strict_partition_insert.sql: none (k: int4?, x: int4) -> {  }

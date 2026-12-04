@@ -1,29 +1,31 @@
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import type { Route } from './+types/home';
+import type { Route } from 'darjeeling/route';
+import { structuredData } from 'darjeeling/site';
+import site from '@/docs.config';
 import { HomeLanding } from '@/components/home-landing';
+import { agentPromptFiles, readAgentPrompt } from '@/lib/agent-prompt';
 import { siteTitle, siteUrl } from '@/lib/layout.shared';
 import { movedAnchorsScript } from '@/lib/moved-anchors';
 import { ogAlt, ogSize } from '@/lib/og';
 import { source } from '@/lib/source';
 import { fetchStars } from '@/lib/stars';
-import { structuredData } from '@/lib/structured-data';
 
 /**
  * Reylo's homepage, at / (components/home-landing.tsx); the docs open at /docs. Run at build time,
  * when the page is rendered to a file: the intro's description, for the metadata; the hash of the
  * link preview's route, which its URL carries, so that a change to the card changes the URL and the
- * caches of X and Slack fetch the new card; and Reylo's star count, for the nav's GitHub pill, or none
- * when GitHub can't be reached.
+ * caches of X and Slack fetch the new card; Reylo's star count, for the nav's GitHub pill, or none
+ * when GitHub can't be reached; and the setup prompt the hero's "Copy agent prompt" copies.
  */
 export async function loader() {
   const description = source.getPage([])?.data.description ?? '';
   const og = createHash('sha256').update(await readFile('app/routes/opengraph-image.tsx')).digest('hex').slice(0, 16);
-  return { description, og, stars: await fetchStars() };
+  return { description, og, stars: await fetchStars(), agentPrompt: await readAgentPrompt(agentPromptFiles.reylo) };
 }
 
 /** The site's metadata: its title, the intro's description, and the link previews, whose image is app/routes/opengraph-image.tsx. */
-export function meta({ loaderData }: Route.MetaArgs): Route.MetaDescriptors {
+export function meta({ loaderData }: Route.MetaArgs<typeof loader>): Route.MetaDescriptors {
   if (!loaderData) return [];
   const { description } = loaderData;
   const image = `${siteUrl}/opengraph-image.png?${loaderData.og}`;
@@ -36,6 +38,7 @@ export function meta({ loaderData }: Route.MetaArgs): Route.MetaDescriptors {
     { name: 'robots', content: 'index, follow' },
     { name: 'googlebot', content: 'index, follow, max-image-preview:large, max-snippet:-1' },
     { tagName: 'link', rel: 'canonical', href: siteUrl },
+    { tagName: 'link', rel: 'alternate', type: 'text/markdown', href: `${siteUrl}/docs.md` },
     { property: 'og:title', content: siteTitle },
     { property: 'og:description', content: description },
     { property: 'og:url', content: siteUrl },
@@ -63,12 +66,12 @@ export function meta({ loaderData }: Route.MetaArgs): Route.MetaDescriptors {
  * The page, after two scripts: an old link to a section of the one-page docs, which lived here, finds
  * its page (lib/moved-anchors.ts), and the structured data describes the site and the project.
  */
-export default function Home({ loaderData }: Route.ComponentProps) {
+export default function Home({ loaderData }: Route.ComponentProps<typeof loader>) {
   return (
     <>
       <script dangerouslySetInnerHTML={{ __html: movedAnchorsScript }} />
-      <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: structuredData(loaderData.description) }} />
-      <HomeLanding stars={loaderData.stars} />
+      <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: structuredData(site, loaderData.description)! }} />
+      <HomeLanding stars={loaderData.stars} agentPrompt={loaderData.agentPrompt} />
     </>
   );
 }

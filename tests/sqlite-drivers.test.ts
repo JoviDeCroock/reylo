@@ -1,11 +1,14 @@
 import { test } from "node:test";
+import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { Session } from "../src/analyze.ts";
-import { placeRefusal, projectDrivers, SQLEAN_AGGREGATES, SQLEAN_FUNCTIONS, withoutSqlean } from "../src/sqlite-drivers.ts";
+import { driverPackages } from "../src/installed-drivers.ts";
+import { DRIVERS as CHECKED, placeRefusal, projectDrivers, SQLEAN_AGGREGATES, SQLEAN_FUNCTIONS, withoutSqlean } from "../src/sqlite-drivers.ts";
 import { DRIVERS } from "./helpers.ts";
 
 // The drivers are the labs' (lab/drivers), linked into each project as an install would put them.
@@ -58,12 +61,156 @@ test("a statement the app's SQLite refuses fails the type check at the call, wit
   assert.deepEqual((await analyze(root, env, "select id, iif(id > 1, 'big', 'small') as size from notes")).analysis.diagnostics, []);
 });
 
-test("drivers whose SQLite has the function prepare it, and a project that lists no driver is not checked", { skip }, async () => {
+test("drivers whose SQLite has the function prepare it", { skip }, async () => {
   for (const drivers of [["better-sqlite3", "sqlite3"], []]) {
     const { root, env } = project(drivers);
-    assert.deepEqual(projectDrivers(root), drivers);
+    assert.deepEqual(projectDrivers(root), drivers.length ? drivers : ["node:sqlite"]);
     for (const sql of [PRETTY, IIF]) assert.deepEqual((await analyze(root, env, sql)).analysis.diagnostics, [], `${drivers.join(", ") || "no driver"}: ${sql}`);
   }
+});
+
+// Reylo's SQLite has generate_series, carray, regexp and sqlean's functions, as libSQL and Turso
+// Cloud do; node:sqlite, sql.js and SQLite Wasm have none of them.
+const SERIES = "select value from generate_series(1, 3)";
+const LEFT = "select id, left(body, 3) as head from notes";
+
+test("an app that depends on no SQLite driver's package runs on node:sqlite, which is asked; one on Bun is not", { skip }, async () => {
+  const { root, env } = project([]);
+  const node = `node:sqlite runs SQLite ${process.versions.sqlite}, which refuses this statement:`;
+  assert.deepEqual((await analyze(root, env, SERIES)).analysis.diagnostics, [{ message: `${node} no such table: generate_series`, start: 0, length: 6, code: 6 }]);
+  assert.deepEqual((await analyze(root, env, LEFT)).analysis.diagnostics, [{ message: `${node} no such function: left`, start: LEFT.indexOf("left"), length: 4, code: 6 }]);
+  assert.deepEqual((await analyze(root, env, "select id, body regexp 'a' as m from notes")).analysis.diagnostics.map((d) => d.message), [`${node} no such function: regexp`]);
+  assert.deepEqual((await analyze(root, env, "select id from notes")).analysis.diagnostics, []);
+  // A wrapper is no driver: Drizzle over node:sqlite is still node:sqlite.
+  writeFileSync(join(root, "package.json"), JSON.stringify({ dependencies: { "drizzle-orm": "*" } }));
+  assert.deepEqual(projectDrivers(root), ["node:sqlite"]);
+  // Installing with Bun says nothing of where the app runs; Bun's types say it runs on Bun, whose drivers can't be asked.
+  writeFileSync(join(root, "package.json"), JSON.stringify({ packageManager: "bun@1.3.0" }));
+  assert.deepEqual(projectDrivers(root), ["node:sqlite"]);
+  writeFileSync(join(root, "package.json"), JSON.stringify({ devDependencies: { "@types/bun": "*" } }));
+  assert.deepEqual(projectDrivers(root), []);
+  assert.deepEqual((await analyze(root, env, SERIES)).analysis.diagnostics, []);
+  // A workspace's root runs none of its own.
+  writeFileSync(join(root, "package.json"), JSON.stringify({ workspaces: ["apps/*"] }));
+  assert.deepEqual(projectDrivers(root), []);
+  // A driver's package says the app runs on it, and not on node:sqlite: libSQL lets sqlean's functions through.
+  writeFileSync(join(root, "package.json"), JSON.stringify({ dependencies: { "@libsql/client": "*" } }));
+  link(root, "@libsql/client");
+  assert.deepEqual(projectDrivers(root), ["@libsql/client"]);
+  assert.deepEqual((await analyze(root, env, LEFT)).analysis.diagnostics, []);
+  // A driver installed under an alias is the package the alias names, opened from where the alias installs it.
+  writeFileSync(join(root, "package.json"), JSON.stringify({ dependencies: { edge: "npm:@libsql/client@0.18.0" } }));
+  symlinkSync(join(DRIVERS, "@libsql", "client"), join(root, "node_modules", "edge"));
+  assert.deepEqual(projectDrivers(root), ["@libsql/client"]);
+  assert.deepEqual((await analyze(root, env, LEFT)).analysis.diagnostics, []);
+  writeFileSync(join(root, "package.json"), JSON.stringify({ dependencies: { lite: "npm:sqlite3@6.0.1" } }));
+  symlinkSync(join(DRIVERS, "sqlite3"), join(root, "node_modules", "lite"));
+  assert.deepEqual(projectDrivers(root), ["sqlite3"]);
+  assert.match((await analyze(root, env, LEFT)).analysis.diagnostics[0]?.message ?? "", /^sqlite3 runs SQLite [\d.]+, which refuses this statement: no such function: left$/);
+});
+
+test("a session asks the drivers the package.json names now, after an edit of it", { skip }, async () => {
+  const { root, env } = project(["@libsql/client"]);
+  const session = await Session.open(root, env);
+  try {
+    const refusals = async () => {
+      const outcome = await session.analyze(LEFT);
+      assert.ok(outcome.ok, !outcome.ok ? outcome.message : "");
+      return outcome.analysis.diagnostics.map((d) => d.message.replace(/ runs SQLite [\d.]+,.*: /, ": "));
+    };
+    assert.deepEqual(await refusals(), []);
+    writeFileSync(join(root, "package.json"), JSON.stringify({ dependencies: {} }));
+    // Analyses at once all wait on the one refresh.
+    assert.deepEqual(await Promise.all([refusals(), refusals(), refusals()]), [["node:sqlite: left"], ["node:sqlite: left"], ["node:sqlite: left"]]);
+  } finally {
+    await session.close();
+  }
+});
+
+const wasm = skip || (["sql.js", "@sqlite.org/sqlite-wasm"].find((d) => !existsSync(join(DRIVERS, d))) && "lab/drivers has no sql.js or @sqlite.org/sqlite-wasm installed");
+
+test("sql.js and SQLite Wasm are asked on a database in memory that holds the file's schema, as it is now", { skip: wasm, timeout: 60_000 }, async () => {
+  for (const driver of ["sql.js", "@sqlite.org/sqlite-wasm"]) {
+    const { root, env } = project([driver]);
+    const version = (await analyze(root, env, LEFT)).analysis.diagnostics[0]?.message;
+    assert.match(version ?? "", new RegExp(`^${driver.replace(/[./]/g, "\\$&")} runs SQLite 3\\.\\d+\\.\\d+, which refuses this statement: no such function: left$`), driver);
+    assert.deepEqual((await analyze(root, env, SERIES)).analysis.diagnostics.map((d) => d.message.replace(/^.*: /, "")), ["generate_series"], driver);
+    // The schema the driver is asked against is the file's: a table it holds is read, and one added later too.
+    assert.deepEqual((await analyze(root, env, "select id, body from notes")).analysis.diagnostics, [], driver);
+    const db = new DatabaseSync(join(root, "app.db"));
+    db.exec("create table tags (id integer primary key, label text not null)");
+    db.close();
+    assert.deepEqual((await analyze(root, env, "select label from tags")).analysis.diagnostics, [], driver);
+  }
+});
+
+test("a package that carries a driver as its own dependency has that driver asked", { skip }, async () => {
+  const { root, env } = project([]);
+  // Prisma's adapter for better-sqlite3 depends on better-sqlite3, which the app need not list.
+  const adapter = join(root, "node_modules", "@prisma", "adapter-better-sqlite3");
+  mkdirSync(join(adapter, "node_modules"), { recursive: true });
+  writeFileSync(join(adapter, "package.json"), JSON.stringify({ name: "@prisma/adapter-better-sqlite3", version: "0.0.0", dependencies: { "better-sqlite3": "*" } }));
+  symlinkSync(join(DRIVERS, "better-sqlite3"), join(adapter, "node_modules", "better-sqlite3"));
+  writeFileSync(join(root, "package.json"), JSON.stringify({ dependencies: { "@prisma/adapter-better-sqlite3": "*" } }));
+  assert.deepEqual(projectDrivers(root), ["better-sqlite3"]);
+  assert.match((await analyze(root, env, LEFT)).analysis.diagnostics[0]?.message ?? "", /^better-sqlite3 runs SQLite 3\.\d+\.\d+, which refuses this statement: no such function: left$/);
+  // A package that keeps its own data in a driver says nothing of the app's: Keyv's SQLite store depends on better-sqlite3.
+  const store = join(root, "node_modules", "@keyv", "sqlite");
+  mkdirSync(join(store, "node_modules"), { recursive: true });
+  writeFileSync(join(store, "package.json"), JSON.stringify({ name: "@keyv/sqlite", version: "0.0.0", dependencies: { "better-sqlite3": "*" } }));
+  symlinkSync(join(DRIVERS, "better-sqlite3"), join(store, "node_modules", "better-sqlite3"));
+  writeFileSync(join(root, "package.json"), JSON.stringify({ dependencies: { "@keyv/sqlite": "*" } }));
+  assert.deepEqual(projectDrivers(root), ["node:sqlite"]);
+  // A package known to run the app's queries on a driver brings it, as Effect's libSQL client brings @libsql/client.
+  const client = join(root, "node_modules", "@effect", "sql-libsql");
+  mkdirSync(join(client, "node_modules", "@libsql"), { recursive: true });
+  writeFileSync(join(client, "package.json"), JSON.stringify({ name: "@effect/sql-libsql", version: "0.0.0", dependencies: { "@libsql/client": "*" } }));
+  symlinkSync(join(DRIVERS, "@libsql", "client"), join(client, "node_modules", "@libsql", "client"));
+  writeFileSync(join(root, "package.json"), JSON.stringify({ dependencies: { effect: "*", "@effect/sql-libsql": "*" } }));
+  assert.deepEqual(projectDrivers(root), ["@libsql/client"]);
+  assert.deepEqual((await analyze(root, env, LEFT)).analysis.diagnostics, []);
+  assert.match((await analyze(root, env, PRETTY)).analysis.diagnostics[0]?.message ?? "", /^@libsql\/client runs SQLite 3\.45\.1, which refuses this statement: no such function: json_pretty$/);
+});
+
+test("sql.js and SQLite Wasm make a table whose CHECK calls a function the app registers as written, and check the rest of the statement", { skip: wasm, timeout: 60_000 }, async () => {
+  for (const driver of ["sql.js", "@sqlite.org/sqlite-wasm"]) {
+    const { root, env } = project([driver]);
+    const db = new DatabaseSync(join(root, "app.db"));
+    db.function("shout", (s: unknown) => String(s).toUpperCase());
+    db.function("normalize", { deterministic: true }, (s: unknown) => String(s).toLowerCase());
+    db.exec("create table people (id integer primary key, name text unique check (shout(name) <> ''), initial text generated always as (substr(name, 1, 1)))");
+    db.exec("create table handles (name text, handle text generated always as (normalize(name)))");
+    db.close();
+    for (const sql of ["select name from people", "insert into people (name) values ('Ada') on conflict (name) do nothing", "insert into people values (1, 'Ada') on conflict (id) do update set name = excluded.name returning name"]) {
+      assert.deepEqual((await analyze(root, env, sql)).analysis.diagnostics, [], `${driver}: ${sql}`);
+    }
+    assert.match((await analyze(root, env, "select left(name, 1) as first from people")).analysis.diagnostics[0]?.message ?? "", /refuses this statement: no such function: left$/, driver);
+    // A generated column may call only a deterministic function, which SQLite Wasm lets an app register and sql.js does not, so sql.js refuses the table as the app's sql.js does.
+    const handles = (await analyze(root, env, "select handle from handles")).analysis.diagnostics.map((d) => d.message.replace(/ runs SQLite [\d.]+,/, ""));
+    assert.deepEqual(handles, driver === "sql.js" ? ["sql.js which refuses this statement: non-deterministic functions prohibited in generated columns"] : [], driver);
+  }
+});
+
+test("sql.js refuses a statement on a virtual table of a module it lacks as it refuses it, and reads D1's own table names", { skip: wasm, timeout: 60_000 }, async () => {
+  const { root, env } = project(["sql.js"]);
+  const db = new DatabaseSync(join(root, "app.db"));
+  db.exec("create table _cf_notes (body text)");
+  db.exec("create virtual table search using fts5 (body)");
+  db.close();
+  // A virtual table of a module sql.js lacks is refused as sql.js refuses it.
+  assert.match((await analyze(root, env, "select body from search where search match 'kiwi'")).analysis.diagnostics[0]?.message ?? "", /^sql\.js runs SQLite [\d.]+, which refuses this statement: no such module: fts5$/);
+  // Only D1 refuses its own `_cf_` tables.
+  assert.deepEqual((await analyze(root, env, "select body from _cf_notes")).analysis.diagnostics, []);
+});
+
+test("every SQLite driver the run time takes is one the type check asks, or says why it can't", () => {
+  const { packages, bun, runtime } = driverPackages("sqlite");
+  const named = new Set(CHECKED.flatMap((d) => d.from));
+  assert.deepEqual(packages.filter((p) => !named.has(p)), []);
+  const names = CHECKED.map((d) => d.name);
+  if (bun) assert.ok(names.includes("bun:sqlite"));
+  if (runtime) for (const name of ["node:sqlite", "wrangler"]) assert.ok(names.includes(name), name);
+  for (const d of CHECKED) assert.ok(typeof d.check === "function" || d.check.unchecked.length > 0, d.name);
 });
 
 test("an analysis read from reylo/.cache/ is checked on the drivers too", { skip }, async () => {
@@ -109,11 +256,14 @@ test("a refusal is placed at the call or the text it names, in UTF-8 bytes", () 
 // only when a statement compiles.
 const d1 = skip || (!existsSync(join(DRIVERS, "wrangler")) && "lab/drivers has no wrangler installed");
 
-function worker(root: string, d1Binding: boolean, durableObject: false | "sqlite" | "kv" | "exports" = false) {
+function worker(root: string, d1Binding: boolean, durableObject: false | "sqlite" | "kv" | "exports" = false, services = false) {
   const config = {
     name: "reylo-test",
     main: "worker.js",
     compatibility_date: "2026-10-01",
+    // Bindings to Workers that aren't running locally, listed before D1: wrangler's proxy calls the
+    // Worker on any read of such a binding's properties, and that call throws.
+    ...(services && { services: [{ binding: "OTHER", service: "reylo-test-other" }, { binding: "ENTRY", service: "reylo-test-other", entrypoint: "Admin" }] }),
     ...(d1Binding && { d1_databases: [{ binding: "DB", database_name: "reylo-test", database_id: "00000000-0000-0000-0000-000000000000" }] }),
     ...(durableObject && { durable_objects: { bindings: [{ name: "BOARD", class_name: "Board" }] } }),
     // The class declared by migrations, or by the declarative `exports` that replaces them.
@@ -149,11 +299,63 @@ test("a statement Cloudflare D1 refuses fails the type check at the call, with D
   }
 });
 
-test("a project whose wrangler config binds no D1 database is not asked, until its config binds one", { skip: d1, timeout: 120_000 }, async () => {
+test("D1 is found by its binding's name, beside service bindings to Workers that aren't running", { skip: d1, timeout: 120_000 }, async () => {
+  const { root, env } = project(["wrangler"]);
+  worker(root, true, false, true);
+  assert.match((await analyze(root, env, PRETTY)).analysis.diagnostics[0]?.message ?? "", /^Cloudflare D1, as wrangler \d+\.\d+\.\d+ runs it locally, refuses this statement: not authorized to use function: json_pretty$/);
+  // And so is a Durable Object's SQL storage, with no D1 database.
+  worker(root, false, "sqlite", true);
+  assert.match((await analyze(root, env, PRETTY)).analysis.diagnostics[0]?.message ?? "", /^A Durable Object's SQL storage, as wrangler \d+\.\d+\.\d+ runs it locally, refuses this statement: not authorized to use function: json_pretty$/);
+});
+
+// A wrangler of the test's own, whose D1 child ends at the start or under a statement. The check is
+// left out, and the process that asked goes on to its end rather than ending with its wait unsettled.
+test("a D1 child that ends before it is ready or under a statement leaves the check out, and the process that asked goes on", { timeout: 60_000 }, () => {
+  const ending = {
+    start: `throw new Error("workerd is missing");`,
+    statement: `const statement = { bind: () => statement, all: () => process.exit(1), run: async () => ({}) };
+export const unstable_readConfig = () => ({ d1_databases: [{ binding: "DB" }] });
+export const getPlatformProxy = async () => ({ env: { DB: { prepare: () => statement, batch: async () => [] } }, dispose: async () => {} });`,
+    // The first child is gone once it is ready, before the process that asked has seen it go: a
+    // statement sent then meets a closed channel. The next one answers.
+    ready: `import { existsSync, writeFileSync } from "node:fs";
+const first = !existsSync("started");
+writeFileSync("started", "");
+const statement = { bind: () => statement, all: async () => { throw new Error("no such function: f"); }, run: async () => ({}) };
+export const unstable_readConfig = () => ({ d1_databases: [{ binding: "DB" }] });
+export const getPlatformProxy = async () => (first && setTimeout(() => process.exit(1), 50), { env: { DB: { prepare: () => statement, batch: async () => [] } }, dispose: async () => {} });`,
+  };
+  for (const [when, source] of Object.entries(ending)) {
+    const root = mkdtempSync(join(tmpdir(), "reylo-d1-ends-"));
+    writeFileSync(join(root, "package.json"), JSON.stringify({ devDependencies: { wrangler: "*" } }));
+    writeFileSync(join(root, "wrangler.json"), "{}");
+    mkdirSync(join(root, "node_modules", "wrangler"), { recursive: true });
+    writeFileSync(join(root, "node_modules", "wrangler", "package.json"), JSON.stringify({ name: "wrangler", version: "0.0.0", type: "module", main: "index.js" }));
+    writeFileSync(join(root, "node_modules", "wrangler", "index.js"), source);
+    new DatabaseSync(join(root, "app.db")).close();
+    // A file rather than `--eval`, whose `--input-type` the D1 child would be forked with too.
+    writeFileSync(join(root, "check.mjs"), `const { openProjectDrivers } = await import(${JSON.stringify(new URL("../src/sqlite-drivers.ts", import.meta.url).href)});
+const check = async (wait) => {
+  const drivers = await openProjectDrivers(${JSON.stringify(root)}, ${JSON.stringify(join(root, "app.db"))});
+  for (const end = Date.now() + wait; Date.now() < end; );
+  return Promise.all(drivers.map((d) => d.refuses("select 1", 0)));
+};
+// A second connection, opened as soon as the first check is over, gets a child of its own.
+console.log(JSON.stringify([await check(1000), await check(0)]));`);
+    const run = spawnSync(process.execPath, [join(root, "check.mjs")], { encoding: "utf8", timeout: 50_000 });
+    assert.equal(run.status, 0, `${when}: ${run.stderr}`);
+    // A start that failed is not tried again for the same config.
+    const expected = { start: [[], []], statement: [[null], [null]], ready: [[null], ["no such function: f"]] }[when];
+    assert.deepEqual(JSON.parse(run.stdout), expected, when);
+  }
+});
+
+test("a project whose wrangler config binds no D1 database is not asked, and runs on node:sqlite, until its config binds one", { skip: d1, timeout: 120_000 }, async () => {
   const { root, env } = project(["wrangler"]);
   worker(root, false);
   assert.deepEqual((await analyze(root, env, PRETTY)).analysis.diagnostics, []);
   assert.deepEqual((await analyze(root, env, PRETTY)).analysis.diagnostics, []);
+  assert.match((await analyze(root, env, SERIES)).analysis.diagnostics[0]?.message ?? "", /^node:sqlite runs SQLite [\d.]+, which refuses this statement: no such table: generate_series$/);
   // The failed start is remembered only as long as the config it read.
   worker(root, true);
   assert.match((await analyze(root, env, PRETTY)).analysis.diagnostics[0]?.message ?? "", /refuses this statement: not authorized to use function: json_pretty$/);
@@ -228,6 +430,10 @@ test("libSQL's drivers let the sqlean functions Turso Cloud loads through, and a
 test("the check reads a call of a sqlean function as one of char, outside strings, quoted names and comments", () => {
   assert.equal(withoutSqlean("select uuid4(), 'uuid4()', \"uuid4\", Uuid4 (x) -- uuid4()\nfrom t", "uuid4"), "select char(), 'uuid4()', \"uuid4\", char (x) -- uuid4()\nfrom t");
   assert.equal(withoutSqlean("select value from stats_seq(1, 3)", "stats_seq"), "select value from generate_series(1, 3)");
+  // A name runs on past ASCII and over `$`, and a no-break space is a character of one.
+  assert.equal(withoutSqlean("select éuuid4(), uuid4$(), uuid4\u00a0() from t", "uuid4"), undefined);
+  // A vertical tab inside a run of whitespace is whitespace too.
+  assert.equal(withoutSqlean("select uuid4 \v() from t", "uuid4"), "select char \v() from t");
   assert.equal(withoutSqlean("select 'it''s uuid4()' /* uuid4() */ as uuid4", "uuid4"), undefined);
   // A quoted name that is called, and a comment before the parenthesis.
   assert.equal(withoutSqlean('select "uuid4"(), [uuid4] /* a */ (), "uuid4" from t', "uuid4"), 'select char(), char /* a */ (), "uuid4" from t');
@@ -240,11 +446,106 @@ test("the check reads a call of a sqlean function as one of char, outside string
 test("the sqlean functions the driver check lets through are the ones the engine knows", () => {
   const walker = readFileSync(new URL("../engine/sqlite/csrc/reylo_sqlite.c", import.meta.url), "utf8");
   const table = walker.slice(walker.indexOf("aTurso[] = {"), walker.indexOf("};", walker.indexOf("aTurso[] = {")));
-  const sqlean = [...table.slice(table.indexOf("/* sqlean's")).matchAll(/\{"([a-z0-9_]+)",/g)].map((m) => m[1]!);
+  const sqleans = table.slice(table.indexOf("/* sqlean's"));
+  const sqlean = [...sqleans.matchAll(/\{"([a-z0-9_]+)",/g)].map((m) => m[1]!);
   assert.ok(sqlean.length > 100, `${sqlean.length}`);
   assert.deepEqual(sqlean.filter((name) => !SQLEAN_FUNCTIONS.has(name)), []);
   // Each aggregate, with its argument count, but `median` and `percentile`, which the engine's own SQLite has.
-  const aggregates = [...table.slice(table.indexOf("/* sqlean's")).matchAll(/\{"([a-z0-9_]+)", (-?\d+), 'a'/g)].map((m) => [m[1]!, Number(m[2])] as const);
+  const aggregates = [...sqleans.matchAll(/\{"([a-z0-9_]+)", (-?\d+), 'a'/g)].map((m) => [m[1]!, Number(m[2])] as const);
   assert.deepEqual(new Map(aggregates), new Map([...SQLEAN_AGGREGATES].filter(([name]) => name !== "median" && name !== "percentile")));
   for (const vtab of ["generate_series", "stats_seq"]) assert.ok(SQLEAN_FUNCTIONS.has(vtab));
+});
+
+const turso = skip || (!existsSync(join(DRIVERS, "@tursodatabase", "database")) && "lab/drivers has no @tursodatabase/database installed");
+
+/** A project on a file Turso's own engine made, with a full-text index, and defaults that call its functions; each of `drivers` is listed, and installed unless `unlinked` names it. */
+async function tursoProject(drivers: string[], unlinked: string[] = []): Promise<{ root: string; env: Record<string, string> }> {
+  const root = mkdtempSync(join(tmpdir(), "reylo-turso-"));
+  writeFileSync(join(root, "package.json"), JSON.stringify({ dependencies: Object.fromEntries(drivers.map((d) => [d, "*"])) }));
+  for (const d of drivers) if (!unlinked.includes(d)) link(root, d);
+  const db = await tursoConnect(join(root, "app.db"));
+  await db.exec("create table docs (id integer primary key, title text, body text not null)");
+  await db.exec("create index docs_fts on docs using fts (title, body)");
+  await db.exec("create table users (id integer primary key, name text not null, public_id text not null unique default (uuid4_str()), stamp blob not null default (time_now()))");
+  await db.exec("insert into docs (title, body) values ('kiwi', 'apple pie'), (null, 'kiwi and banana')");
+  await db.exec("insert into users (name) values ('Ada')");
+  await db.close();
+  return { root, env: { DATABASE_URL: "file:./app.db" } };
+}
+
+type TursoDb = { exec(sql: string): Promise<void>; prepare(sql: string): { all(...params: unknown[]): Promise<Record<string, unknown>[]> }; close(): Promise<void> };
+async function tursoConnect(path: string): Promise<TursoDb> {
+  const { connect } = (await import(pathToFileURL(join(DRIVERS, "@tursodatabase", "database", "dist", "promise.js")).href)) as { connect(path: string, options?: object): Promise<TursoDb> };
+  return connect(path, { experimental: ["index_method"] });
+}
+
+// Each of Turso's functions the engine knows, over the rows of `docs` and `users`, with the
+// parameters it takes. Every value Turso's engine answers must be of the type the type check infers.
+const TURSO_CALLS: [string, Record<string, unknown>?][] = [
+  ["uuid4()"], ["uuid7()"], ["uuid4_str()"], ["uuid7_str()"], ["uuid7_str(:at)", { at: 1700000000 }], ["uuid7(:at)", { at: 1700000000 }], ["gen_random_uuid()"],
+  ["fts_match(title, body, :q)", { q: "kiwi" }], ["fts_score(title, body, :q)", { q: "kiwi" }], ["fts_highlight(title, body, '<b>', '</b>', :q)", { q: "kiwi" }], ["fts_highlight(title, '<b>', '</b>', 'kiwi')"], ["fts_highlight(body, title, '</b>', 'kiwi')"],
+  ["vector32_sparse(:v)", { v: "[1,0,2]" }], ["vector_concat(vector(:v), vector(:w))", { v: "[1,2]", w: "[3]" }], ["vector_slice(vector(:v), :from, 2)", { v: "[1,2,3]", from: 0 }],
+  ["vector_distance_dot(vector(:v), vector(:w))", { v: "[1,2]", w: "[3,4]" }], ["vector_distance_jaccard(vector(:v), vector(:w))", { v: "[1,2]", w: "[3,4]" }],
+  ["time_now()"], ["time_date(2024, 1, 2, 3, 4, 5)"], ["time_date(:year, 1, 1)", { year: 300000 }], ["body regexp :re", { re: "(" }], ["time_get(time_now(), :field)", { field: "second" }], ["time_get(time_now(), :field)", { field: "year" }], ["time_get(time_now(), 'second')"], ["time_get(time_now(), 'epoch')"], ["time_get(time_now(), 'year')"],
+  ...["year", "month", "day", "hour", "minute", "second", "nano", "weekday", "yearday", "isoyear", "isoweek"].map((f) => [`time_get_${f}(time_now())`] as [string]),
+  ["time_unix(:s)", { s: 1700000000 }], ["time_milli(1700000000000)"], ["time_micro(1)"], ["time_nano(1)"],
+  ...["unix", "milli", "micro", "nano"].map((u) => [`time_to_${u}(time_unix(1700000000))`] as [string]),
+  ...["after", "before", "compare", "equal", "sub"].map((f) => [`time_${f}(time_now(), time_unix(1700000000))`] as [string]),
+  ["time_add(time_now(), dur_h())"], ["time_add_date(time_now(), 1, 2, 3)"], ["time_since(time_unix(1700000000))"], ["time_until(time_unix(1700000000))"],
+  ["time_trunc(time_now(), 'day')"], ["time_round(time_now(), dur_h())"], ["time_parse(:text)", { text: "2024-01-02T03:04:05Z" }],
+  ...["iso", "datetime", "date", "time"].map((f) => [`time_fmt_${f}(time_now(), :offset)`, { offset: 3600 }] as [string, Record<string, unknown>]),
+  ...["ns", "us", "ms", "s", "m", "h"].map((u) => [`dur_${u}()`] as [string]),
+];
+
+/** The storage classes a value of a type of the descriptor may have, as SQLite's `typeof` names them. */
+const STORED: Record<string, string[]> = { integer: ["integer"], boolean: ["integer"], float: ["real"], text: ["text"], bytes: ["blob"], union: ["integer", "real"] };
+
+test("a file Turso's own engine made is read, full-text index and all, and its functions are typed as it answers them", { skip: turso, timeout: 60_000 }, async () => {
+  const { root, env } = await tursoProject(["@tursodatabase/database"]);
+  const session = await Session.open(root, env);
+  const db = await tursoConnect(join(root, "app.db"));
+  try {
+    const typed = async (sql: string) => {
+      const outcome = await session.analyze(sql);
+      assert.ok(outcome.ok, !outcome.ok ? outcome.message : "");
+      assert.deepEqual(outcome.analysis.diagnostics, [], sql);
+      return outcome.analysis;
+    };
+    await typed("select id, body from docs where id = :id");
+    // `match` prepares on a column the full-text index covers, and an insert runs the defaults.
+    await typed("select id from docs where body match :q");
+    await typed("insert into users (name) values (:name) returning id, public_id, stamp");
+    for (const [call, params = {}] of TURSO_CALLS) {
+      const column = (await typed(`select ${call} as v from docs`)).columns[0]!;
+      const stored = await db.prepare(`select typeof(${call}) as t from docs`).all(params);
+      for (const { t } of stored) {
+        const allowed = [...(STORED[column.type.kind] ?? [String(t)]), ...(column.nullable ? ["null"] : [])];
+        assert.ok(allowed.includes(String(t)), `${call}: typed ${column.type.kind}${column.nullable ? " or null" : ""}, Turso answers ${t}`);
+      }
+    }
+    // A highlight marks the match, in each text column, the query last.
+    assert.deepEqual((await db.prepare("select fts_highlight(title, body, '[', ']', :q) as h from docs order by id").all({ q: "kiwi" })).map((r) => r.h), ["[kiwi] apple pie", "[kiwi] and banana"]);
+    // `uuid4()` and `uuid7()` are bytes on Turso's own engine.
+    for (const call of ["uuid4()", "uuid7()"]) assert.equal((await typed(`select ${call} as v`)).columns[0]!.type.kind, "bytes");
+  } finally {
+    await db.close();
+    await session.close();
+  }
+  // Every function of Turso's the engine knows is held to Turso's answers above.
+  const walker = readFileSync(new URL("../engine/sqlite/csrc/reylo_sqlite.c", import.meta.url), "utf8");
+  const table = walker.slice(walker.indexOf("aTursoEngine[] = {"), walker.indexOf("};", walker.indexOf("aTursoEngine[] = {")));
+  const known = new Set([...table.matchAll(/\{"([a-z0-9_]+)",/g)].map((m) => m[1]!));
+  assert.ok(known.size > 40, `${known.size}`);
+  assert.deepEqual([...known].filter((name) => !TURSO_CALLS.some(([call]) => call.includes(`${name}(`))), []);
+});
+
+test("uuid4() follows the SQLite engines package.json names, installed or not", { skip: turso, timeout: 60_000 }, async () => {
+  const uuid = async (drivers: string[], unlinked: string[] = []) => {
+    const { root, env } = await tursoProject(drivers, unlinked);
+    return (await analyze(root, env, "select uuid4() as v")).analysis.columns[0]!.type.kind;
+  };
+  // Beside libSQL, whose SQLite can't even open this file, it's either's value.
+  assert.equal(await uuid(["@tursodatabase/database", "@libsql/client"]), "unknown");
+  assert.equal(await uuid(["@tursodatabase/database"], ["@tursodatabase/database"]), "bytes");
+  assert.equal(await uuid(["@libsql/client"], ["@libsql/client"]), "text");
 });

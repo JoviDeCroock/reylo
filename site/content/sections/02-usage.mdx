@@ -2,7 +2,7 @@
 title: "Usage"
 ---
 
-{/* Usage is basic usage only: the first example, then one h2 per member of an imported query (.sql, .run(), .runSync(), .try(), .with()). Anything else, such as tracing, goes in a section of its own or in the FAQ, never under Usage. */}
+{/* Usage is basic usage only: the first example, then one h2 per member of an imported query (.sql, .run(), .runSync(), .try(), .with(), .bind()). Anything else, such as tracing, goes in a section of its own or in the FAQ, never under Usage. */}
 
 ## Usage
 
@@ -17,7 +17,7 @@ const db = postgres(process.env.DATABASE_URL);
 const user = await getUser.run(db, { id: 1 });
 ```
 
-```sql tab="get_user.sql" dialect="all"
+```sql tab="get_user.sql" dialect="postgres,mysql,sqlite,sqlserver"
 select id, name, email from users where id = :id::int
 ```
 
@@ -33,7 +33,7 @@ import getUser from "./get_user.sql";
 getUser.sql; // "select id, name, email from users where id = $1::int"
 ```
 
-To get the file's contents as written, before Reylo compiles its [parameters](/inference#naming), use `.raw`. Its path in your project is `.source`, for your [logs and traces](/typescript#observability).
+To get the file's contents as written, before Reylo compiles its [parameters](/docs/inference#naming), use `.raw`. Its path in your project is `.source`, for your [logs and traces](/docs/typescript#observability).
 
 ### `.run()`
 
@@ -152,6 +152,21 @@ const db = knex({ client: "pg", connection: process.env.DATABASE_URL });
 const user = await getUser.run(db, { id: 1 });
 ```
 
+```ts twoslash tab="Effect" dialect="postgres"
+import { Effect, Redacted } from "effect";
+import { PgClient } from "@effect/sql-pg";
+import { effect } from "reylo/effect";
+import getUser from "./get_user.sql";
+
+const db = PgClient.layer({ url: Redacted.make(process.env.DATABASE_URL!) });
+
+const program = Effect.gen(function* () {
+  const user = yield* effect(getUser, { id: 1 });
+});
+
+await Effect.runPromise(program.pipe(Effect.provide(db)));
+```
+
 #### MySQL [#mysql-drivers]
 
 ```ts twoslash tab="mysql2" dialect="mysql" tab-group="mysql-driver"
@@ -208,6 +223,21 @@ import getUser from "./get_user.sql";
 const db = knex({ client: "mysql2", connection: process.env.DATABASE_URL });
 
 const user = await getUser.run(db, { id: 1 });
+```
+
+```ts twoslash tab="Effect" dialect="mysql"
+import { Effect, Redacted } from "effect";
+import { MysqlClient } from "@effect/sql-mysql2";
+import { effect } from "reylo/effect";
+import getUser from "./get_user.sql";
+
+const db = MysqlClient.layer({ url: Redacted.make(process.env.DATABASE_URL!) });
+
+const program = Effect.gen(function* () {
+  const user = yield* effect(getUser, { id: 1 });
+});
+
+await Effect.runPromise(program.pipe(Effect.provide(db)));
 ```
 
 #### SQLite [#sqlite-drivers]
@@ -338,6 +368,61 @@ const db = knex({ client: "better-sqlite3", connection: { filename: "app.db" } }
 
 const user = await getUser.run(db, { id: 1 });
 ```
+
+```ts twoslash tab="Effect" dialect="sqlite"
+import { Effect } from "effect";
+import { SqliteClient } from "@effect/sql-sqlite-node";
+import { effect } from "reylo/effect";
+import getUser from "./get_user.sql";
+
+const db = SqliteClient.layer({ filename: "app.db" });
+
+const program = Effect.gen(function* () {
+  const user = yield* effect(getUser, { id: 1 });
+});
+
+await Effect.runPromise(program.pipe(Effect.provide(db)));
+```
+
+#### ClickHouse [#clickhouse-drivers]
+
+```ts twoslash dialect="clickhouse"
+import { createClient } from "@clickhouse/client";
+import createUser from "./create_user.sql";
+import getUser from "./get_user.sql";
+
+const db = createClient({ url: process.env.CLICKHOUSE_URL });
+
+const user = await getUser.run(db, { id: 1 });
+
+// ClickHouse has no transactions: each query is its own
+await createUser.run(db, { id: 2, name: "Ada" });
+```
+
+The web client, `@clickhouse/client-web`, takes the same queries ([ClickHouse](/docs/clickhouse#client)).
+
+#### SQL Server [#sqlserver-drivers]
+
+```ts twoslash tab="mssql" dialect="sqlserver" tab-group="sqlserver-driver"
+// tedious's decimalAsString, until a release of tedious declares it (tediousjs/tedious#1839)
+declare module "mssql" { interface IOptions { decimalAsString?: boolean } }
+// ---cut---
+import sql from "mssql";
+import getUser from "./get_user.sql";
+
+const db = await new sql.ConnectionPool({
+  server: "localhost",
+  database: "app",
+  user: "reylo",
+  password: process.env.DB_PASSWORD,
+  // decimals as their exact text (SQL Server page)
+  options: { decimalAsString: true },
+}).connect();
+
+const user = await getUser.run(db, { id: 1 });
+```
+
+SQL Server support is in preview ([SQL Server](/docs/sqlserver#driver)).
 
 #### Transactions
 
@@ -511,6 +596,29 @@ await db.transaction(async (trx) => {
 });
 ```
 
+```ts twoslash tab="Effect" dialect="postgres"
+import { Effect, Redacted } from "effect";
+import { PgClient } from "@effect/sql-pg";
+import { SqlClient } from "effect/sql";
+import { effect } from "reylo/effect";
+import createUser from "./create_user.sql";
+
+const db = PgClient.layer({ url: Redacted.make(process.env.DATABASE_URL!) });
+
+// two inserts in one transaction: both land, or neither
+const program = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql.withTransaction(
+    Effect.gen(function* () {
+      yield* effect(createUser, { name: "Ada" });
+      yield* effect(createUser, { name: "Grace" });
+    }),
+  );
+});
+
+await Effect.runPromise(program.pipe(Effect.provide(db)));
+```
+
 **MySQL**
 
 ```ts twoslash tab="mysql2" dialect="mysql" tab-group="mysql-driver"
@@ -607,6 +715,29 @@ await db.transaction(async (trx) => {
   await createUser.run(trx, { name: "Ada" });
   await createUser.run(trx, { name: "Grace" });
 });
+```
+
+```ts twoslash tab="Effect" dialect="mysql"
+import { Effect, Redacted } from "effect";
+import { MysqlClient } from "@effect/sql-mysql2";
+import { SqlClient } from "effect/sql";
+import { effect } from "reylo/effect";
+import createUser from "./create_user.sql";
+
+const db = MysqlClient.layer({ url: Redacted.make(process.env.DATABASE_URL!) });
+
+// two inserts in one transaction: both land, or neither
+const program = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql.withTransaction(
+    Effect.gen(function* () {
+      yield* effect(createUser, { name: "Ada" });
+      yield* effect(createUser, { name: "Grace" });
+    }),
+  );
+});
+
+await Effect.runPromise(program.pipe(Effect.provide(db)));
 ```
 
 **SQLite**
@@ -798,6 +929,83 @@ await db.transaction(async (trx) => {
 });
 ```
 
+```ts twoslash tab="Effect" dialect="sqlite"
+import { Effect } from "effect";
+import { SqliteClient } from "@effect/sql-sqlite-node";
+import { SqlClient } from "effect/sql";
+import { effect } from "reylo/effect";
+import createUser from "./create_user.sql";
+
+const db = SqliteClient.layer({ filename: "app.db" });
+
+// two inserts in one transaction: both land, or neither
+const program = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql.withTransaction(
+    Effect.gen(function* () {
+      yield* effect(createUser, { name: "Ada" });
+      yield* effect(createUser, { name: "Grace" });
+    }),
+  );
+});
+
+await Effect.runPromise(program.pipe(Effect.provide(db)));
+```
+
+**SQL Server**
+
+```ts twoslash tab="mssql" dialect="sqlserver" tab-group="sqlserver-driver"
+// tedious's decimalAsString, until a release of tedious declares it (tediousjs/tedious#1839)
+declare module "mssql" { interface IOptions { decimalAsString?: boolean } }
+// ---cut---
+import sql from "mssql";
+import createUser from "./create_user.sql";
+
+const db = await new sql.ConnectionPool({
+  server: "localhost",
+  database: "app",
+  user: "reylo",
+  password: process.env.DB_PASSWORD,
+  // decimals as their exact text (SQL Server page)
+  options: { decimalAsString: true },
+}).connect();
+
+// two inserts in one transaction: both land, or neither
+const tx = new sql.Transaction(db);
+await tx.begin();
+try {
+  await createUser.run(tx, { name: "Ada", email: "ada@example.com" });
+  await createUser.run(tx, { name: "Grace", email: "grace@example.com" });
+} catch (error) {
+  // SQL Server may have rolled it back already
+  await tx.rollback().catch(() => {});
+  throw error;
+}
+await tx.commit();
+```
+
+#### Cancellation
+
+Pass `{ signal }` as the third argument to `.run()` or `.try()` to cancel a query or set a timeout:
+
+```ts twoslash dialect="postgres"
+import getUser from "./get_user.sql";
+import listPosts from "./list_posts.sql";
+
+const controller = new AbortController();
+const user = await getUser.run(db, { id: 1 }, { signal: controller.signal });
+
+// a query with no parameters takes {} (or undefined) before the options
+const posts = await listPosts.run(db, {}, { signal: AbortSignal.timeout(5000) });
+```
+
+How cancellation behaves:
+
+- If the signal is already aborted, `.run()` rejects with `signal.reason` without contacting the database.
+- Mid-statement cancellation depends on your driver. See the driver notes for [Postgres](/docs/postgres#drivers), [MySQL](/docs/mysql#drivers), [SQLite](/docs/sqlite#drivers), [ClickHouse](/docs/clickhouse#client) and [SQL Server](/docs/sqlserver#driver).
+- A cancelled call rejects with `signal.reason` and removes its listener, so one signal can serve many calls. Inside a transaction, a cancelled query fails the transaction like any error.
+- You can't pass a signal to `.runSync()`, `.trySync()` or `.with()`. Passing a bare `AbortSignal`, an unknown option or `signal` inside the parameters object rejects with a `TypeError`.
+
 ### `.runSync()`
 
 For databases that support synchronous operations, you can use `.runSync()`.
@@ -836,7 +1044,7 @@ const result = await createUser.try(db, {
   name: "Ada",
   email: "ada@example.com",
 });
-if (result.error?.condition === "unique_violation") {
+if (result.error?.code === "23505") {
   result.error.constraint;
   //           ^?
 }
@@ -849,7 +1057,7 @@ const result = await createUser.try(db, {
   name: "Ada",
   email: "ada@example.com",
 });
-if (result.error?.code === "ER_DUP_ENTRY") {
+if (result.error?.errno === 1062) {
   result.error.key;
   //           ^?
 }
@@ -868,23 +1076,82 @@ if (result.error?.code === "SQLITE_CONSTRAINT_UNIQUE") {
 }
 ```
 
-```sql tab="create_user.sql" dialect="all"
+```ts twoslash tab="main.ts (ClickHouse)" dialect="clickhouse"
+import createUser from "./create_user.sql";
+
+const result = await createUser.try(db, {
+  id: 1,
+  name: "Ada",
+});
+// the table has too many parts to merge: wait, then insert again
+if (result.error?.number === 252) {
+  result.error.message;
+  //           ^?
+}
+```
+
+```ts twoslash tab="main.ts (SQL Server)" dialect="sqlserver"
+import createUser from "./create_user.sql";
+
+const result = await createUser.try(db, {
+  name: "Ada",
+  email: "ada@example.com",
+});
+if (result.error?.number === 2627) {
+  result.error.constraint;
+  //           ^?
+}
+```
+
+```sql tab="create_user.sql (Postgres)" file="create_user.sql" dialect="postgres"
 insert into users (name, email) values (:name, :email)
 ```
 
-The error codes and types are specific to your database dialect, so TypeScript catches a misspelled code:
+```sql tab="create_user.sql (MySQL)" file="create_user.sql" dialect="mysql"
+insert into users (name, email) values (:name, :email)
+```
+
+```sql tab="create_user.sql (SQLite)" file="create_user.sql" dialect="sqlite"
+insert into users (name, email) values (:name, :email)
+```
+
+```sql tab="create_user.sql (ClickHouse)" file="create_user.sql" dialect="clickhouse"
+INSERT INTO users (id, name, email)
+VALUES ({id:UInt32}, {name:String}, {email:Nullable(String)})
+```
+
+```sql tab="create_user.sql (SQL Server)" file="create_user.sql" dialect="sqlserver"
+insert into users (name, email) values (@name, @email)
+```
+
+Each error carries the code its database sent, and the fields its database names:
 
 | Database | Its code | What else it names |
 | --- | --- | --- |
-| Postgres | `code`, the SQLSTATE, and `condition`, its name | `constraint`, `table`, `column`, `schema`, `detail`, `hint`, `position` |
-| MySQL | `code`, the error's name, `errno` and `sqlState` | `key`, `constraint`, `table`, `column` |
+| Postgres | `code`, the SQLSTATE | `constraint`, `table`, `column`, `schema`, `detail`, `hint`, `position` |
+| MySQL | `errno`, the error's number, and `sqlState` | `key`, `constraint`, `table`, `column` |
 | SQLite | `code`, the result code's name, and `errcode` | `table`, `columns`, `constraint` |
+| ClickHouse | `number`, the error's number | |
+| SQL Server | `number`, the error's number | `constraint`, `table`, `column` |
+
+To name an error, as in a log, import its database's list of names:
+
+```ts twoslash dialect="postgres"
+import { postgresErrors } from "reylo";
+import createUser from "./create_user.sql";
+
+const result = await createUser.try(db, { name: "Ada", email: "ada@example.com" });
+if (result.error) console.error(postgresErrors[result.error.code]); // "unique_violation"
+```
+
+The lists are `postgresErrors`, `mysqlErrors`, and `clickhouseErrors`. A bundle holds a list only where the app imports it.
 
 Reylo also narrows each error to the names it can carry. A unique violation names one of the unique keys of the tables the query writes. A trigger or function of your own turns this off. Your database's page lists what it narrows.
 
 - Each driver's error is read into the same fields, and the driver's own error is the `cause`. Any other error, such as a refused connection, still throws.
+- A cancelled query rejects with `signal.reason` instead of returning `{ error }`, even when the database reports a cancel error. Any other database error from the query still comes back as `{ error }`.
 - The file exports the error's type as `QueryError`. On a synchronous SQLite driver, `.trySync()` returns the result itself.
-- On Postgres, any error aborts its transaction, even one `.try()` returned. Every later statement in it fails, and the transaction rolls back. MySQL and SQLite keep it open after most errors. On Postgres, [a savepoint](/postgres#database-errors) lets a transaction carry on after one.
+- On Postgres, any error aborts its transaction, even one `.try()` returned. Every later statement in it fails, and the transaction rolls back. MySQL, SQLite, and SQL Server keep it open after most errors. On Postgres, [a savepoint](/docs/postgres#database-errors) lets a transaction carry on after one.
 
 ### `.readOnly`
 
@@ -897,7 +1164,7 @@ getUser.readOnly;
 //      ^?
 ```
 
-A write is `false`. So is a query that locks rows or may call a volatile function, even through a view, a policy or an operator. A function of your own counts by the volatility it declares.
+A write is `false`. So is a query that locks rows or calls a volatile function, including through a view or policy. A function of your own counts by the volatility it declares.
 
 ### `.with()`
 
@@ -909,3 +1176,15 @@ import getUser from "./get_user.sql";
 const get = getUser.with(db);
 const user = await get({ id: 1 });
 ```
+
+### `.bind()`
+
+To bind parameters without running the query, call `.bind()`:
+
+```ts twoslash
+import getUser from "./get_user.sql";
+
+const bound = getUser.bind({ id: 1 });
+```
+
+Parameters are type-checked in `.bind()`. Pass bound queries to [`batch()`](/docs/d1#batches) to run them atomically on Cloudflare D1.

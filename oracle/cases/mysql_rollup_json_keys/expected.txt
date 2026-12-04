@@ -1,0 +1,3 @@
+coalesce.sql: many () -> { o: json?, n: bigint }
+subquery.sql: one () -> { o: json { k: { t: varchar(≤20)? }? }? }
+window_key.sql: many () -> { w: json ({ t: varchar(≤20)? }?)[] }

@@ -32,12 +32,19 @@ jobs:
         with:
           nub-version: "0.9.6"
           node-version: "24"
+          # Each job keeps its own cache, keyed on every lockfile in the repository, so the store it restores holds
+          # whatever it installs, with no list of its installs to keep current.
+          cache-key-prefix: ${{ github.job }}
+          cache-dependency-path: |
+            **/pnpm-lock.yaml
+            **/package-lock.json
       # The binary, built here as the release builds it (release.yml), which every test that analyzes
       # a statement starts.
       - name: Build the reylo binary
         run: |
           .github/scripts/build-binary.sh win32-x64 "$RUNNER_TEMP/engines"
           echo "REYLO_ENGINE_PATH=$RUNNER_TEMP/engines/engine-win32-x64/reylo.exe" >> "$GITHUB_ENV"
+          echo "REYLO_MIGRATE_WASM=$RUNNER_TEMP/engines/engine-win32-x64/reylo_migrate_wasm.wasm" >> "$GITHUB_ENV"
       - run: nub install --frozen-lockfile
       - run: nub install --frozen-lockfile
         working-directory: site
@@ -102,9 +109,11 @@ jobs:
           REYLO_TEST_MYSQL: mysql://root@127.0.0.1:23306
         run: |
           nub run test 2>&1 | tee "$RUNNER_TEMP/test.log"
-          # A test skipped here says why Windows cannot run it. A skip for any other reason, such
-          # as a server no variable names, fails the job, as every skip does on Linux.
-          unexplained=$(grep -E 'ms\) # ' "$RUNNER_TEMP/test.log" | grep -v -E '# .*(POSIX shell|Windows|a stand-in engine is a shell script|the test server has no vector|REYLO_TEST_PG_TLS names no server)' || true)
+          # A test skipped here says why Windows cannot run it, or needs what this runner lacks:
+          # pgvector in its Postgres, the Postgres of the channel binding test, a ClickHouse
+          # server, since ClickHouse has no build for Windows, and a SQL Server, whose image runs
+          # on Linux alone. A skip for any other reason fails the job, as every skip does on Linux.
+          unexplained=$(grep -E 'ms\) # ' "$RUNNER_TEMP/test.log" | grep -v -E '# .*(POSIX shell|Windows|a stand-in engine is a shell script|the test server has no vector|REYLO_TEST_PG_TLS names no server|REYLO_TEST_CLICKHOUSE names no server|REYLO_TEST_SQLSERVER names no server)' || true)
           if [ -n "$unexplained" ]; then echo "::error::a test was skipped for a reason Windows does not explain"; echo "$unexplained"; exit 1; fi
       # dist/reylo and dist/engine-win32-x64, around the binary the tests ran.
       - run: nub scripts/build.ts --binary "$REYLO_ENGINE_PATH"

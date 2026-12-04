@@ -19,6 +19,17 @@ function tree(files: Record<string, string>): string {
   return root;
 }
 
+test("the type check's URL is DATABASE_URL or direct_url as written, whatever PG variables the environment or the env files set", async () => {
+  const e = await engine("postgres");
+  // Each driver reads its own set of libpq's variables its own way, so Reylo reads none: a part the URL leaves out stays out.
+  const dir = tree({ "package.json": "{}", ".env": "DATABASE_URL=postgres://app@db.internal/\nPGDATABASE=shop\nPGPASSWORD=s3cret\n" });
+  const project = resolveProject(e, dir, { PGHOST: "elsewhere", PGUSER: "ci" });
+  assert.deepEqual([project.url, project.urlSource], ["postgres://app@db.internal/", "DATABASE_URL in .env"]);
+  // A project that builds its URL from them says so, where anyone can read it.
+  writeFileSync(join(dir, ".reylo.yaml"), "direct_url: postgres://app:${PGPASSWORD}@db.internal/${PGDATABASE}\n");
+  assert.equal(resolveProject(e, dir, {}).url, "postgres://app:s3cret@db.internal/shop");
+});
+
 test("an env file reads as dotenv reads it, and as the binary reads it", () => {
   // The binary's reader is held to the same cases (engine/native/src/project.rs).
   const cases: { case: string; env: string; vars: Record<string, string> }[] = JSON.parse(readFileSync(new URL("../engine/native/src/env-file-cases.json", import.meta.url), "utf8"));
@@ -30,8 +41,8 @@ test("an env file reads as dotenv reads it, and as the binary reads it", () => {
   assert.deepEqual({ ...readEnvFile(join(root, "bytes.env")) }, { A: "caf�", B: "2" });
 });
 
-// A project file's command runs in the system's shell, cmd.exe on Windows, and these tests write theirs for a POSIX shell.
-const posixShell = process.platform === "win32" && "its command is written for a POSIX shell, and Windows runs it in cmd.exe";
+// A project file's command runs in sh, and on Windows in Reylo's own shell, which has no printf, which these tests' commands use.
+const posixShell = process.platform === "win32" && "its command uses printf, which Reylo's shell on Windows doesn't have";
 
 test("without a project file, DATABASE_URL comes from the environment, then .env.local, then .env", async () => {
   const e = await engine("postgres");
@@ -53,6 +64,21 @@ test("without a project file, DATABASE_URL comes from the environment, then .env
   // The sqlcommenter comment is on unless the project file turns it off.
   assert.equal(local.sqlcommenter, true);
   assert.equal(resolveProject(e, tree({ "package.json": "{}", ".reylo.yaml": "direct_url: file:./x.db\nsqlcommenter: false\n" }), {}).sqlcommenter, false);
+  // `migrate.strict_checks` is accepted by the project file parser.
+  assert.equal(resolveProject(e, tree({ "package.json": "{}", ".reylo.yaml": "direct_url: file:./x.db\nmigrate:\n  strict_checks: false\n" }), {}).error, undefined);
+});
+
+test("inside a dry run's command, the analyses read its shadow, over direct_url and DATABASE_URL", async () => {
+  const e = await engine("postgres");
+  const root = tree({ "package.json": "{}", ".reylo.yaml": "direct_url: postgres://u:$(exit 3)@prod/app\n", ".env": "DATABASE_URL=postgres://prod/app\n" });
+  const shadow = "postgres://u@prod/reylo_shadow_0123456789";
+  const inside = resolveProject(e, root, { REYLO_ANALYSIS_URL: shadow });
+  // The command in direct_url never runs: it would fail the project.
+  assert.deepEqual([inside.url, inside.urlSource, inside.error, inside.refreshUrl], [shadow, "the shadow database of reylo migrate deploy --dry-run", undefined, undefined]);
+  // A URL the caller names wins, as everywhere.
+  assert.equal(resolveProject(e, root, { REYLO_ANALYSIS_URL: shadow }, { urlGiven: true }).url, undefined);
+  // Empty is unset.
+  assert.match(resolveProject(e, root, { REYLO_ANALYSIS_URL: "" }).error ?? "", /runs `exit 3`/);
 });
 
 test("the project file sits beside package.json, and its direct_url, env files and allow_ flags apply", async () => {

@@ -5,7 +5,7 @@ cross_join.sql: many (id: int64) -> { id: INTEGER }
 distinct.sql: at_most_one (a: int64) -> { author_id: INTEGER(int64 | float(11,52) | text(UTF-8, ill-formed) | bytes) }
 distinct_expression.sql: many (a: int64) -> { author_id: INTEGER(int64 | float(11,52) | text(UTF-8, ill-formed) | bytes), t: text(UTF-8, ill-formed) }
 except_left_keys.sql: at_most_one (id: int64) -> { id: INTEGER, title: TEXT(text(UTF-8, ill-formed) | bytes) }
-expression.sql: many (id: int64) -> { id: int64, title: TEXT(text(UTF-8, ill-formed) | bytes) }
+expression.sql: many (id: int64) -> { id: INTEGER(int64 | float(11,52) | text(UTF-8, ill-formed) | bytes), title: TEXT(text(UTF-8, ill-formed) | bytes) }
 filtered_inside.sql: at_most_one (a: int64, id: int64) -> { id: INTEGER, title: TEXT(text(UTF-8, ill-formed) | bytes) }
 group_by.sql: at_most_one (a: int64) -> { author_id: INTEGER(int64 | float(11,52) | text(UTF-8, ill-formed) | bytes), n: int64 }
 group_by_ordinal.sql: at_most_one (a: int64) -> { author_id: INTEGER(int64 | float(11,52) | text(UTF-8, ill-formed) | bytes), n: int64 }

@@ -10,7 +10,8 @@
 //   database, once per database and text (a WeakMap keyed by the database), and sets that
 //   statement's own integer mode, whatever the database's, and no other statement of the app's
 //   changes. node:sqlite's statement, and better-sqlite3's and bun:sqlite's where a column has no
-//   type the module knows or is a BIGINT's (`int8`, a BigInt), read every INTEGER as a BigInt: an
+//   type the module knows, is a BIGINT's (`int8`, a BigInt) or may be an INTEGER or a REAL
+//   (`int|float`, a number SQLite computes as either), read every INTEGER as a BigInt: an
 //   INTEGER's is then a number, or an error naming its column past 2^53. Where every column is
 //   typed and none is a BIGINT's, better-sqlite3's and bun:sqlite's read numbers (a BigInt per
 //   integer cost +70% on 10,000 rows when `exactInteger` compared BigInts, and +17 to 20% since it
@@ -33,13 +34,13 @@
 // - sqlite3 and the sqlite wrapper, libSQL, D1 and Bun.SQL's SQLite: the rows the driver gives,
 //   normalized. sqlite3 and sqlite are not cached: a statement left open makes the app's close()
 //   fail with SQLITE_BUSY. An INTEGER the driver already rounded (sqlite3, sqlite, D1, Bun.SQL
-//   without safeIntegers) is refused in an INTEGER or BIGINT column, where a number past 2^53 can
-//   only be one; a BIGINT's number within 2^53, or libSQL's BigInt or digits, is its BigInt.
+//   without safeIntegers) is refused in a column that may hold an INTEGER, where a whole number
+//   past 2^53 may be one, a column with no type included; a BIGINT's number within 2^53, or
+//   libSQL's BigInt or digits, is its BigInt.
 import { lastOfEach, namesInResult, rowOf } from "./row.ts";
-import { bigInteger, coerce, columnKind, DecodeError, exactInteger, ParameterError, refuseTruth, truth, type Columns, type Kind } from "./values.ts";
-import { isDurableObjectSql, isSqlJs, isSqliteWasm, isTurso, type AnyClient as Client, type Bound, type QueryModule, type Runtime } from "./execute.ts";
+import { bigInteger, DecodeError, toBytes, exactInteger, ParameterError, refuseTruth, truth, type Columns, type Kind } from "./values.ts";
+import { driversOf, EFFECT_SQL, executeSync, isDurableObjectSql, kindOf, knexDriver, type AnyClient as Client, type Batcher, type Bound, type DriverClient, type EffectSql, type QueryModule, type Runtime } from "./execute.ts";
 import { readSqliteError } from "./query-error.ts";
-import type { EngineType } from "./engine-type.ts";
 
 type AnyClient = Record<string, any>;
 type Statement = AnyClient;
@@ -123,7 +124,7 @@ function runStatement({ st, exact }: Kept, values: unknown[], columns: Columns |
     return [];
   }
   const all = st.all(...values) as unknown[] | Promise<unknown[]>;
-  if (!Array.isArray(all)) return Promise.resolve(all).then((rows) => normalize(rows, columns));
+  if (!Array.isArray(all)) return Promise.resolve(all).then((rows) => normalize(rows, columns, { exact }));
   let rows = all;
   // Turso's rows, or a database opened with returnArrays, on a Node whose statements cannot turn it off.
   if (rows.length && Array.isArray(rows[0])) rows = byPosition(rows as unknown[][], columns, () => (st.columns() as { name: string }[]).map((c) => c.name));
@@ -146,9 +147,11 @@ function hasProto(columns: Columns | undefined): boolean {
 }
 
 // Every column typed: a number past 2^53 in one can be told as rounded (src/values.ts). A column
-// read as a BigInt (`int8`) needs the statement's integers exact.
+// read as a BigInt (`int8`) needs the statement's integers exact, and so does a number SQLite
+// computes as an INTEGER or a REAL (`int|float`), where only the storage class tells a REAL past
+// 2^53 from an INTEGER rounded to it.
 function everyColumnTyped(columns: Columns | undefined): boolean {
-  return columns !== undefined && columns.length > 0 && !columns.some(([, kind]) => kind === "unknown" || kind.split("|").includes("int8"));
+  return columns !== undefined && columns.length > 0 && !columns.some(([, kind]) => kind === "unknown" || kind === "int|float" || kind.split("|").includes("int8"));
 }
 
 /**
@@ -195,7 +198,7 @@ export function runSqliteWasm(db: AnyClient, text: string, values: unknown[], co
     if (values.length) st.bind(values);
     const rows: unknown[][] = [];
     while (st.step()) rows.push(st.get([]));
-    return rows.length ? normalize(byPosition(rows, columns, () => st.getColumnNames()), columns) : rows;
+    return rows.length ? normalize(byPosition(rows, columns, () => st.getColumnNames()), columns, { rounds: false }) : rows;
   } finally {
     st.finalize();
   }
@@ -231,6 +234,9 @@ type Plan = {
   blob?: ((v: object) => never) | undefined;
 };
 
+/** 2^63: past this a number is no INTEGER rounded, since SQLite's largest INTEGER, 2^63 - 1, rounds to it. A literal, which a bundler drops where nothing reads it. */
+const ROUNDED = 9223372036854775808;
+
 /** An integer's digits, as libSQL under intMode "string" hands one over. */
 const DIGITS = /^[+-]?\d+$/;
 
@@ -242,7 +248,7 @@ const DIGITS = /^[+-]?\d+$/;
  * refused, naming the column, rather than returned as what the type says it is not (`refuseClass`,
  * and `truth` in src/values.ts, since a truth value is 0 or 1 in every SQLite driver).
  */
-function plan(name: string, kind: Kind, exact: boolean): Plan {
+function plan(name: string, kind: Kind, exact: boolean, rounds: boolean): Plan {
   if (kind === "bool") return { name, big: (v) => truth(v, name), num: (v) => truth(v, name), str: (v) => truth(v, name), blob: () => refuseTruth(name, "a BLOB") };
   if (kind === "json") return { name, big: (v) => exactInteger(v, name), num: undefined, str: (v) => JSON.parse(v) };
   const kinds = kind.split("|");
@@ -258,7 +264,7 @@ function plan(name: string, kind: Kind, exact: boolean): Plan {
   // fraction is one either way, which no BigInt holds.
   if (kind === "int8") return { name, big: (v) => v, num: exact ? refuse : (v) => (Number.isInteger(v) ? bigInteger(v, name) : refuse(v)), str: (v) => (DIGITS.test(v) ? BigInt(v) : refuse(v)), blob };
   if (kind === "text") return { name, big: String, num: undefined, str: undefined, blob };
-  if (kind === "int") return { name, big: (v) => exactInteger(v, name), num: exact ? undefined : (v) => exactInteger(v, name), str: (v) => (DIGITS.test(v) ? exactInteger(BigInt(v), name) : refuse(v)), blob };
+  if (kind === "int") return { name, big: (v) => exactInteger(v, name), num: rounds ? (v) => (Math.abs(v) > ROUNDED ? v : exactInteger(v, name)) : undefined, str: (v) => (DIGITS.test(v) ? exactInteger(BigInt(v), name) : refuse(v)), blob };
   // libSQL under intMode "string" hands an INTEGER over as its digits, and says nothing of the storage
   // class or of its mode. Where the column is a REAL's, or a NUMERIC's, those digits can only be an
   // INTEGER's: SQLite stores text that reads as an integer as that integer in a column of REAL or
@@ -268,12 +274,19 @@ function plan(name: string, kind: Kind, exact: boolean): Plan {
   // numbers or BLOBs alone is a TEXT the column's type does not allow.
   const digits = (v: string) => (DIGITS.test(v) ? exactInteger(BigInt(v), name) : texts ? v : refuse(v));
   const str = numericOnly(kinds) || (numbers && !texts) ? digits : texts ? undefined : refuse;
-  // A NUMERIC's either: read as numbers, one past 2^53 may be a rounded INTEGER, which is refused.
-  if (!exact && kinds.includes("int")) return { name, big: (v) => exactInteger(v, name), num: (v) => (Number.isInteger(v) ? exactInteger(v, name) : v), str, blob };
-  // A REAL, a NUMERIC read exact, a column with no type: an integer is exact or refused, a number is
-  // as it is. A BLOB's column holds no number.
+  // A value that may be an INTEGER or a REAL, a NUMERIC's, or of any storage class: where the driver
+  // may round an INTEGER, a whole number from 2^53 to 2^63 may be a rounded one, which is refused, a
+  // REAL there with it.
+  if (rounds && (any || kinds.includes("int"))) return { name, big: (v) => exactInteger(v, name), num: (v) => (Number.isInteger(v) && Math.abs(v) > Number.MAX_SAFE_INTEGER && Math.abs(v) <= ROUNDED ? mayBeRounded(v, name) : v), str, blob };
+  // A REAL, or a value that may be an INTEGER where no driver rounds one: an integer is exact or
+  // refused, a number is as it is. A BLOB's column holds no number.
   if (!numbers && !texts) return { name, big: refuse, num: refuse, str, blob };
   return { name, big: (v) => exactInteger(v, name), num: undefined, str, blob };
+}
+
+/** The error for a whole number past 2^53 in a column that may hold an INTEGER or a REAL, which may be an INTEGER the driver rounded. */
+function mayBeRounded(v: number, column: string): never {
+  throw new DecodeError(`Column "${column}" holds ${v}, a whole number past ±(2^53 - 1), which may be an INTEGER the driver already rounded, or a REAL: Reylo refuses it rather than return a value that may be rounded. Cast it in the statement, to text (cast(${column} as text)) to read an INTEGER exactly, or to real (cast(${column} as real)) to read a number.`);
 }
 
 const TYPE_NAMES: Readonly<Record<string, string>> = { int: "number", float: "number", int8: "bigint", text: "string", bytes: "Uint8Array" };
@@ -310,16 +323,18 @@ function numericOnly(kinds: string[]): boolean {
  * The rows with each value in Reylo's form: a BigInt a number (an error past 2^53), a number past
  * 2^53 in an INTEGER column refused as rounded, a BLOB a Uint8Array, a JSON column parsed and a
  * truth value a boolean. In place, since every driver builds new rows per call. `exact`: the driver
- * read every INTEGER as a BigInt, so a number is a REAL, never a rounded integer. `d1`: an array is
+ * read every INTEGER as a BigInt, so a number is a REAL, never a rounded integer. `rounds`: a number
+ * may be an INTEGER the driver rounded, as it may unless `exact`; SQLite Wasm hands over none. `d1`:
+ * an array is
  * D1's BLOB. A row is a plain object on every driver: node:sqlite builds rows with a null
  * prototype, which `assert.deepStrictEqual` and `row.hasOwnProperty` tell apart.
  */
-export function normalize(rows: unknown[], columns: Columns | undefined, { exact = false, d1 = false } = {}): unknown[] {
+export function normalize(rows: unknown[], columns: Columns | undefined, { exact = false, rounds = !exact, d1 = false }: { exact?: boolean; rounds?: boolean; d1?: boolean } = {}): unknown[] {
   if (!Array.isArray(rows) || !rows.length) return Array.isArray(rows) ? rows : [];
   // sqlite3 and the sqlite wrapper assign each name to the row they build, with no way to read by position, so the value of this column is gone. `row.__proto__` would read Object.prototype.
   if (hasProto(columns) && !Object.hasOwn(rows[0] as object, "__proto__")) throw new DecodeError(`This client cannot return a column named __proto__: it builds each row by assigning each name, which sets the object's prototype and loses the value. Give the column an alias in the statement.`);
   // The last column of each name, whose value a row keeps.
-  const plans = (columns ? lastOfEach(columns) : Object.keys(rows[0] as object).map((name) => [name, "unknown"] as const)).map(([name, kind]) => plan(name, kind, exact));
+  const plans = (columns ? lastOfEach(columns) : Object.keys(rows[0] as object).map((name) => [name, "unknown"] as const)).map(([name, kind]) => plan(name, kind, exact, rounds));
   const n = plans.length;
   for (const row of rows as Record<string, unknown>[]) {
     if (Object.getPrototypeOf(row) === null) Object.setPrototypeOf(row, Object.prototype);
@@ -347,7 +362,7 @@ function normalized(p: Plan, v: unknown, d1: boolean): unknown {
     case "object":
       if (p.blob) p.blob(v);
       // libSQL's ArrayBuffer, D1's array of numbers.
-      if (!(v instanceof Uint8Array) && (v instanceof ArrayBuffer || (d1 && Array.isArray(v)))) return coerce("bytes", v, p.name);
+      if (!(v instanceof Uint8Array) && (v instanceof ArrayBuffer || (d1 && Array.isArray(v)))) return toBytes(v);
       return v;
   }
   return v;
@@ -355,7 +370,7 @@ function normalized(p: Plan, v: unknown, d1: boolean): unknown {
 
 /** One column's non-null value as `normalize` gives it, with `normalize`'s default reading. */
 export function sqliteDecoder(name: string, kind: Kind): (v: unknown) => unknown {
-  const p = plan(name, kind, false);
+  const p = plan(name, kind, false, true);
   return (v) => normalized(p, v, false);
 }
 
@@ -365,44 +380,216 @@ export function sqliteDecoder(name: string, kind: Kind): (v: unknown) => unknown
 // one goes as its digits to a parameter of a BIGINT column (the engine's int8), whose INTEGER
 // affinity reads the text as that integer in an insert and a comparison alike, and is refused
 // anywhere else, where the text would stay text.
-function numberOrDigits(v: unknown, type: EngineType | undefined, driver: "sqlite3" | "durable-object" | "d1"): unknown {
+function numberOrDigits(v: unknown, kind: Kind | undefined, driver: "sqlite3" | "durable-object" | "d1"): unknown {
   if (typeof v !== "bigint") return v;
   if (v >= BigInt(Number.MIN_SAFE_INTEGER) && v <= BigInt(Number.MAX_SAFE_INTEGER)) return Number(v);
-  if (type !== undefined && columnKind(type, "sqlite") === "int8") return String(v);
+  if (kind === "int8") return String(v);
   const digits = "pass it as a string of digits, which SQLite stores as that integer in an INTEGER column";
   if (driver === "durable-object") throw new ParameterError(`A Durable Object's SQL storage binds no BigInt, and ${v} is past 2^53 - 1, where a number stops being exact: ${digits}.`);
   if (driver === "d1") throw new ParameterError(`Cloudflare D1 binds no BigInt, and ${v} is past 2^53 - 1, where a number stops being exact: ${digits}.`);
   throw new ParameterError(`sqlite3 binds a BigInt as NULL, and ${v} is past 2^53 - 1, where a number stops being exact: ${digits}, or run the statement on better-sqlite3, node:sqlite or libSQL, which bind a BigInt.`);
 }
 
-/** A SQLite statement's rows on each SQLite driver's client that answers through a promise, each value given its kind, or undefined on any other client. */
-async function runSqlite(c: Client, query: QueryModule<"sqlite">, { text, values, names }: Bound): Promise<unknown[] | undefined> {
-  if (isTurso(c)) tursoValues(names, values);
-  const type = (i: number) => query.inputs?.[names[i]!]?.type;
-  const columns = query.columns;
-  if (typeof c.unsafe === "function") return normalize(await c.unsafe(text, values), columns);
-  if (typeof c.execute === "function") {
-    const result = await c.execute({ sql: text, args: values });
-    return normalize(libsqlRows(result.rows, columns, Array.isArray(result.columns) ? result.columns : undefined), columns);
-  }
-  if (isTurso(c)) return await runTurso(c, text, values, columns);
-  // The sqlite package wraps sqlite3, and sqlite3 binds a BigInt as NULL.
-  if (typeof c.getDatabaseInstance === "function") return normalize(await c.all(text, values.map((v, i) => numberOrDigits(v, type(i), "sqlite3"))), columns);
-  if (typeof c.all === "function" && typeof c.exec === "function") {
-    const bound = values.map((v, i) => numberOrDigits(v, type(i), "sqlite3"));
-    return normalize(
-      await new Promise<unknown[]>((resolve, reject) => c.all(text, bound, (error: Error | null, rows: unknown[]) => (error ? reject(error) : resolve(rows)))),
-      columns,
-    );
-  }
-  if (typeof c.prepare === "function") {
-    const prepared = c.prepare(text);
-    // D1 refuses a BigInt, which `.run()` returns for a BIGINT column.
-    if (typeof prepared.first === "function") return normalize((await prepared.bind(...values.map((v, i) => numberOrDigits(v, type(i), "d1"))).all()).results, columns, { d1: true });
-    return normalize(await prepared.all(...values), columns);
+// D1 sends a parameter as JSON, which has no number for an infinity, so it would store NULL in its
+// place. Each value goes to a driver as it is, so such a value is refused before it is sent. (A
+// float's -0 goes as it is too, and D1, sqlite3, Turso's engine, sql.js and SQLite Wasm store 0.)
+function refuseInfinities(names: readonly string[], values: readonly unknown[]): void {
+  values.forEach((v, i) => {
+    if (v !== Infinity && v !== -Infinity) return;
+    throw new ParameterError(`Parameter "${names[i]}" is ${v}, which D1 sends as null: pass a finite number, or run the statement on another SQLite driver.`);
+  });
+}
+
+/** A SQLite statement's rows on the first of the module's drivers that takes `c` and answers through a promise, or undefined where none does. */
+async function runSqlite(c: Client, query: QueryModule<"sqlite">, bound: Bound): Promise<unknown[] | undefined> {
+  const prepared: Prepared = { query, bound };
+  for (const driver of driversOf(query)) {
+    const rows = driver.run?.(c, prepared);
+    if (rows !== undefined) return await rows;
   }
   return undefined;
 }
+
+/** How `c` runs SQLite statements as one batch, by the first of the module's drivers that runs one there, or undefined where none does. */
+function batchSqlite(c: Client, query: QueryModule<"sqlite">): Batcher<Prepared> | undefined {
+  for (const driver of driversOf(query)) {
+    const batcher = driver.batch?.(c);
+    if (batcher !== undefined) return batcher;
+  }
+  return undefined;
+}
+
+/** A SQLite statement bound for its drivers (src/execute.ts, `DriverClient`). */
+type Prepared = { readonly query: QueryModule<"sqlite">; readonly bound: Bound };
+
+/** A SQLite driver's way of running a statement. */
+type SqliteDriver = DriverClient<"sqlite", Prepared>;
+
+/** Each parameter's kind, by its place in the bound values; undefined for a query without inputs. */
+const typeAt = (query: QueryModule<"sqlite">, names: readonly string[]) => (i: number) => (query.inputs?.[names[i]!] === undefined ? undefined : kindOf(query, names[i]!));
+
+/**
+ * Effect SQL's SQLite client (src/effect.ts). D1 and a Durable Object refuse a BigInt, through
+ * Effect as on their own clients. Effect's raw result is the driver's own, read by the driver's
+ * column names as `.run()` reads it: rows on node:sqlite, bun:sqlite and a Durable Object, libSQL's
+ * ResultSet, D1's result, and a write's count on node:sqlite.
+ */
+export const effectSqliteDriver: SqliteDriver = {
+  label: "the client effect(query, params) from reylo/effect passes",
+  run(c, { query, bound: { text, values, names } }) {
+    const effect = (c as Partial<EffectSql>)[EFFECT_SQL];
+    if (effect?.dialect !== "sqlite") return undefined;
+    const driver = effect.driver;
+    if (driver === "d1") refuseInfinities(names, values);
+    const type = typeAt(query, names);
+    const bound = driver === "d1" || driver === "sqlite-do" ? values.map((v, i) => numberOrDigits(v, type(i), driver === "d1" ? "d1" : "durable-object")) : values;
+    const options = { exact: effect.exact, d1: driver === "d1" };
+    return effect.raw(text, bound).then((result) => {
+      const raw = result as unknown[] | { rows?: unknown; columns?: unknown; results?: unknown } | null;
+      if (Array.isArray(raw)) return normalize(raw, query.columns, options);
+      if (Array.isArray(raw?.rows)) return normalize(libsqlRows(raw.rows, query.columns, Array.isArray(raw.columns) ? raw.columns : undefined), query.columns, options);
+      return normalize(Array.isArray(raw?.results) ? raw.results : [], query.columns, options);
+    });
+  },
+};
+
+/** Bun.sql on SQLite, whose clients have unsafe(). */
+export const bunSqliteDriver: SqliteDriver = {
+  label: "unsafe(text, values) as on Bun.sql",
+  run: (c, { query, bound }) => (typeof c.unsafe === "function" && !isTurso(c) ? c.unsafe(bound.text, bound.values).then((rows: unknown[]) => normalize(rows, query.columns)) : undefined),
+};
+
+/** @libsql/client's Client and Transaction: execute({ sql, args }). */
+export const libsqlDriver: SqliteDriver = {
+  label: "execute({ sql, args }) as on @libsql/client",
+  run(c, { query, bound }) {
+    if (typeof c.unsafe === "function" || typeof c.execute !== "function" || isTurso(c)) return undefined;
+    return c.execute({ sql: bound.text, args: bound.values }).then((result: { rows: unknown[]; columns?: unknown }) => normalize(libsqlRows(result.rows, query.columns, Array.isArray(result.columns) ? result.columns : undefined), query.columns));
+  },
+};
+
+/** Turso's promise API, `@tursodatabase/database`: a Database `connect()` resolves to, and a Transaction `transactionAsync()` hands its callback. */
+export const tursoDriver: SqliteDriver = {
+  label: "prepare(sql) as on Turso's @tursodatabase/database",
+  run(c, { query, bound: { text, values, names } }) {
+    if (!isTurso(c)) return undefined;
+    // Turso Cloud's HTTP client, @tursodatabase/serverless, has the same methods, but its statement's
+    // all() takes the values as one array, and spread into it binds the first alone.
+    if (typeof c.reconnect === "function" || (typeof c.execute === "function" && typeof c.finish === "function")) throw new TypeError("Reylo does not run on @tursodatabase/serverless, Turso Cloud's HTTP client. Pass a client from @libsql/client, made with the database's libsql:// URL, or a Drizzle connection over one.");
+    tursoValues(names, values);
+    return runTurso(c, text, values, query.columns);
+  },
+};
+
+/** The sqlite package's promise Database, which wraps sqlite3, and sqlite3 binds a BigInt as NULL. */
+export const sqlitePackageDriver: SqliteDriver = {
+  label: "all(sql, params) as on the sqlite package",
+  run(c, { query, bound: { text, values, names } }) {
+    if (typeof c.getDatabaseInstance !== "function" || typeof c.unsafe === "function" || typeof c.execute === "function" || isTurso(c)) return undefined;
+    const type = typeAt(query, names);
+    return c.all(text, values.map((v, i) => numberOrDigits(v, type(i), "sqlite3"))).then((rows: unknown[]) => normalize(rows, query.columns));
+  },
+};
+
+/** The sqlite3 package's callback Database: all(sql, params, callback), and exec(). */
+export const sqlite3Driver: SqliteDriver = {
+  label: "all(sql, params) as on sqlite3",
+  run(c, { query, bound: { text, values, names } }) {
+    if (typeof c.getDatabaseInstance === "function" || typeof c.all !== "function" || typeof c.exec !== "function" || typeof c.unsafe === "function" || typeof c.execute === "function" || isTurso(c)) return undefined;
+    const type = typeAt(query, names);
+    const bound = values.map((v, i) => numberOrDigits(v, type(i), "sqlite3"));
+    return new Promise<unknown[]>((resolve, reject) => c.all(text, bound, (error: Error | null, rows: unknown[]) => (error ? reject(error) : resolve(rows)))).then((rows) => normalize(rows, query.columns));
+  },
+};
+
+// A database with prepare() that answers through a promise: a database that answers at once is its
+// own driver's, which this module may not have, never D1's.
+const isD1Like = (c: Client) => typeof c.prepare === "function" && typeof c.unsafe !== "function" && typeof c.execute !== "function" && !(typeof c.all === "function" && typeof c.exec === "function") && typeof c.getDatabaseInstance !== "function" && !isTurso(c) && !isSyncSqlite(c) && !isDurableObjectSql(c);
+
+/** D1's statement with the values bound, which refuses a BigInt and sends an infinity as null. */
+function d1Statement(statement: { bind(...values: unknown[]): Client }, { query, bound: { values, names } }: Prepared): Client {
+  refuseInfinities(names, values);
+  const type = typeAt(query, names);
+  return statement.bind(...values.map((v, i) => numberOrDigits(v, type(i), "d1")));
+}
+
+/** The rows of D1's result, `{ results }`. */
+const d1Rows = (query: QueryModule<"sqlite">, result: { results: unknown[] }) => normalize(result.results, query.columns, { d1: true });
+
+/** Cloudflare D1's database and sessions: prepare(sql).bind(...values).all(), and refuses a BigInt, which `.run()` returns for a BIGINT column. A database with prepare() that answers through a promise is read the same way. */
+export const d1Driver: SqliteDriver = {
+  label: "prepare(sql) as on Cloudflare D1",
+  run(c, prepared) {
+    if (!isD1Like(c)) return undefined;
+    const { query, bound } = prepared;
+    const statement = c.prepare(bound.text);
+    // A statement with first() is D1's; a wrapper's around it may have bind() and skip first().
+    if (typeof statement.first === "function") return d1Statement(statement, prepared).all().then((r: { results: unknown[] }) => d1Rows(query, r));
+    if (typeof statement.bind === "function") refuseInfinities(bound.names, bound.values);
+    return statement.all(...bound.values).then((rows: unknown[]) => normalize(rows, query.columns));
+  },
+  // batch() runs D1's statements as one, all of them or none: it is D1's only atomic write, since
+  // D1 refuses BEGIN. Its results are in the statements' order.
+  batch: (c) =>
+    isD1Like(c) && typeof c.batch === "function"
+      ? {
+          statement(p) {
+            const statement = c.prepare(p.bound.text);
+            // A wrapper around D1 whose statement has no first() reads its rows otherwise (`run`), and its batch's results with them.
+            if (typeof statement.first !== "function") throw new TypeError("batch() takes Cloudflare D1's database and sessions, whose statements have first(): this client's statements have none.");
+            return d1Statement(statement, p);
+          },
+          run: (statements) => c.batch(statements),
+          rows: (p, result) => d1Rows(p.query, result as { results: unknown[] }),
+        }
+      : undefined,
+};
+
+/** A SQLite-backed Durable Object's SQL storage, whose exec() answers at once and refuses a BigInt ("Cannot convert a BigInt value to a number"). */
+export const durableObjectDriver: SqliteDriver = {
+  label: "exec(sql, ...values) as on a Durable Object's ctx.storage.sql",
+  atOnce: (c) => isDurableObjectSql(c),
+  runSync: (c, { query, bound: { text, values, names } }) => runDurableObject(c, text, values.map((v, i) => numberOrDigits(v, typeAt(query, names)(i), "durable-object")), query.columns),
+};
+
+/** SQLite Wasm's oo1 Database, and the OpfsDb and OpfsSAHPoolDb that keep one in the origin-private file system. */
+export const sqliteWasmDriver: SqliteDriver = {
+  label: "prepare(sql) as on the oo1 Database of @sqlite.org/sqlite-wasm",
+  atOnce: (c) => isSyncSqlite(c) && isSqliteWasm(c),
+  runSync(c, { query, bound: { text, values, names } }) {
+    return runSqliteWasm(c, text, sqliteWasmValues(names, values), query.columns);
+  },
+};
+
+/** sql.js's Database, refused where it is too old to bind a BigInt or to code its errors. */
+export const sqlJsDriver: SqliteDriver = {
+  label: "prepare(sql) as on sql.js",
+  atOnce(c) {
+    if (!isSyncSqlite(c) || !isSqlJs(c)) return false;
+    if (!sqlJsCurrent(c)) throw new TypeError(`This sql.js binds a BigInt as its text and throws SQLite's errors with no code, which .try() could not tell apart: reylo takes sql.js ${SQLJS_MIN} or later.`);
+    return true;
+  },
+  runSync(c, { query, bound: { text, values, names } }) {
+    return runSqlJs(c, text, values, query.columns);
+  },
+};
+
+/**
+ * A database with prepare() whose statements answer at once: better-sqlite3, node:sqlite,
+ * bun:sqlite and Turso's compat Database. Every Database of Turso's has maxWriteReplicationIndex(),
+ * and its compat Database has no sync() (nor batch() before 0.7); the libsql package's Database has
+ * both of the first two, and binds 2^63 as a REAL.
+ */
+export const syncSqliteDriver: SqliteDriver = {
+  label: "prepare(sql) as on better-sqlite3, node:sqlite, bun:sqlite and Turso's compat Database",
+  atOnce: (c) => isSyncSqlite(c) && !isSqliteWasm(c) && !isSqlJs(c),
+  runSync(c, { query, bound: { text, values, names } }) {
+    if (typeof c.maxWriteReplicationIndex === "function" && typeof c.sync !== "function") {
+      tursoValues(names, values);
+    }
+    return runSyncSqlite(c, text, values, query.columns);
+  },
+};
 
 // Turso's engine binds the whole number 2^63 as 2^63 - 1, the largest 64-bit integer, where every
 // other driver binds it as the REAL it is (a BigInt outside 64 bits is refused for every driver, in
@@ -422,17 +609,115 @@ function sqliteWasmValues(names: readonly string[], values: unknown[]): unknown[
   return values;
 }
 
-/** The rows of a synchronous client: a Durable Object's SQL storage, whose exec() refuses a BigInt ("Cannot convert a BigInt value to a number"), SQLite Wasm's oo1 Database (`runSqliteWasm`), sql.js's Database (`runSqlJs`), or a database with prepare() (`runSyncSqlite`). */
-function runSqliteSync(c: Client, query: QueryModule<"sqlite">, { text, values, names }: Bound): unknown[] | Promise<unknown[]> {
-  // Every Database of Turso's has maxWriteReplicationIndex(), and its compat Database has no sync()
-  // (nor batch() before 0.7); the libsql package's Database has both of the first two, and binds
-  // 2^63 as a REAL.
-  if (typeof c.maxWriteReplicationIndex === "function" && typeof c.sync !== "function") tursoValues(names, values);
-  if (isDurableObjectSql(c)) return runDurableObject(c, text, values.map((v, i) => numberOrDigits(v, query.inputs?.[names[i]!]?.type, "durable-object")), query.columns);
-  if (isSqliteWasm(c)) return runSqliteWasm(c, text, sqliteWasmValues(names, values), query.columns);
-  if (isSqlJs(c)) return runSqlJs(c, text, values, query.columns);
-  return runSyncSqlite(c, text, values, query.columns);
+// SQLite Wasm's oo1 Database: prepare() and selectObjects(), which no other driver has. Its
+// statement has no all(), so it would otherwise be taken for better-sqlite3's.
+function isSqliteWasm(c: Client | null | undefined): boolean {
+  return c != null && typeof c.prepare === "function" && typeof c.selectObjects === "function";
+}
+
+// sql.js's Database, which getRowsModified() tells apart, answers at once as better-sqlite3's does.
+// Its statement has no all(), so it would otherwise be taken for better-sqlite3's.
+function isSqlJs(c: Client | null | undefined): boolean {
+  return c != null && typeof c.prepare === "function" && typeof c.getRowsModified === "function";
+}
+
+/** The first sql.js that binds a BigInt as an INTEGER and gives each SQLite error its code. */
+const SQLJS_MIN = "1.17.0";
+const sqlJsChecked = new WeakMap<object, boolean>();
+
+// Before SQLJS_MIN, sql.js bound a BigInt as its text, which an INTEGER compares unequal to, and
+// threw SQLite's errors with their message alone. Each database is asked once which its sql.js does:
+// a BigInt bound to typeof(?), and the code of a statement that does not parse.
+function sqlJsCurrent(db: Client): boolean {
+  let current = sqlJsChecked.get(db);
+  if (current !== undefined) return current;
+  const st = db.prepare("select typeof(?)");
+  try {
+    st.bind([BigInt(0)]);
+    st.step();
+    current = st.get()[0] === "integer";
+  } finally {
+    st.free();
+  }
+  if (current) {
+    try {
+      db.prepare("select from").free();
+    } catch (e) {
+      current = (e as { code?: unknown }).code === "SQLITE_ERROR";
+    }
+  }
+  sqlJsChecked.set(db, current);
+  return current;
+}
+
+// A SQLite client with prepare() whose statements answer at once. D1 (batch()), sqlite3 and
+// sqlite (all() on the database), libSQL (execute()), Bun.sql (unsafe()) and Turso's promise API
+// are asynchronous. Turso's compat Database has batch() as D1 does, and answers at once; its
+// maxWriteReplicationIndex(), which every Database of Turso's has, tells it from D1's.
+function isSyncSqlite(c: Client | null | undefined): boolean {
+  return (
+    c != null &&
+    typeof c.prepare === "function" &&
+    (typeof c.batch !== "function" || typeof c.maxWriteReplicationIndex === "function") &&
+    typeof c.all !== "function" &&
+    typeof c.execute !== "function" &&
+    typeof c.unsafe !== "function" &&
+    !isTurso(c)
+  );
+}
+
+// Turso's promise API (@tursodatabase/database): a Database has connect() and
+// maxWriteReplicationIndex() in every release from 0.4 (0.4 has no all(), so it looked synchronous,
+// and from 0.6 its all() took it for sqlite3's, whose callback it never calls); the Transaction
+// that transactionAsync() hands its callback (0.7 and later) has all() beside batch(), which
+// sqlite3's database lacks. The compat Database has no connect().
+function isTurso(c: Client): boolean {
+  return typeof c.prepare === "function" && ((typeof c.connect === "function" && typeof c.maxWriteReplicationIndex === "function") || (typeof c.all === "function" && typeof c.batch === "function"));
+}
+
+/** The rows of a client that answers at once, by the first of the module's drivers that takes it. */
+function runSqliteSync(c: Client, query: QueryModule<"sqlite">, bound: Bound): unknown[] | Promise<unknown[]> {
+  const prepared: Prepared = { query, bound };
+  for (const driver of driversOf(query)) if (driver.runSync && driver.atOnce?.(c)) return driver.runSync(c, prepared);
+  throw new TypeError("reylo found no driver of this module's to run on this client, which answers at once.");
+}
+
+/** Whether `c` answers at once (`Runtime`), by the module's drivers. */
+function answersAtOnce(c: Client, query: QueryModule<"sqlite">): boolean {
+  return driversOf(query).some((d) => d.atOnce?.(c) === true);
+}
+
+/**
+ * The bound statement as SQLite's drivers take it, its text as written. SQLite holds an INTEGER in
+ * 64 bits, so a BigInt outside them has no exact form there: better-sqlite3, node:sqlite, libSQL,
+ * Turso's engine and SQLite Wasm refuse one, but bun:sqlite and Bun.sql keep its low 64 bits where
+ * the statement reads numbers (2^63 was stored as -2^63, and 2^64 + 5 as 5), and sqlite3 binds any
+ * BigInt as NULL.
+ */
+function bindSqlite(_query: QueryModule<"sqlite">, bound: Bound, _run: boolean): Bound {
+  bound.values.forEach((v, i) => {
+    if (typeof v === "bigint" && (v >= 2n ** 63n || v < -(2n ** 63n))) throw new ParameterError(`Parameter "${bound.names[i]}" is ${v}, outside the 64-bit integers SQLite holds (-2^63 to 2^63 - 1), so no SQLite driver binds it exactly.`);
+  });
+  return bound;
 }
 
 /** SQLite's half of the run time (src/execute.ts, `Runtime`), which `defineSqliteQuery` passes. */
-export const sqlite: Runtime<"sqlite"> = { dialect: "sqlite", run: runSqlite, runSync: runSqliteSync, readError: readSqliteError, readErrorSync: readSqliteError, decoder: sqliteDecoder };
+export const sqlite: Runtime<"sqlite"> = {
+  dialect: "sqlite",
+  run: runSqlite,
+  batch: batchSqlite,
+  runSync: runSqliteSync,
+  executeSync,
+  answersAtOnce,
+  bind: bindSqlite,
+  readError: readSqliteError,
+  readErrorSync: readSqliteError,
+  decoder: sqliteDecoder,
+  // A truth value, which a BOOLEAN column returns, goes as 1 or 0: better-sqlite3 refuses a boolean
+  // ("SQLite3 can only bind numbers, strings, bigints, buffers, and null") and libSQL binds `true` as
+  // the REAL 1.0. A query without `inputs` gets neither.
+  encode: (_type, _kind, v) => (typeof v === "boolean" ? (v ? 1 : 0) : v),
+};
+
+/** Every SQLite driver, in the order they are tried, which `defineQuery` passes; a module passes the ones its project installs (src/loader.ts, `moduleDrivers`). */
+export const sqliteDrivers: readonly DriverClient<"sqlite", any>[] = [knexDriver, effectSqliteDriver, durableObjectDriver, sqliteWasmDriver, sqlJsDriver, syncSqliteDriver, bunSqliteDriver, libsqlDriver, tursoDriver, sqlitePackageDriver, sqlite3Driver, d1Driver];

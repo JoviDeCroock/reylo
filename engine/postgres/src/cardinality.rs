@@ -74,7 +74,10 @@ use crate::levels::{Columns, Level, Withs};
 use crate::pgtypes::oid;
 use syntax::postgres::protobuf::{self, node::Node as NodeEnum, SelectStmt};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::cell::{LazyCell, OnceCell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::ops::Deref;
+use std::rc::Rc;
 
 /// The shapes the build proves return exactly one row, for the diagnostic that refuses a
 /// middleware it cannot prove.
@@ -96,6 +99,7 @@ pub struct Catalog {
     /// over plain columns. This is the fact [`at_most_one`] rests on, and it is a fact about the
     /// database rather than about the statement — adding an index makes a read provably single
     /// and dropping one makes it plural again, which is the inference doing its job.
+    /// A part that is an expression goes by its printed text behind [`EXPRESSION`].
     pub unique_keys: std::collections::HashMap<String, Vec<Vec<String>>>,
     /// Per relation, the unique keys that hold only among the rows a predicate admits (a partial
     /// unique index, `… (email) WHERE deleted_at IS NULL`), with the predicate as the server
@@ -121,6 +125,10 @@ pub struct Catalog {
     /// Function names with a volatile overload (`provolatile = 'v'`). A volatile call is evaluated
     /// for each row, so `id = random_id()` is no value a key can be pinned to.
     pub volatile: HashSet<String>,
+    /// Function names with an overload of a user's or an extension's, whose value the build
+    /// cannot vouch for: an aggregate's may turn on the order it reads its rows in, and so may a
+    /// function's whose body runs one.
+    pub user_functions: HashSet<String>,
     /// Whether the statement compares a value with a bare NULL by `=`, which `transform_null_equals`
     /// reads as `IS NULL`: `id = NULL` then pins no key ([`crate::infer::compares_with_null`]).
     pub null_equals: bool,
@@ -174,10 +182,12 @@ pub struct Catalog {
     /// name read there unqualified is that WITH query, never the table of the same name.
     pub enclosing_ctes: Vec<String>,
     /// Those WITH queries in the order they are in scope, so that a reference to one is read
-    /// through its statement: each name, its SELECT as the parser deparses it, and the column names
-    /// its column list gives, if any. One the engine does not read (a recursive one, a write, one
-    /// that does not deparse) has no statement, and still hides an outer one of its name.
-    pub enclosing_bodies: Vec<(String, Option<String>, Vec<String>)>,
+    /// through its statement: each name, its SELECT as the parser deparses it, the column names
+    /// its column list gives, if any, and how many of `enclosing_ctes` are in scope where it is
+    /// written, which its statement is read under. One the engine does not read (a recursive one, a
+    /// write, one that does not deparse) has no statement, and still hides an outer one of its name.
+    /// The proof fills it in; a host leaves it empty.
+    pub enclosing_bodies: Vec<(String, Option<String>, Vec<String>, usize)>,
     /// Whether the statement being proven is a subquery of another one, whose columns it may read
     /// (a `SUBQ` site, proven on its own). An aggregate over such columns alone
     /// belongs to that statement and leaves the subquery a row per row of its FROM, so a nested
@@ -209,26 +219,38 @@ impl Catalog {
         Catalog { enclosing_ctes: Vec::new(), enclosing_bodies: Vec::new(), nested: false, row_fields: None, ..self.clone() }
     }
 
-    /// This catalog for a statement nested in one whose WITH queries are `names`.
-    fn enclosed(&self, names: &[String]) -> Catalog {
-        let mut inner = self.clone();
-        inner.enclosing_ctes.extend(names.iter().cloned());
-        inner
+    /// The catalog every proof reads a statement nested in one whose WITH clause is `with` under,
+    /// whichever proof asks: a subquery or a set operation's arm (`cte` `None`) sees every one of
+    /// `with`'s queries, and the body of its query `cte` those before it ([`Catalog::scoped`]). One
+    /// reading for every proof keeps the statement of a WITH query in scope wherever its name is
+    /// read, so that it hides an enclosing one of its name, and gives each nested statement one
+    /// scope, in which it is proved once ([`answered`]).
+    fn inside(&self, with: Option<&protobuf::WithClause>, cte: Option<&protobuf::CommonTableExpr>) -> Catalog {
+        let at = |cte: &protobuf::CommonTableExpr| with.and_then(|w| w.ctes.iter().position(|c| matches!(c.node.as_ref(), Some(NodeEnum::CommonTableExpr(c)) if std::ptr::eq(c.as_ref(), cte))));
+        self.scoped(with, cte.map(|cte| at(cte).unwrap_or(0)))
     }
 
-    /// [`Catalog::enclosed`] for a statement nested in one whose WITH queries are `names`, with the
-    /// statements of the first `upto` of `with`'s queries (every one, for `None`) in scope, so
-    /// that a reference to one reads its keys. A WITH query's body sees those before it.
-    fn scoped(&self, names: &[String], with: Option<&protobuf::WithClause>, upto: Option<usize>) -> Catalog {
-        let mut inner = self.enclosed(names);
+    /// This catalog for a statement nested in one whose WITH clause is `with`, with the names and
+    /// the statements of the first `upto` of its queries (every one, for `None`) in scope, so that
+    /// a reference to one reads its keys. A WITH query's body sees those before it, as Postgres
+    /// reads a WITH clause without RECURSIVE: its own name and a later one's are an enclosing
+    /// statement's WITH query of the name, or a table. With RECURSIVE every name is in scope, and
+    /// no statement.
+    fn scoped(&self, with: Option<&protobuf::WithClause>, upto: Option<usize>) -> Catalog {
+        let mut inner = self.clone();
+        let outer = inner.enclosing_ctes.len();
         let recursive = with.is_some_and(|w| w.recursive);
-        for cte in with.into_iter().flat_map(|w| w.ctes.iter().take(upto.unwrap_or(usize::MAX))) {
+        let names: Vec<&String> = with_names(with).collect();
+        let seen = if recursive { names.len() } else { upto.unwrap_or(usize::MAX).min(names.len()) };
+        inner.enclosing_ctes.extend(names[..seen].iter().map(|name| (*name).clone()));
+        for (at, cte) in with.into_iter().flat_map(|w| w.ctes.iter().take(upto.unwrap_or(usize::MAX))).enumerate() {
             let Some(NodeEnum::CommonTableExpr(cte)) = cte.node.as_ref() else { continue };
             let text = match cte.ctequery.as_deref().and_then(|q| q.node.as_ref()) {
                 Some(NodeEnum::SelectStmt(body)) if !recursive => deparse_select(body),
                 _ => None,
             };
-            inner.enclosing_bodies.push((cte.ctename.clone(), text, cte.aliascolnames.iter().filter_map(field_name).map(String::from).collect()));
+            // Its statement sees the names before it.
+            inner.enclosing_bodies.push((cte.ctename.clone(), text, cte.aliascolnames.iter().filter_map(field_name).map(String::from).collect(), outer + at));
         }
         inner
     }
@@ -242,20 +264,21 @@ fn deparse_select(select: &SelectStmt) -> Option<String> {
 }
 
 /// `f` of the statement of the WITH query of an enclosing statement named `name`, under the catalog
-/// it is read in (the WITH queries before it in scope), with its column list; `None` where none is
-/// in scope.
+/// it is written in (the WITH queries before it, and the names in scope there, never those of the
+/// statement that reads it), with its column list; `None` where none is in scope.
 fn enclosing_body<T>(catalog: &Catalog, name: &str, f: impl FnOnce(&SelectStmt, &Catalog, &[String]) -> T) -> Option<T> {
-    let at = catalog.enclosing_bodies.iter().rposition(|(n, _, _)| n == name)?;
-    let (_, text, columns) = &catalog.enclosing_bodies[at];
+    let at = catalog.enclosing_bodies.iter().rposition(|(n, _, _, _)| n == name)?;
+    let (_, text, columns, names) = &catalog.enclosing_bodies[at];
     let text = text.as_deref()?;
     let mut scoped = catalog.clone();
     scoped.enclosing_bodies.truncate(at);
+    scoped.enclosing_ctes.truncate(*names);
     view_select(text, |body| f(body, &scoped, columns))
 }
 
-/// The names of a SELECT's own WITH queries.
-fn with_names(s: &SelectStmt) -> Vec<String> {
-    s.with_clause.iter().flat_map(|w| w.ctes.iter().filter_map(cte_name).cloned()).collect()
+/// The names declared by a statement's own WITH clause.
+fn with_names(with: Option<&protobuf::WithClause>) -> impl Iterator<Item = &String> {
+    with.into_iter().flat_map(|w| w.ctes.iter().filter_map(cte_name))
 }
 
 /// The oid of the relation named in the text column `$name`, a name as
@@ -280,12 +303,19 @@ pub(crate) use names;
 
 /// The key parts of index `i`, `k` from 0 (`indkey` and `indcollation` count from 0), each with
 /// its `pg_attribute` row `a`: the index's own for an expression part, else the table's column.
+/// The parts are counted off the index's own columns, `n` from 1, so the planner expects a few
+/// rows rather than `generate_series`'s thousand, and `a` is joined on `attrelid` and `attnum`
+/// alone, so it is read through `pg_attribute`'s index: a `CASE` around the whole condition
+/// scans every column of the database once per key part.
 macro_rules! key_parts {
     () => {
-        "FROM pg_catalog.generate_series(0, i.indnkeyatts::pg_catalog.int4 OPERATOR(pg_catalog.-) 1) AS k \
-      JOIN pg_catalog.pg_attribute a ON CASE WHEN i.indkey[k] OPERATOR(pg_catalog.=) 0 \
-        THEN a.attrelid OPERATOR(pg_catalog.=) i.indexrelid AND a.attnum OPERATOR(pg_catalog.=) (k OPERATOR(pg_catalog.+) 1) \
-        ELSE a.attrelid OPERATOR(pg_catalog.=) i.indrelid AND a.attnum OPERATOR(pg_catalog.=) i.indkey[k] AND NOT a.attisdropped END"
+        "FROM (SELECT x.attnum OPERATOR(pg_catalog.-) 1 AS k, x.attnum AS n FROM pg_catalog.pg_attribute x \
+        WHERE x.attrelid OPERATOR(pg_catalog.=) i.indexrelid AND x.attnum OPERATOR(pg_catalog.>) 0 \
+          AND x.attnum OPERATOR(pg_catalog.<=) i.indnkeyatts) AS k \
+      JOIN pg_catalog.pg_attribute a \
+        ON a.attrelid OPERATOR(pg_catalog.=) CASE WHEN i.indkey[k] OPERATOR(pg_catalog.=) 0 THEN i.indexrelid ELSE i.indrelid END \
+        AND a.attnum OPERATOR(pg_catalog.=) CASE WHEN i.indkey[k] OPERATOR(pg_catalog.=) 0 THEN k.n ELSE i.indkey[k] END \
+        AND (i.indkey[k] OPERATOR(pg_catalog.=) 0 OR NOT a.attisdropped)"
     };
 }
 
@@ -369,9 +399,36 @@ pub fn keeps_the_row(body: &str, events: i32) -> bool {
     syntax::postgres::plpgsql::keeps_the_row(body, events & TRIGGER_ROW_DELETE == 0, events & TRIGGER_ROW_INSERT == 0)
 }
 
+/// Whether part `k` is all of index `i`, which has no predicate, and is of a domain over `text`,
+/// `varchar` or `char` that the index compares under the domain's own nondeterministic collation,
+/// and whether the index reads only columns of those types and calls no function or operator of a
+/// user's, which another of the same name could replace for a statement: the server records a
+/// dependency on each of those, and on none of its own. It also records one on the whole table for
+/// an index with no plain column, as for a read of a whole row, which a cast of one column is not.
+macro_rules! domain_collation {
+    () => {
+        "EXISTS (SELECT 1 FROM pg_catalog.pg_attribute r JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) r.atttypid \
+          JOIN pg_catalog.pg_collation o ON o.oid OPERATOR(pg_catalog.=) t.typcollation \
+          WHERE r.attrelid OPERATOR(pg_catalog.=) i.indexrelid AND r.attnum OPERATOR(pg_catalog.=) (k OPERATOR(pg_catalog.+) 1) \
+            AND i.indnkeyatts OPERATOR(pg_catalog.=) '1'::pg_catalog.int2 AND i.indpred IS NULL \
+            AND t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" AND t.typbasetype OPERATOR(pg_catalog.=) ANY ('{25,1042,1043}'::pg_catalog.oid[]) \
+            AND t.typcollation OPERATOR(pg_catalog.=) i.indcollation[k] AND NOT o.collisdeterministic \
+            AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d \
+              WHERE d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass::pg_catalog.oid AND d.objid OPERATOR(pg_catalog.=) i.indexrelid \
+                AND (d.refclassid OPERATOR(pg_catalog.=) ANY (ARRAY['pg_catalog.pg_proc'::pg_catalog.regclass::pg_catalog.oid, 'pg_catalog.pg_operator'::pg_catalog.regclass::pg_catalog.oid]) \
+                  OR d.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass::pg_catalog.oid \
+                    AND NOT (d.refobjid OPERATOR(pg_catalog.=) i.indrelid AND d.refobjsubid OPERATOR(pg_catalog.=) 0) AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute c \
+                    WHERE c.attrelid OPERATOR(pg_catalog.=) d.refobjid AND c.attnum OPERATOR(pg_catalog.=) d.refobjsubid AND d.refobjsubid OPERATOR(pg_catalog.>) 0 \
+                      AND c.atttypid OPERATOR(pg_catalog.=) ANY ('{25,1042,1043}'::pg_catalog.oid[])))))"
+    };
+}
+
 /// `$1` is `text[]` of relation names as the statement writes them (`users`, `archive.users`), `$2` how many:
 /// one row per unique index that bounds what a scan of that relation reads, `(the name, key
-/// parts, the type oid of each part that is an expression, the predicate of a partial index)`. A
+/// parts, the type oid of each part that is an expression, the predicate of a partial index,
+/// how each part's collation is known)`: 0 for a column or a type with no collation, 2 for an
+/// expression of a domain the index compares under the domain's own nondeterministic collation, and 1
+/// for any other expression. A
 /// part is a column's name, or an expression as the server prints it, in parentheses:
 /// `(lower(email))`. The planner's own conditions (`relation_has_unique_index_ext`): the index is
 /// valid and immediate (a DEFERRABLE constraint lets duplicates stand inside a transaction that
@@ -389,8 +446,17 @@ pub fn keeps_the_row(body: &str, events: i32) -> bool {
 /// collation, or both deterministic), since a comparison under the column's collation is what the
 /// WHERE makes. An expression part takes the collation of what it reads, which SQL cannot read
 /// back, so it counts only where that is certainly deterministic: an expression of a type with no
-/// collation, or one with no COLLATE of its own over columns of deterministic collations only (a
-/// deterministic equality is identity, which every collation's equality holds to). A partial
+/// collation, or one of a type of deterministic collation whose index depends on nothing that can
+/// bring a nondeterministic collation in. The server records a dependency on every collation an
+/// index or its expressions name (a COLLATE, a constant's, the index's own), on every column they
+/// read, every type they convert to through a cast (a domain's collation is its type's) and every
+/// function and operator they call, whose result type's collation is the call's where its
+/// arguments have none; each of those must be deterministic (a deterministic equality is
+/// identity, which every collation's equality holds to). The part's own type, which the index's
+/// column holds, is read too. SQL/JSON's `RETURNING d` converts to `d` with no dependency on it, at
+/// any depth, so the engine leaves out a part that holds one. One more counts, as the whole of
+/// an index with no predicate: a string column cast to a domain over one of the string types, which
+/// compares under the domain's own collation, where that is the index's ([`cast_column`]). A partial
 /// index's predicate is the proof's to check. A name resolves as the server resolves it, through
 /// the search path when unqualified.
 pub const UNIQUE_KEYS_QUERY: &str = concat!(
@@ -403,7 +469,13 @@ pub const UNIQUE_KEYS_QUERY: &str = concat!(
       ARRAY(SELECT CASE WHEN i.indkey[k] OPERATOR(pg_catalog.=) 0 THEN a.atttypid::pg_catalog.int8 END ",
     key_parts!(),
     " ORDER BY k), \
-      pg_catalog.pg_get_expr(i.indpred, i.indrelid, true) \
+      pg_catalog.pg_get_expr(i.indpred, i.indrelid, true), \
+      ARRAY(SELECT CASE WHEN i.indkey[k] OPERATOR(pg_catalog.<>) 0 OR i.indcollation[k] OPERATOR(pg_catalog.=) '0'::pg_catalog.oid THEN 0 \
+        WHEN ",
+    domain_collation!(),
+    " THEN 2 ELSE 1 END ",
+    key_parts!(),
+    " ORDER BY k) \
     FROM (SELECT DISTINCT n.name FROM ",
     names!("$1::pg_catalog.text[]", "$2::pg_catalog.int4", "n"),
     ") AS x \
@@ -425,14 +497,24 @@ pub const UNIQUE_KEYS_QUERY: &str = concat!(
             AND m.amoprighttype OPERATOR(pg_catalog.=) oc.opcintype AND m.amopstrategy OPERATOR(pg_catalog.=) 3 AND m.amopopr OPERATOR(pg_catalog.=) dm.amopopr)) \
       AND NOT EXISTS (SELECT 1 ",
     key_parts!(),
-    " WHERE NOT CASE WHEN i.indkey[k] OPERATOR(pg_catalog.=) 0 THEN i.indcollation[k] OPERATOR(pg_catalog.=) '0'::pg_catalog.oid OR ( \
-        pg_catalog.pg_get_indexdef(i.indexrelid, k OPERATOR(pg_catalog.+) 1, true) OPERATOR(pg_catalog.!~*) 'collate'::pg_catalog.text \
-        AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d \
-          JOIN pg_catalog.pg_attribute r ON r.attrelid OPERATOR(pg_catalog.=) d.refobjid AND r.attnum OPERATOR(pg_catalog.=) d.refobjsubid \
-          JOIN pg_catalog.pg_collation o ON o.oid OPERATOR(pg_catalog.=) r.attcollation \
+    " WHERE NOT CASE WHEN i.indkey[k] OPERATOR(pg_catalog.=) 0 THEN i.indcollation[k] OPERATOR(pg_catalog.=) '0'::pg_catalog.oid \
+        OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d \
+          JOIN pg_catalog.pg_collation o ON o.oid OPERATOR(pg_catalog.=) CASE \
+            WHEN d.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_collation'::pg_catalog.regclass::pg_catalog.oid THEN d.refobjid \
+            WHEN d.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass::pg_catalog.oid THEN (SELECT r.attcollation FROM pg_catalog.pg_attribute r \
+              WHERE r.attrelid OPERATOR(pg_catalog.=) d.refobjid AND r.attnum OPERATOR(pg_catalog.=) d.refobjsubid) \
+            ELSE (SELECT t.typcollation FROM pg_catalog.pg_type t WHERE t.oid OPERATOR(pg_catalog.=) CASE \
+              WHEN d.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_type'::pg_catalog.regclass::pg_catalog.oid THEN d.refobjid \
+              WHEN d.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_proc'::pg_catalog.regclass::pg_catalog.oid THEN (SELECT p.prorettype FROM pg_catalog.pg_proc p WHERE p.oid OPERATOR(pg_catalog.=) d.refobjid) \
+              WHEN d.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_operator'::pg_catalog.regclass::pg_catalog.oid THEN (SELECT p.oprresult FROM pg_catalog.pg_operator p WHERE p.oid OPERATOR(pg_catalog.=) d.refobjid) END) END \
           WHERE d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass::pg_catalog.oid AND d.objid OPERATOR(pg_catalog.=) i.indexrelid \
-            AND d.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass::pg_catalog.oid \
-            AND d.refobjsubid OPERATOR(pg_catalog.>) 0 AND NOT o.collisdeterministic)) \
+            AND NOT o.collisdeterministic) \
+        AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute r JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) r.atttypid \
+          JOIN pg_catalog.pg_collation o ON o.oid OPERATOR(pg_catalog.=) t.typcollation \
+          WHERE r.attrelid OPERATOR(pg_catalog.=) i.indexrelid AND r.attnum OPERATOR(pg_catalog.=) (k OPERATOR(pg_catalog.+) 1) AND NOT o.collisdeterministic) \
+        OR ",
+    domain_collation!(),
+    " \
       ELSE i.indcollation[k] OPERATOR(pg_catalog.=) a.attcollation OR ( \
         coalesce((SELECT o.collisdeterministic FROM pg_catalog.pg_collation o WHERE o.oid OPERATOR(pg_catalog.=) i.indcollation[k]), true) \
         AND coalesce((SELECT o.collisdeterministic FROM pg_catalog.pg_collation o WHERE o.oid OPERATOR(pg_catalog.=) a.attcollation), true)) END) \
@@ -463,7 +545,8 @@ pub const COLUMNS_QUERY: &str = concat!(
 );
 
 /// `$1` is `text[]` of function names: `(proname, has a set-returning overload, has a volatile
-/// overload, has a user's or an extension's `language sql` overload not labelled volatile)`, an
+/// overload, has a user's or an extension's `language sql` overload not labelled volatile, has an
+/// overload of a user's or an extension's)`, an
 /// aggregate volatile where a function it runs is, whatever its own label, which Postgres writes as
 /// immutable for every aggregate. The label of a `language sql` function is only its author's word,
 /// which its body may belie ([`crate::bodies::belied_labels`]).
@@ -472,7 +555,8 @@ pub const FUNCTIONS_QUERY: &str = "SELECT p.proname::pg_catalog.text, pg_catalog
         ON f.oid OPERATOR(pg_catalog.=) ANY (ARRAY[a.aggtransfn::pg_catalog.oid, a.aggfinalfn::pg_catalog.oid, a.aggcombinefn::pg_catalog.oid, a.aggmtransfn::pg_catalog.oid, a.aggminvtransfn::pg_catalog.oid, a.aggmfinalfn::pg_catalog.oid]) \
         WHERE a.aggfnoid::pg_catalog.oid OPERATOR(pg_catalog.=) p.oid AND f.provolatile OPERATOR(pg_catalog.=) 'v'::pg_catalog.\"char\")), \
     pg_catalog.bool_or(p.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND p.provolatile OPERATOR(pg_catalog.<>) 'v'::pg_catalog.\"char\" \
-      AND EXISTS (SELECT 1 FROM pg_catalog.pg_language l WHERE l.oid OPERATOR(pg_catalog.=) p.prolang AND l.lanname OPERATOR(pg_catalog.=) 'sql'::pg_catalog.name)) \
+      AND EXISTS (SELECT 1 FROM pg_catalog.pg_language l WHERE l.oid OPERATOR(pg_catalog.=) p.prolang AND l.lanname OPERATOR(pg_catalog.=) 'sql'::pg_catalog.name)), \
+    pg_catalog.bool_or(p.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid) \
     FROM pg_catalog.pg_proc p WHERE p.proname::pg_catalog.text OPERATOR(pg_catalog.=) ANY ($1::pg_catalog.text[]) GROUP BY p.proname";
 
 /// Every operator some set-returning function implements.
@@ -483,13 +567,133 @@ pub const SET_RETURNING_OPERATORS_QUERY: &str = "SELECT DISTINCT o.oprname::pg_c
 pub const SET_RETURNING_ATTRIBUTES_QUERY: &str = "SELECT DISTINCT p.proname::pg_catalog.text FROM pg_catalog.pg_proc p \
     WHERE p.proretset AND p.pronargs OPERATOR(pg_catalog.>=) '1'::pg_catalog.int2 AND p.pronargs OPERATOR(pg_catalog.-) p.pronargdefaults OPERATOR(pg_catalog.<=) '1'::pg_catalog.int2";
 
+/// The answers the proofs have given while one public proof runs ([`answering`]), by what each was
+/// asked. A statement nested in another is asked about from every level around it, by several
+/// proofs and from several places in each: whether a FROM item is one row and then what its keys
+/// are, the items of a join and then the same items again for a DISTINCT or a GROUP BY, a WITH
+/// query's rows by its name and again as a FROM item. Proved anew each time it is asked, a
+/// statement's work would double with each level of nesting around it; kept, each statement is
+/// proved once in each scope it is read in.
+#[derive(Default)]
+struct Answers {
+    exactly_one: HashMap<Asked, Result<(), String>>,
+    at_most_one: HashMap<Asked, Result<(), String>>,
+    keys: HashMap<Asked, Vec<Key>>,
+    /// The trees the proofs parse from text (a view's statement, an enclosing WITH query's), one
+    /// per text ([`view_select`]), and the SELECTs of INSERTs read with the INSERT's WITH clause
+    /// ([`inserted_rows`]), one per INSERT, each kept to the end of the run: so no statement a proof
+    /// asked about is freed while it runs, and its address names it, and it alone, for the whole run.
+    parsed: HashMap<String, Rc<crate::stack::Parsed>>,
+    inserted: HashMap<usize, Rc<SelectStmt>>,
+}
+
+/// What an answer turns on, past what every proof of one public proof shares (the catalog's facts
+/// and the trust): the statement, by its address, which [`Answers`] keeps for the run, how it is
+/// read, the dialect, and what the catalog says of the statements around it, which is all a proof
+/// changes of the catalog it was given ([`Catalog::scoped`], [`Catalog::for_view`],
+/// [`enclosing_body`]; `row_fields` it only clears).
+#[derive(PartialEq, Eq, Hash)]
+struct Asked {
+    statement: usize,
+    reading: Reading,
+    dialect: Dialect,
+    enclosing_ctes: Vec<String>,
+    enclosing_bodies: Vec<(String, Option<String>, Vec<String>, usize)>,
+    nested: bool,
+    row_fields: bool,
+}
+
+/// How a proof reads a statement: as written, or without a clause that only ever removes rows,
+/// in place of a copy of the statement without it, whose nested statements would be copies too,
+/// proved anew.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Reading {
+    Whole,
+    /// Without its LIMIT and its OFFSET: what it returns with them is a subset of what it returns
+    /// without.
+    Unlimited,
+    /// Without its DISTINCT, for the keys of its FROM's rows, which DISTINCT only thins out.
+    Indistinct,
+}
+
+thread_local! {
+    static ANSWERS: RefCell<Option<Answers>> = const { RefCell::new(None) };
+}
+
+/// Run one public proof with answers of its own: one run inside another, under another catalog,
+/// keeps none of the other's, and leaves them as they were. The statement it proves must outlive
+/// the run, as every statement asked about does ([`Asked`]).
+fn answering<T>(prove: impl FnOnce() -> T) -> T {
+    struct Outer(Option<Answers>);
+    impl Drop for Outer {
+        fn drop(&mut self) {
+            let outer = self.0.take();
+            ANSWERS.with(|answers| *answers.borrow_mut() = outer);
+        }
+    }
+    let _outer = Outer(ANSWERS.with(|answers| answers.borrow_mut().replace(Answers::default())));
+    prove()
+}
+
+/// What `prove` answers for `s` under `catalog`, proved once in each [`answering`] run, and anew
+/// outside one. `table` is where the answers of `prove`'s kind are kept.
+fn answered<T: Clone>(table: fn(&mut Answers) -> &mut HashMap<Asked, T>, s: &SelectStmt, reading: Reading, dialect: Dialect, catalog: &Catalog, prove: impl FnOnce() -> T) -> T {
+    let running = ANSWERS.with(|answers| answers.borrow().is_some());
+    if !running {
+        return prove();
+    }
+    let asked = Asked {
+        statement: s as *const SelectStmt as usize,
+        reading,
+        dialect,
+        enclosing_ctes: catalog.enclosing_ctes.clone(),
+        enclosing_bodies: catalog.enclosing_bodies.clone(),
+        nested: catalog.nested,
+        row_fields: catalog.row_fields.is_some(),
+    };
+    if let Some(answer) = ANSWERS.with(|answers| answers.borrow_mut().as_mut().and_then(|answers| table(answers).get(&asked).cloned())) {
+        return answer;
+    }
+    #[cfg(test)]
+    tests::PROOFS.set(tests::PROOFS.get() + 1);
+    let answer = prove();
+    ANSWERS.with(|answers| {
+        if let Some(answers) = answers.borrow_mut().as_mut() {
+            table(answers).insert(asked, answer.clone());
+        }
+    });
+    answer
+}
+
+/// `f` of the SELECT `make` makes of a SELECT `s` and the WITH clause it reads, an INSERT's SELECT
+/// and the INSERT's or a WHERE's subquery and its statement's: made once in each [`answering`] run
+/// and kept to its end, so that every proof reads the one statement ([`Asked`]); made anew outside
+/// one.
+fn inserted<T>(s: &SelectStmt, make: impl FnOnce() -> SelectStmt, f: impl FnOnce(&SelectStmt) -> T) -> T {
+    let key = s as *const SelectStmt as usize;
+    let kept = ANSWERS.with(|answers| answers.borrow().as_ref().map(|answers| answers.inserted.get(&key).cloned()));
+    match kept {
+        None => f(&make()),
+        Some(Some(statement)) => f(&statement),
+        Some(None) => {
+            let statement = Rc::new(make());
+            ANSWERS.with(|answers| {
+                if let Some(answers) = answers.borrow_mut().as_mut() {
+                    answers.inserted.insert(key, statement.clone());
+                }
+            });
+            f(&statement)
+        }
+    }
+}
+
 /// Prove that one rewritten statement (placeholders already `$n` or `?n`) returns exactly one
 /// row, or say why the build cannot, worded to finish a sentence: "a WHERE with no FROM can
 /// remove the row". `trust` is the describer's ([`crate::describe::Describer::trust`]); `catalog`
 /// is read on Postgres only.
 pub fn exactly_one(sql: &str, dialect: Dialect, trust: &Trust, catalog: &Catalog) -> Result<(), String> {
     let s = one_select(sql, dialect)?;
-    exactly_one_select(&s, dialect, trust, &with_fields(&s, catalog))
+    answering(|| exactly_one_select(&s, dialect, trust, &with_fields(&s, catalog)))
 }
 
 /// The catalog for a proof that starts from a statement's text, with the columns the statement's
@@ -501,10 +705,22 @@ fn with_fields(s: &SelectStmt, catalog: &Catalog) -> Catalog {
 }
 
 fn exactly_one_select(s: &SelectStmt, dialect: Dialect, trust: &Trust, catalog: &Catalog) -> Result<(), String> {
-    if (s.limit_count.is_some() || s.limit_offset.is_some()) && limit_keeps_a_row(s) {
-        return exactly_one_select(&unlimited(s), dialect, trust, catalog);
+    exactly_one_read(s, Reading::Whole, dialect, trust, catalog)
+}
+
+/// [`exactly_one_select`] of `s` read as `reading` says.
+fn exactly_one_read(s: &SelectStmt, reading: Reading, dialect: Dialect, trust: &Trust, catalog: &Catalog) -> Result<(), String> {
+    answered(|answers| &mut answers.exactly_one, s, reading, dialect, catalog, || exactly_one_anew(s, reading, dialect, trust, catalog))
+}
+
+fn exactly_one_anew(s: &SelectStmt, reading: Reading, dialect: Dialect, trust: &Trust, catalog: &Catalog) -> Result<(), String> {
+    #[cfg(test)]
+    tests::EXACT_PROOFS.set(tests::EXACT_PROOFS.get() + 1);
+    let limited = reading != Reading::Unlimited;
+    if limited && (s.limit_count.is_some() || s.limit_offset.is_some()) && limit_keeps_a_row(s) {
+        return exactly_one_read(s, Reading::Unlimited, dialect, trust, catalog);
     }
-    if !infer::single_row(s) {
+    if !(if limited { infer::single_row(s) } else { infer::single_row_unlimited(s) }) {
         return Err(not_one_row_shaped(s).to_string());
     }
     if s.into_clause.is_some() {
@@ -522,7 +738,7 @@ fn exactly_one_select(s: &SelectStmt, dialect: Dialect, trust: &Trust, catalog: 
         Level::of(&s.from_clause, &withs, &catalog.columns)
     });
     // The type of a column an aggregate's argument reads, which says it is no row.
-    let from = From::read(s, catalog);
+    let mut from = From::read(s, catalog);
     let aggregates = s.target_list.iter().any(|target| match target.node.as_ref() {
         Some(NodeEnum::ResTarget(rt)) => rt.val.as_deref().is_some_and(|val| infer::aggregates(val, dialect, trust, level.as_ref(), catalog.row_fields.as_ref(), &|n| from.node_type(n, catalog))),
         _ => false,
@@ -548,7 +764,12 @@ fn exactly_one_select(s: &SelectStmt, dialect: Dialect, trust: &Trust, catalog: 
     if !s.locking_clause.is_empty() {
         return Err("a locking clause can skip a locked row".into());
     }
-    one_row(s, dialect, trust, catalog)
+    // `never_empty` proved exactly one row for every subquery it visited. It visited both sides
+    // of an inner join and only the preserved side of an outer join.
+    for item in &mut from.items {
+        item.proven_one = !item.nullable && matches!(item.source, Source::With(_, false) | Source::Subquery(..));
+    }
+    one_row(s, &from, dialect, trust, catalog)
 }
 
 /// Why a FROM item, with what it joins, may return no row; `Ok` when it returns at least one row
@@ -570,10 +791,10 @@ fn never_empty(node: &protobuf::Node, s: &SelectStmt, dialect: Dialect, trust: &
             });
             match cte {
                 Some((cte, false)) => {
-                    let enclosed = catalog.enclosed(&with_names(s));
+                    let inside = catalog.inside(s.with_clause.as_ref(), Some(cte.as_ref()));
                     let one = match cte.ctequery.as_deref().and_then(|q| q.node.as_ref()) {
-                        Some(NodeEnum::SelectStmt(inner)) => exactly_one_select(inner, dialect, trust, &enclosed),
-                        Some(body @ (NodeEnum::InsertStmt(_) | NodeEnum::UpdateStmt(_) | NodeEnum::DeleteStmt(_))) => match dml_node(body, trust, &enclosed) {
+                        Some(NodeEnum::SelectStmt(inner)) => exactly_one_select(inner, dialect, trust, &inside),
+                        Some(body @ (NodeEnum::InsertStmt(_) | NodeEnum::UpdateStmt(_) | NodeEnum::DeleteStmt(_))) => match dml_node(body, trust, &inside) {
                             Some(Ok(Cardinality::One)) => Ok(()),
                             Some(Ok(Cardinality::AtMostOne)) => Err("the write may change no row".to_string()),
                             Some(Err(why)) => Err(why),
@@ -590,7 +811,7 @@ fn never_empty(node: &protobuf::Node, s: &SelectStmt, dialect: Dialect, trust: &
             }
         }
         Some(NodeEnum::RangeSubselect(r)) => match r.subquery.as_deref().and_then(|n| n.node.as_ref()) {
-            Some(NodeEnum::SelectStmt(sub)) => exactly_one_select(sub, dialect, trust, &catalog.enclosed(&with_names(s)))
+            Some(NodeEnum::SelectStmt(sub)) => exactly_one_select(sub, dialect, trust, &catalog.inside(s.with_clause.as_ref(), None))
                 .map_err(|why| format!("the subquery `{}` may return no row, or several: {why}", r.alias.as_ref().map_or("", |a| a.aliasname.as_str()))),
             _ => Err(ROWS.into()),
         },
@@ -693,12 +914,6 @@ fn limit_keeps_a_row(s: &SelectStmt) -> bool {
     count && offset
 }
 
-/// A statement without its LIMIT and its OFFSET, which only ever remove rows: what it returns
-/// with them is a subset of what it returns without.
-fn unlimited(s: &SelectStmt) -> SelectStmt {
-    SelectStmt { limit_count: None, limit_offset: None, limit_option: protobuf::LimitOption::Default as i32, ..s.clone() }
-}
-
 /// Prove that one rewritten statement returns **at most** one row — no row, or one — or say why
 /// the build cannot, worded to finish a sentence the same way [`exactly_one`]'s does.
 ///
@@ -727,27 +942,38 @@ pub fn at_most_one(sql: &str, dialect: Dialect, trust: &Trust, catalog: &Catalog
 
 fn at_most_one_here(sql: &str, dialect: Dialect, trust: &Trust, catalog: &Catalog) -> Result<(), String> {
     let s = one_select(sql, dialect)?;
-    at_most_one_select(&s, dialect, trust, &with_fields(&s, catalog))
+    answering(|| at_most_one_select(&s, dialect, trust, &with_fields(&s, catalog)))
 }
 
 fn at_most_one_select(s: &SelectStmt, dialect: Dialect, trust: &Trust, catalog: &Catalog) -> Result<(), String> {
-    // A negative LIMIT is an error on Postgres and no limit at all on SQLite.
-    if const_limit(s).is_some_and(|n| (0..=1).contains(&n)) {
-        return Ok(());
+    at_most_one_read(s, Reading::Whole, dialect, trust, catalog)
+}
+
+/// [`at_most_one_select`] of `s` read as `reading` says.
+fn at_most_one_read(s: &SelectStmt, reading: Reading, dialect: Dialect, trust: &Trust, catalog: &Catalog) -> Result<(), String> {
+    answered(|answers| &mut answers.at_most_one, s, reading, dialect, catalog, || at_most_one_anew(s, reading, dialect, trust, catalog))
+}
+
+fn at_most_one_anew(s: &SelectStmt, reading: Reading, dialect: Dialect, trust: &Trust, catalog: &Catalog) -> Result<(), String> {
+    if reading != Reading::Unlimited {
+        // A negative LIMIT is an error on Postgres and no limit at all on SQLite.
+        if const_limit(s).is_some_and(|n| (0..=1).contains(&n)) {
+            return Ok(());
+        }
+        // Anything else is a LIMIT above one, or one written as an expression the build cannot
+        // read: like an OFFSET it only ever removes rows, so the bound is the one the statement
+        // has without them.
+        if s.limit_count.is_some() || s.limit_offset.is_some() {
+            return at_most_one_read(s, Reading::Unlimited, dialect, trust, catalog);
+        }
     }
-    // Anything else is a LIMIT above one, or one written as an expression the build cannot read:
-    // like an OFFSET it only ever removes rows, so the bound is the one the statement has
-    // without them.
-    if s.limit_count.is_some() || s.limit_offset.is_some() {
-        return at_most_one_select(&unlimited(s), dialect, trust, catalog);
-    }
-    if exactly_one_select(s, dialect, trust, catalog).is_ok() {
+    if exactly_one_read(s, reading, dialect, trust, catalog).is_ok() {
         return Ok(());
     }
     // An INTERSECT returns only rows both arms return, and an EXCEPT only rows of its left arm,
     // with ALL or without: at most one row when an arm it draws every row from is.
     if let (Some(left), Some(right)) = (s.larg.as_deref(), s.rarg.as_deref()) {
-        let inner = catalog.enclosed(&with_names(s));
+        let inner = catalog.inside(s.with_clause.as_ref(), None);
         let arm = |a: &SelectStmt| at_most_one_select(a, dialect, trust, &inner).is_ok();
         if s.op == protobuf::SetOperation::SetopIntersect as i32 && (arm(left) || arm(right)) {
             return Ok(());
@@ -775,8 +1001,8 @@ fn at_most_one_select(s: &SelectStmt, dialect: Dialect, trust: &Trust, catalog: 
     // A WITH query of any number of rows may still be pinned to one by a key of its own.
     match cte_passthrough(s, dialect, trust, catalog) {
         Some(Ok(_)) => Ok(()),
-        Some(Err(why)) => one_row(s, dialect, trust, catalog).map_err(|_| why),
-        None => one_row(s, dialect, trust, catalog),
+        Some(Err(why)) => one_row(s, &From::read(s, catalog), dialect, trust, catalog).map_err(|_| why),
+        None => one_row(s, &From::read(s, catalog), dialect, trust, catalog),
     }
 }
 
@@ -803,16 +1029,16 @@ fn cte_passthrough(s: &SelectStmt, dialect: Dialect, trust: &Trust, catalog: &Ca
         }
     }
     let body = cte.ctequery.as_deref()?.node.as_ref()?;
-    let enclosed = catalog.enclosed(&with_names(s));
+    let inside = catalog.inside(s.with_clause.as_ref(), Some(cte.as_ref()));
     let inner = match body {
-        NodeEnum::SelectStmt(inner) => match exactly_one_select(inner, dialect, trust, &enclosed) {
+        NodeEnum::SelectStmt(inner) => match exactly_one_select(inner, dialect, trust, &inside) {
             Ok(()) => Ok(Cardinality::One),
-            Err(why) => match at_most_one_select(inner, dialect, trust, &enclosed) {
+            Err(why) => match at_most_one_select(inner, dialect, trust, &inside) {
                 Ok(()) => Ok(Cardinality::AtMostOne),
                 Err(_) => Err(format!("the WITH query `{}` returns any number of rows: {why}", rv.relname)),
             },
         },
-        NodeEnum::InsertStmt(_) | NodeEnum::UpdateStmt(_) | NodeEnum::DeleteStmt(_) => match dml_node(body, trust, catalog) {
+        NodeEnum::InsertStmt(_) | NodeEnum::UpdateStmt(_) | NodeEnum::DeleteStmt(_) => match dml_node(body, trust, &inside) {
             Some(r) => r.map_err(|why| format!("the WITH query `{}` returns any number of rows: {why}", rv.relname)),
             None => return None,
         },
@@ -898,7 +1124,8 @@ fn output(s: &SelectStmt, n: i32) -> Option<&protobuf::Node> {
 struct From<'a> {
     items: Vec<Item<'a>>,
     conjuncts: Vec<Conjunct<'a>>,
-    /// The names of the statement's WITH queries, which a subquery's FROM may read too.
+    /// The names of the statement's own and enclosing WITH queries, for resolving unqualified
+    /// references. Only `with` introduces names when descending into a child statement.
     ctes: Vec<String>,
     /// The column names a USING join merges, and whether a NATURAL join merges any: a bare such
     /// name reads the merged column, which is of a type common to both sides and neither one's.
@@ -908,6 +1135,23 @@ struct From<'a> {
     refused: Option<&'static str>,
     /// The statement's own WITH queries, whose statements a subquery or a WITH query reads.
     with: Option<&'a protobuf::WithClause>,
+    /// The conjuncts `col IN (subquery)` whose subquery returns one row at most, by address: one
+    /// value, as `col = (subquery)` is. Proved as the closure starts ([`From::determined_from`]),
+    /// which has what the proof of a subquery reads.
+    one_row_ins: OnceCell<HashSet<usize>>,
+}
+
+/// What the walk of a subquery knows of one of its FROM items' columns ([`From::scope_of`]).
+#[derive(Clone)]
+enum Scoped {
+    /// A table or a view the catalog names, whose columns it gives.
+    Relation(String),
+    /// A WITH query of the statement's own, with every column's name.
+    Columns(Vec<String>),
+    /// A WITH query the subquery defines itself, read by no name here: it only shadows.
+    OwnWith,
+    /// Anything else: a bare name beside it cannot be placed.
+    Unknown,
 }
 
 /// One FROM item.
@@ -918,6 +1162,9 @@ struct Item<'a> {
     /// Whether an outer join can null-extend it: the right side of a LEFT JOIN, the left of a
     /// RIGHT JOIN, inside either.
     nullable: bool,
+    /// A WITH query or subquery already proved exactly one row by `never_empty`. For LATERAL,
+    /// that is one row per row of its inputs.
+    proven_one: bool,
     /// Whether its alias renames its columns (`users u (a, b)`), so a column's name is not the
     /// catalog's.
     renamed: bool,
@@ -960,9 +1207,8 @@ fn conjuncts_of(node: &protobuf::Node) -> Vec<&protobuf::Node> {
 
 impl<'a> From<'a> {
     fn read(s: &'a SelectStmt, catalog: &Catalog) -> From<'a> {
-        let mut ctes = with_names(s);
-        ctes.extend(catalog.enclosing_ctes.iter().cloned());
-        let mut from = From { items: Vec::new(), conjuncts: Vec::new(), ctes, using: Vec::new(), natural: false, refused: None, with: s.with_clause.as_ref() };
+        let ctes = with_names(s.with_clause.as_ref()).chain(catalog.enclosing_ctes.iter()).cloned().collect();
+        let mut from = From { items: Vec::new(), conjuncts: Vec::new(), ctes, using: Vec::new(), natural: false, refused: None, with: s.with_clause.as_ref(), one_row_ins: OnceCell::new() };
         for item in &s.from_clause {
             from.flatten(item, s.with_clause.as_ref(), false);
         }
@@ -975,13 +1221,14 @@ impl<'a> From<'a> {
     }
 
     /// An UPDATE's or a DELETE's target, the first item, with what its FROM or USING joins and the
-    /// WHERE's conjuncts.
-    fn target(rv: &'a protobuf::RangeVar, where_clause: Option<&'a protobuf::Node>, with: Option<&'a protobuf::WithClause>, joined: &'a [protobuf::Node]) -> From<'a> {
-        let ctes = with.iter().flat_map(|w| w.ctes.iter().filter_map(cte_name).cloned()).collect();
+    /// WHERE's conjuncts. A name it joins is a WITH query where one of its own or of an enclosing
+    /// statement's has it, never the table of the name.
+    fn target(rv: &'a protobuf::RangeVar, where_clause: Option<&'a protobuf::Node>, with: Option<&'a protobuf::WithClause>, joined: &'a [protobuf::Node], catalog: &Catalog) -> From<'a> {
+        let ctes = with_names(with).chain(catalog.enclosing_ctes.iter()).cloned().collect();
         let (alias, renamed) = rv.alias.as_ref().map_or_else(|| (rv.relname.clone(), false), |a| (a.aliasname.clone(), !a.colnames.is_empty()));
-        let item = Item { alias, source: Source::Relation(rv), nullable: false, renamed, columns: Vec::new() };
+        let item = Item { alias, source: Source::Relation(rv), nullable: false, proven_one: false, renamed, columns: Vec::new() };
         let conjuncts = where_clause.into_iter().flat_map(conjuncts_of).map(|node| Conjunct { node, may_pin: None, inner: true }).collect();
-        let mut from = From { items: vec![item], conjuncts, ctes, using: Vec::new(), natural: false, refused: None, with };
+        let mut from = From { items: vec![item], conjuncts, ctes, using: Vec::new(), natural: false, refused: None, with, one_row_ins: OnceCell::new() };
         for item in joined {
             from.flatten(item, with, false);
         }
@@ -1005,7 +1252,7 @@ impl<'a> From<'a> {
                     None if rv.schemaname.is_empty() && self.ctes.contains(&rv.relname) => Source::Enclosing(rv.relname.clone()),
                     None => Source::Relation(rv),
                 };
-                self.items.push(Item { alias, source, nullable, renamed, columns: columns(rv.alias.as_ref()) });
+                self.items.push(Item { alias, source, nullable, proven_one: false, renamed, columns: columns(rv.alias.as_ref()) });
             }
             Some(NodeEnum::RangeSubselect(r)) => {
                 let (alias, renamed) = r.alias.as_ref().map(named).unwrap_or_default();
@@ -1013,7 +1260,7 @@ impl<'a> From<'a> {
                     Some(NodeEnum::SelectStmt(sub)) => Source::Subquery(sub, r.lateral),
                     _ => Source::Opaque,
                 };
-                self.items.push(Item { alias, source, nullable, renamed, columns: columns(r.alias.as_ref()) });
+                self.items.push(Item { alias, source, nullable, proven_one: false, renamed, columns: columns(r.alias.as_ref()) });
             }
             Some(NodeEnum::JoinExpr(j)) => {
                 use protobuf::JoinType;
@@ -1076,7 +1323,7 @@ impl<'a> From<'a> {
                     _ => Source::Opaque,
                 };
                 match alias {
-                    Some(alias) => self.items.push(Item { alias, source, nullable, renamed: true, columns: Vec::new() }),
+                    Some(alias) => self.items.push(Item { alias, source, nullable, proven_one: false, renamed: true, columns: Vec::new() }),
                     None => self.refused = Some("a FROM item the engine cannot name"),
                 }
             }
@@ -1092,13 +1339,16 @@ impl<'a> From<'a> {
     }
 
     /// The keys of each subquery, WITH query and view, by item, read from its statement
-    /// ([`output_keys`]): they pin it as a unique index pins a table. None for a table.
-    fn derived_keys(&self, dialect: Dialect, trust: &Trust, catalog: &Catalog) -> Vec<Vec<Key>> {
+    /// ([`output_keys`]): they pin it as a unique index pins a table. None for a table or an item
+    /// already proved to return one row. Reading the keys on demand lets a direct row bound
+    /// settle an item without walking its statement again.
+    fn derived_keys<'f>(&'f self, dialect: Dialect, trust: &'f Trust, catalog: &'f Catalog) -> Vec<impl Deref<Target = Vec<Key>> + 'f> {
         (0..self.items.len())
-            .map(|i| match &self.items[i].source {
+            .map(|i| LazyCell::new(move || match &self.items[i].source {
+                _ if self.items[i].proven_one => Vec::new(),
                 Source::Relation(rv) if !catalog.views.contains_key(&catalog_name(rv)) => Vec::new(),
                 _ => self.item_keys(i, dialect, trust, catalog),
-            })
+            }))
             .collect()
     }
 
@@ -1106,8 +1356,24 @@ impl<'a> From<'a> {
     /// one item alone, whether every row of it meets one row at most of each other item. `keys`
     /// are [`From::derived_keys`].
     #[allow(clippy::too_many_arguments)]
-    fn determined_from(&self, mut done: Vec<bool>, keys: &[Vec<Key>], constant: bool, dialect: Dialect, trust: &Trust, catalog: &Catalog) -> Vec<bool> {
+    fn determined_from(&self, mut done: Vec<bool>, keys: &[impl Deref<Target = Vec<Key>>], constant: bool, dialect: Dialect, trust: &Trust, catalog: &Catalog) -> Vec<bool> {
         let n = self.items.len();
+        self.one_row_ins.get_or_init(|| {
+            // The subquery reads the statement's WITH queries as its own, so the proof reads their
+            // bodies: `id IN (SELECT id FROM input)` is one row where `input` is.
+            let inside = catalog.inside(self.with, None);
+            // A view's body is no part of the subquery's text, which the walk for volatile calls reads
+            // ([`equality_bounds`]); and unlike `col = (subquery)`, run once, `col IN (subquery)` can
+            // be a join that runs the subquery again for each row it meets.
+            let bounded = |sub: &SelectStmt| {
+                !reads_view(sub, catalog)
+                    && match self.with {
+                        Some(with) if sub.with_clause.is_none() => inserted(sub, || SelectStmt { with_clause: Some(with.clone()), ..sub.clone() }, |s| at_most_one_select(s, dialect, trust, &inside).is_ok()),
+                        _ => at_most_one_select(sub, dialect, trust, &inside).is_ok(),
+                    }
+            };
+            self.conjuncts.iter().filter_map(|c| one_row_in(c.node).filter(|(_, sub)| bounded(sub)).map(|_| c.node as *const protobuf::Node as usize)).collect()
+        });
         // The items of one row at most per row of the rest (rule 4).
         let per_row: Vec<bool> = self
             .items
@@ -1119,8 +1385,13 @@ impl<'a> From<'a> {
                 _ => false,
             })
             .collect();
+        // The catalog each WITH query's and subquery's statement is read in, made once.
+        let scopes: Vec<OnceCell<Catalog>> = (0..n).map(|_| OnceCell::new()).collect();
+        let inside = |i: usize| scopes[i].get_or_init(|| self.inside(i, catalog));
+        let varies = self.varying_items(catalog);
         loop {
             let mut changed = false;
+            let steady: Vec<bool> = done.iter().zip(&varies).map(|(d, v)| *d && !v).collect();
             for i in 0..n {
                 if done[i] {
                     continue;
@@ -1128,13 +1399,14 @@ impl<'a> From<'a> {
                 let item = &self.items[i];
                 let rest = || (0..n).all(|j| j == i || done[j] || (!constant && per_row[j]));
                 let pinned = match &item.source {
+                    _ if item.proven_one => !per_row[i] || rest(),
                     Source::Relation(_) if per_row[i] => !constant && rest(),
-                    Source::Relation(rv) => self.key_pinned(i, rv, &done, constant, catalog) || self.derived_pinned(i, &keys[i], &done, constant, catalog),
+                    Source::Relation(rv) => self.key_pinned(i, rv, &steady, constant, catalog) || self.derived_pinned(i, &keys[i], &steady, constant, catalog),
                     _ if constant && item.nullable => false,
-                    Source::With(cte, recursive) => !*recursive && (with_query_at_most_one(cte, dialect, trust, &catalog.enclosed(&self.ctes)) || self.derived_pinned(i, &keys[i], &done, constant, catalog)),
-                    Source::Subquery(sub, lateral) => (!*lateral || rest()) && (at_most_one_select(sub, dialect, trust, &catalog.enclosed(&self.ctes)).is_ok() || self.derived_pinned(i, &keys[i], &done, constant, catalog)),
+                    Source::With(cte, recursive) => !*recursive && (with_query_at_most_one(cte, dialect, trust, inside(i)) || self.derived_pinned(i, &keys[i], &steady, constant, catalog)),
+                    Source::Subquery(sub, lateral) => (!*lateral || rest()) && (at_most_one_select(sub, dialect, trust, inside(i)).is_ok() || self.derived_pinned(i, &keys[i], &steady, constant, catalog)),
                     Source::Function(f) => !constant && rest() && one_row_function(f, catalog).is_ok(),
-                    Source::Enclosing(_) => self.derived_pinned(i, &keys[i], &done, constant, catalog),
+                    Source::Enclosing(_) => self.derived_pinned(i, &keys[i], &steady, constant, catalog),
                     Source::Opaque => false,
                 };
                 if pinned {
@@ -1198,15 +1470,38 @@ impl<'a> From<'a> {
             columns
         };
         match &item.source {
-            Source::Subquery(sub, _) => Some(f(sub, &catalog.scoped(&self.ctes, self.with, None), &item.columns)),
+            Source::Subquery(sub, _) => Some(f(sub, &self.inside(i, catalog), &item.columns)),
             Source::With(cte, false) => {
                 let Some(NodeEnum::SelectStmt(body)) = cte.ctequery.as_deref().and_then(|q| q.node.as_ref()) else { return None };
-                let at = self.with.and_then(|w| w.ctes.iter().position(|c| matches!(c.node.as_ref(), Some(NodeEnum::CommonTableExpr(c)) if std::ptr::eq(c.as_ref(), *cte))));
                 let own: Vec<String> = cte.aliascolnames.iter().filter_map(field_name).map(String::from).collect();
-                Some(f(body, &catalog.scoped(&self.ctes, self.with, Some(at.unwrap_or(0))), &overlay(&own)))
+                Some(f(body, &self.inside(i, catalog), &overlay(&own)))
             }
             Source::Enclosing(name) => enclosing_body(catalog, name, |body, scope, own| f(body, scope, &overlay(own))),
             _ => None,
+        }
+    }
+
+    /// Which items' columns may differ from scan to scan however few rows they have: a subquery
+    /// or a view that calls something volatile, its views' definitions included
+    /// ([`varies_through_views`]), runs again where the plan scans it again, as the inner side of
+    /// a nested loop does. Such an item pins no other, and its columns are no one value to group
+    /// or to tell rows apart by. A WITH query that calls one is materialized, and read once.
+    fn varying_items(&self, catalog: &Catalog) -> Vec<bool> {
+        self.items
+            .iter()
+            .map(|item| match &item.source {
+                Source::Subquery(sub, _) => varies_through_views(&protobuf::Node { node: Some(NodeEnum::SelectStmt(Box::new((*sub).clone()))) }, catalog, VIEW_DEPTH),
+                Source::Relation(rv) => catalog.views.get(&catalog_name(rv)).is_some_and(|definition| view_varies(definition, catalog, VIEW_DEPTH)),
+                _ => false,
+            })
+            .collect()
+    }
+
+    /// The catalog the statement of subquery or WITH query `i` is read in ([`Catalog::inside`]).
+    fn inside(&self, i: usize, catalog: &Catalog) -> Catalog {
+        match &self.items[i].source {
+            Source::With(cte, _) => catalog.inside(self.with, Some(*cte)),
+            _ => catalog.inside(self.with, None),
         }
     }
 
@@ -1354,24 +1649,29 @@ impl<'a> From<'a> {
     /// [`From::equates`] for the column item `i` names `name`, which is `column` of `relation`.
     #[allow(clippy::too_many_arguments)]
     fn equates_as(&self, node: &protobuf::Node, i: usize, name: &str, relation: &str, column: &str, done: &[bool], catalog: &Catalog) -> bool {
+        let alias = &self.items[i].alias;
+        let is_part = |side: &protobuf::Node| match expression(name) {
+            Some(_) => !self.mentions_merged(side) && matches_expression(side, name, alias),
+            None => self.own(side, alias).as_deref() == Some(name),
+        };
+        let bounds = |value: &protobuf::Node| {
+            self.reads(value, catalog).is_some_and(|read| {
+                read.iter().all(|(j, read)| *j != i && (done[*j] || read.as_deref().is_some_and(|c| self.pinned_by_value(*j, c, catalog))))
+            }) && equality_bounds(catalog, relation, column, value, &|n| self.node_type(n, catalog))
+                && self.keeps_collation(relation, column, value, catalog)
+        };
+        // `col IN (subquery)` of one row at most compares `col` with that row's value, as
+        // `col = (subquery)` does, under the same operator and collation.
+        if let Some((test, sub)) = one_row_in(node) {
+            let proven = self.one_row_ins.get().is_some_and(|ins| ins.contains(&(node as *const protobuf::Node as usize)));
+            return proven && is_part(test) && bounds(&scalar_of(sub));
+        }
         let Some(NodeEnum::AExpr(e)) = node.node.as_ref() else { return false };
         if !is_equality(e) {
             return false;
         }
         let (Some(l), Some(r)) = (e.lexpr.as_deref(), e.rexpr.as_deref()) else { return false };
-        let alias = &self.items[i].alias;
-        let is_part = |side: &protobuf::Node| match name.strip_prefix('(') {
-            Some(_) => !self.mentions_merged(side) && matches_expression(side, name, alias),
-            None => self.own(side, alias).as_deref() == Some(name),
-        };
-        [(l, r), (r, l)].into_iter().any(|(side, value)| {
-            is_part(side)
-                && self.reads(value, catalog).is_some_and(|read| {
-                    read.iter().all(|(j, read)| *j != i && (done[*j] || read.as_deref().is_some_and(|c| self.pinned_by_value(*j, c, catalog))))
-                })
-                && equality_bounds(catalog, relation, column, value, &|n| self.node_type(n, catalog))
-                && self.keeps_collation(relation, column, value, catalog)
-        })
+        [(l, r), (r, l)].into_iter().any(|(side, value)| is_part(side) && bounds(value))
     }
 
     /// Whether `column = value` compares under the column's own collation, or one as strict. A
@@ -1499,12 +1799,14 @@ impl<'a> From<'a> {
         }
         if let Some(NodeEnum::ColumnRef(c)) = expr.node.as_ref() {
             let Some((i, column)) = self.column(c, catalog) else { return false };
+            let varies = self.varying_items(catalog);
+            let constant: Vec<bool> = constant.iter().zip(&varies).map(|(c, v)| *c && !v).collect();
             if constant[i] {
                 return true;
             }
             let Source::Relation(rv) = &self.items[i].source else { return false };
             let relation = catalog_name(rv);
-            return self.conjuncts.iter().any(|k| k.may_pin.is_none() && self.equates(k.node, i, &relation, &column, constant, catalog));
+            return self.conjuncts.iter().any(|k| k.may_pin.is_none() && self.equates(k.node, i, &relation, &column, &constant, catalog));
         }
         self.reads(expr, catalog).is_some_and(|read| read.is_empty()) && !calls_volatile(expr, catalog)
     }
@@ -1627,18 +1929,15 @@ impl<'a> From<'a> {
     }
 
     /// `inner` holds the scopes of the subqueries the walk is inside, innermost last: each the
-    /// names its FROM goes by, with the relation behind each where it is one the catalog knows.
-    fn walk_reads(&self, v: &Value, inner: &mut Vec<Vec<(String, Option<String>)>>, catalog: &Catalog, out: &mut Vec<(usize, Option<String>)>) -> Option<()> {
+    /// names its FROM goes by, with what the proof knows of each one's columns.
+    fn walk_reads(&self, v: &Value, inner: &mut Vec<Vec<(String, Scoped)>>, catalog: &Catalog, out: &mut Vec<(usize, Option<String>)>) -> Option<()> {
         match v {
             Value::Object(map) => {
                 if let Some(c) = map.get("ColumnRef") {
                     return self.place(c, inner, catalog, out);
                 }
                 if let Some(select) = map.get("SelectStmt") {
-                    inner.push(self.scope_of(select));
-                    let walked = select.as_object().into_iter().flat_map(|o| o.values()).try_for_each(|child| self.walk_reads(child, inner, catalog, out));
-                    inner.pop();
-                    return walked;
+                    return self.walk_select(select, inner, catalog, out);
                 }
                 map.values().try_for_each(|child| self.walk_reads(child, inner, catalog, out))
             }
@@ -1647,49 +1946,143 @@ impl<'a> From<'a> {
         }
     }
 
-    /// The names a subquery's FROM goes by, and the catalog relation behind each that is one.
-    fn scope_of(&self, select: &Value) -> Vec<(String, Option<String>)> {
-        let mut own: Vec<String> = Vec::new();
+    /// One SELECT of a subquery, each part in the scope SQL reads it in: its WITH queries' bodies
+    /// see the names of those queries and none of its FROM items; a join's ON sees the items that
+    /// join joins; a subquery or a function in its FROM sees none of its siblings, so a name it
+    /// reads and does not hold itself cannot be placed; the rest sees the whole FROM. A set
+    /// operation's arms are SELECTs of their own.
+    fn walk_select(&self, select: &Value, inner: &mut Vec<Vec<(String, Scoped)>>, catalog: &Catalog, out: &mut Vec<(usize, Option<String>)>) -> Option<()> {
+        let shadowed: Vec<String> = inner.iter().flatten().filter_map(|(name, s)| matches!(s, Scoped::OwnWith).then(|| name.clone())).collect();
+        let (scope, own) = self.scope_of(select, &shadowed);
+        let withs: Vec<(String, Scoped)> = scope.iter().filter(|(_, s)| matches!(s, Scoped::OwnWith)).map(|(name, _)| (name.clone(), Scoped::OwnWith)).collect();
+        let map = select.as_object()?;
+        if let Some(with) = map.get("with_clause") {
+            inner.push(withs.clone());
+            let walked = self.walk_reads(with, inner, catalog, out);
+            inner.pop();
+            walked?;
+        }
+        for item in map.get("from_clause").and_then(Value::as_array).into_iter().flatten() {
+            inner.push(withs.clone());
+            let walked = self.walk_from(item, &own, inner, catalog, out);
+            inner.pop();
+            walked?;
+        }
+        for arm in ["larg", "rarg"].into_iter().filter_map(|key| map.get(key)).filter(|arm| arm.is_object()) {
+            inner.push(withs.clone());
+            let walked = self.walk_select(arm, inner, catalog, out);
+            inner.pop();
+            walked?;
+        }
+        inner.push(scope);
+        let walked = map.iter().filter(|(key, _)| !matches!(key.as_str(), "with_clause" | "from_clause" | "larg" | "rarg")).try_for_each(|(_, v)| self.walk_reads(v, inner, catalog, out));
+        inner.pop();
+        walked
+    }
+
+    /// One item of a FROM the walk is inside ([`From::walk_select`]).
+    fn walk_from(&self, item: &Value, own: &[String], inner: &mut Vec<Vec<(String, Scoped)>>, catalog: &Catalog, out: &mut Vec<(usize, Option<String>)>) -> Option<()> {
+        let node = item.get("node")?;
+        if node.get("RangeVar").is_some() {
+            return Some(());
+        }
+        if let Some(join) = node.get("JoinExpr") {
+            let sides: Vec<&Value> = ["larg", "rarg"].into_iter().filter_map(|k| join.get(k)).collect();
+            for side in &sides {
+                self.walk_from(side, own, inner, catalog, out)?;
+            }
+            if let Some(quals) = join.get("quals") {
+                inner.push(self.items_of(&sides, own));
+                let walked = self.walk_reads(quals, inner, catalog, out);
+                inner.pop();
+                walked?;
+            }
+            return Some(());
+        }
+        inner.push(vec![(String::new(), Scoped::Unknown)]);
+        let walked = self.walk_reads(item, inner, catalog, out);
+        inner.pop();
+        walked
+    }
+
+    /// The names a subquery's FROM goes by, and what the proof knows of each one's columns; and,
+    /// as [`Scoped::OwnWith`], the WITH queries the subquery itself defines, which shadow the
+    /// statement's of the same name in it and in any subquery inside it, as `shadowed` holds those
+    /// of the subqueries the walk is inside. With it, every WITH query name that shadows the
+    /// statement's in it.
+    fn scope_of(&self, select: &Value, shadowed: &[String]) -> (Vec<(String, Scoped)>, Vec<String>) {
+        let mut own: Vec<String> = shadowed.to_vec();
+        let mut out = Vec::new();
         for cte in select.get("with_clause").and_then(|w| w.get("ctes")).and_then(Value::as_array).into_iter().flatten() {
             if let Some(name) = cte.get("node").and_then(|n| n.get("CommonTableExpr")).and_then(|c| c.get("ctename")).and_then(Value::as_str) {
                 own.push(name.to_string());
+                out.push((name.to_string(), Scoped::OwnWith));
             }
         }
+        let froms: Vec<&Value> = select.get("from_clause").and_then(Value::as_array).into_iter().flatten().collect();
+        out.extend(self.items_of(&froms, &own));
+        (out, own)
+    }
+
+    /// The names FROM items go by, and what the proof knows of each one's columns, with `own` the
+    /// WITH query names that shadow the statement's there.
+    fn items_of(&self, froms: &[&Value], own: &[String]) -> Vec<(String, Scoped)> {
         let mut out = Vec::new();
-        fn item(v: &Value, ctes: &[String], own: &[String], out: &mut Vec<(String, Option<String>)>) {
+        let with = |name: &str| self.with_columns(name);
+        fn item(v: &Value, ctes: &[String], own: &[String], with: &dyn Fn(&str) -> Option<Vec<String>>, out: &mut Vec<(String, Scoped)>) {
             let Some(node) = v.get("node") else { return };
             let alias = |n: &Value| n.get("alias").and_then(|a| a.get("aliasname")).and_then(Value::as_str).map(String::from);
             if let Some(rv) = node.get("RangeVar") {
                 let relname = rv.get("relname").and_then(Value::as_str).unwrap_or_default().to_string();
                 let schema = rv.get("schemaname").and_then(Value::as_str).unwrap_or_default();
                 let renamed = rv.get("alias").and_then(|a| a.get("colnames")).and_then(Value::as_array).is_some_and(|c| !c.is_empty());
-                let relation = (!schema.is_empty() || (!ctes.contains(&relname) && !own.contains(&relname))).then(|| crate::analyze::relation_name(schema, &relname));
-                out.push((alias(rv).unwrap_or(relname), relation.filter(|_| !renamed)));
+                let scoped = if renamed {
+                    Scoped::Unknown
+                } else if !schema.is_empty() || (!ctes.contains(&relname) && !own.contains(&relname)) {
+                    Scoped::Relation(crate::analyze::relation_name(schema, &relname))
+                } else if !own.contains(&relname) {
+                    with(&relname).map_or(Scoped::Unknown, Scoped::Columns)
+                } else {
+                    Scoped::Unknown
+                };
+                out.push((alias(rv).unwrap_or(relname), scoped));
             } else if let Some(j) = node.get("JoinExpr") {
                 for side in ["larg", "rarg"] {
                     if let Some(s) = j.get(side) {
-                        item(s, ctes, own, out);
+                        item(s, ctes, own, with, out);
                     }
                 }
             } else if let Some(other) = node.as_object().and_then(|o| o.values().next()) {
-                out.push((alias(other).unwrap_or_default(), None));
+                out.push((alias(other).unwrap_or_default(), Scoped::Unknown));
             }
         }
-        for f in select.get("from_clause").and_then(Value::as_array).into_iter().flatten() {
-            item(f, &self.ctes, &own, &mut out);
+        for f in froms {
+            item(f, &self.ctes, own, &with, &mut out);
         }
         out
     }
 
+    /// The names of every column of the statement's own WITH query `name`, where the proof can
+    /// read them all: its column list, or its SELECT's names ([`output_names`]).
+    fn with_columns(&self, name: &str) -> Option<Vec<String>> {
+        let cte = self.with?.ctes.iter().find_map(|c| match c.node.as_ref() {
+            Some(NodeEnum::CommonTableExpr(cte)) if cte.ctename == name => Some(cte),
+            _ => None,
+        })?;
+        let Some(NodeEnum::SelectStmt(body)) = cte.ctequery.as_deref().and_then(|q| q.node.as_ref()) else { return None };
+        let listed: Vec<String> = cte.aliascolnames.iter().filter_map(field_name).map(String::from).collect();
+        renamed_names(body, &listed)?.into_iter().collect()
+    }
+
     /// Place one column a walk meets, adding the item it reads and the column's name there (`None`
     /// for a whole row, `q.*`) to `out`.
-    fn place(&self, c: &Value, inner: &[Vec<(String, Option<String>)>], catalog: &Catalog, out: &mut Vec<(usize, Option<String>)>) -> Option<()> {
+    fn place(&self, c: &Value, inner: &[Vec<(String, Scoped)>], catalog: &Catalog, out: &mut Vec<(usize, Option<String>)>) -> Option<()> {
         let fields = c.get("fields")?.as_array()?;
         let names: Vec<&str> = fields.iter().filter_map(|f| f.get("node")?.get("String")?.get("sval")?.as_str()).collect();
         match (names.as_slice(), fields.len()) {
             // `q.column`, or `q.*`.
             ([q, rest @ ..], 2) => {
-                if inner.iter().rev().any(|scope| scope.iter().any(|(alias, _)| alias == q)) {
+                if inner.iter().rev().any(|scope| scope.iter().any(|(alias, s)| alias == q && !matches!(s, Scoped::OwnWith))) {
                     return Some(());
                 }
                 if let Some(i) = self.items.iter().position(|it| it.alias == *q) {
@@ -1703,9 +2096,14 @@ impl<'a> From<'a> {
                     return None;
                 }
                 for scope in inner.iter().rev() {
-                    for (_, relation) in scope {
-                        let columns = catalog.column_types.get(relation.as_deref()?)?;
-                        if columns.contains_key(*column) {
+                    for (_, scoped) in scope {
+                        let has = match scoped {
+                            Scoped::Relation(relation) => catalog.column_types.get(relation)?.contains_key(*column),
+                            Scoped::Columns(columns) => columns.iter().any(|c| c == column),
+                            Scoped::OwnWith => false,
+                            Scoped::Unknown => return None,
+                        };
+                        if has {
                             return Some(());
                         }
                     }
@@ -1719,7 +2117,7 @@ impl<'a> From<'a> {
                     // A name no relation in scope has as a column is the whole row of an item
                     // that goes by it, as `(p).author_id` reads `p`: of a subquery the walk is
                     // inside, or of an item here.
-                    [] if inner.iter().any(|scope| scope.iter().any(|(alias, _)| alias == column)) => Some(()),
+                    [] if inner.iter().any(|scope| scope.iter().any(|(alias, s)| alias == column && !matches!(s, Scoped::OwnWith))) => Some(()),
                     [] if self.items.iter().any(|it| it.alias == *column) => {
                         out.extend(self.items.iter().enumerate().filter(|(_, it)| it.alias == *column).map(|(i, _)| (i, None)));
                         Some(())
@@ -1746,8 +2144,9 @@ impl<'a> From<'a> {
         match &item.source {
             Source::Relation(rv) => {
                 let relation = catalog_name(rv);
-                let mut shown: Vec<String> = catalog.unique_keys.get(&relation).into_iter().flatten().map(|k| format!("({})", k.join(", "))).collect();
-                shown.extend(catalog.partial_keys.get(&relation).into_iter().flatten().map(|(k, p)| format!("({}) where {p}", k.join(", "))));
+                let parts = |k: &Vec<String>| k.iter().map(|part| expression(part).unwrap_or(part)).collect::<Vec<_>>().join(", ");
+                let mut shown: Vec<String> = catalog.unique_keys.get(&relation).into_iter().flatten().map(|k| format!("({})", parts(k))).collect();
+                shown.extend(catalog.partial_keys.get(&relation).into_iter().flatten().map(|(k, p)| format!("({}) where {p}", parts(k))));
                 match shown.is_empty() {
                     true => format!("`{relation}` has no unique index the engine can read, so nothing bounds the rows a WHERE matches"),
                     false => {
@@ -1889,14 +2288,37 @@ fn normalized(node: &protobuf::Node, alias: &str) -> Value {
     tree
 }
 
+/// The mark before a key part that is an index's expression, which goes by the text the server
+/// prints for it (`(lower(email))`): a zero byte, which no Postgres name holds, so that a column is
+/// never read as an expression, nor an expression's type as a column's, whatever the column's name.
+pub(crate) const EXPRESSION: char = '\0';
+
+/// The text the server prints for key part `part`, an index's expression, or `None` for a column.
+pub(crate) fn expression(part: &str) -> Option<&str> {
+    part.strip_prefix(EXPRESSION)
+}
+
 /// Whether `side` spells the expression of an index key part (`(lower(email))`) for the relation
 /// read as `alias`: the same parse tree once [`normalized`].
 fn matches_expression(side: &protobuf::Node, part: &str, alias: &str) -> bool {
+    let Some(part) = expression(part) else { return false };
     let Ok(parsed) = crate::stack::parse(&format!("SELECT {part}")) else { return false };
     let Some(NodeEnum::SelectStmt(select)) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()) else { return false };
     let Some(NodeEnum::ResTarget(target)) = select.target_list.first().and_then(|t| t.node.as_ref()) else { return false };
     let Some(expression) = target.val.as_deref() else { return false };
     normalized(side, alias) == normalized(expression, alias)
+}
+
+/// Whether an index's expression part, as the server prints it, is a cast of one column's bare name
+/// and nothing else: the parse tree of such a part holds no literal, which is all [`normalized`]
+/// reads otherwise than as written, so a statement matches it only where it spells it node for node.
+pub(crate) fn cast_column(part: &str) -> bool {
+    let Ok(parsed) = crate::stack::parse(&format!("SELECT {part}")) else { return false };
+    let Some(NodeEnum::SelectStmt(select)) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()) else { return false };
+    let Some(NodeEnum::ResTarget(target)) = select.target_list.first().and_then(|t| t.node.as_ref()) else { return false };
+    let Some(NodeEnum::TypeCast(cast)) = target.val.as_deref().and_then(|v| v.node.as_ref()) else { return false };
+    let Some(NodeEnum::ColumnRef(column)) = cast.arg.as_deref().and_then(|a| a.node.as_ref()) else { return false };
+    matches!(column.fields.as_slice(), [name] if field_name(name).is_some())
 }
 
 /// The column of a normalized `col IS NOT NULL`.
@@ -1929,17 +2351,52 @@ fn only_relation<'s>(sub: &'s SelectStmt, ctes: &[String]) -> Option<(String, &'
     Some((catalog_name(rv), rv.alias.as_ref().map_or(rv.relname.as_str(), |a| a.aliasname.as_str())))
 }
 
-/// The type of a column of the one relation `sub` reads, named by `c`: bare, or qualified by the
-/// relation's name.
+/// The type of a column of the one item `sub` reads, named by `c`: bare, or qualified by the
+/// item's name. The item is a relation, or a subquery whose output column it is, renamed by
+/// position where its alias lists names (`(SELECT r.b FROM (SELECT x, y FROM u) AS r(a, b))`).
 fn projected(sub: &SelectStmt, c: &protobuf::ColumnRef, ctes: &[String], catalog: &Catalog) -> Option<u32> {
-    let (relation, alias) = only_relation(sub, ctes)?;
     let parts: Vec<&str> = c.fields.iter().filter_map(field_name).collect();
-    let column = match parts.as_slice() {
-        [column] => *column,
-        [q, column] if *q == alias => *column,
-        _ => return None,
+    let column = |alias: &str| match parts.as_slice() {
+        [column] => Some(*column),
+        [q, column] if *q == alias => Some(*column),
+        _ => None,
     };
-    catalog.column_types.get(&relation)?.get(column).copied()
+    if let Some((relation, alias)) = only_relation(sub, ctes) {
+        return catalog.column_types.get(&relation)?.get(column(alias)?).copied();
+    }
+    if sub.with_clause.is_some() || sub.larg.is_some() || !sub.values_lists.is_empty() {
+        return None;
+    }
+    let [only] = sub.from_clause.as_slice() else { return None };
+    let Some(NodeEnum::RangeSubselect(r)) = only.node.as_ref() else { return None };
+    let alias = r.alias.as_ref()?;
+    let Some(NodeEnum::SelectStmt(inner)) = r.subquery.as_deref()?.node.as_ref() else { return None };
+    let name = column(&alias.aliasname)?;
+    if alias.colnames.is_empty() {
+        return output_type(inner, name, ctes, catalog);
+    }
+    // A name the alias lists is the inner target at its place, where each target is one column: a
+    // `*`, `t.*` or `(x).*` is as many as it expands to, which nothing here counts.
+    let values: Vec<&protobuf::Node> = inner.target_list.iter().map(|t| match t.node.as_ref() {
+        Some(NodeEnum::ResTarget(rt)) => rt.val.as_deref(),
+        _ => None,
+    }).collect::<Option<_>>()?;
+    let star = |nodes: &[protobuf::Node]| nodes.last().is_some_and(|f| matches!(f.node, Some(NodeEnum::AStar(_))));
+    if values.iter().any(|v| match v.node.as_ref() {
+        Some(NodeEnum::ColumnRef(c)) => star(&c.fields),
+        Some(NodeEnum::AIndirection(i)) => star(&i.indirection),
+        _ => false,
+    }) {
+        return None;
+    }
+    let value = values.get(alias.colnames.iter().position(|n| field_name(n) == Some(name))?)?;
+    match value.node.as_ref() {
+        Some(NodeEnum::ColumnRef(inner_column)) => projected(inner, inner_column, ctes, catalog),
+        _ => match value_type(value, catalog, &|_| None) {
+            ValueType::Is(t) => Some(t),
+            _ => None,
+        },
+    }
 }
 
 /// The type of the output column `name` of a subquery or WITH query, where the column is one of
@@ -2088,9 +2545,19 @@ type Key = Vec<Part>;
 ///
 /// None at all for a set operation, a VALUES list, or a set-returning call at this level, which
 /// repeats a row (`SELECT id, generate_series(1, 2) FROM posts`).
-fn output_keys<'a>(s: &'a SelectStmt, dialect: Dialect, trust: &Trust, catalog: &Catalog) -> Vec<Key> {
+fn output_keys(s: &SelectStmt, dialect: Dialect, trust: &Trust, catalog: &Catalog) -> Vec<Key> {
+    output_keys_read(s, Reading::Whole, dialect, trust, catalog)
+}
+
+/// [`output_keys`] of `s` read as `reading` says.
+fn output_keys_read(s: &SelectStmt, reading: Reading, dialect: Dialect, trust: &Trust, catalog: &Catalog) -> Vec<Key> {
+    answered(|answers| &mut answers.keys, s, reading, dialect, catalog, || output_keys_anew(s, reading, dialect, trust, catalog))
+}
+
+fn output_keys_anew<'a>(s: &'a SelectStmt, reading: Reading, dialect: Dialect, trust: &Trust, catalog: &Catalog) -> Vec<Key> {
+    let distinct: &[protobuf::Node] = if reading == Reading::Indistinct { &[] } else { &s.distinct_clause };
     if let (Some(left), Some(right)) = (s.larg.as_deref(), s.rarg.as_deref()) {
-        return set_keys(s, left, right, dialect, trust, &catalog.scoped(&with_names(s), s.with_clause.as_ref(), None));
+        return set_keys(s, left, right, dialect, trust, &catalog.scoped(s.with_clause.as_ref(), None));
     }
     if !s.values_lists.is_empty() || s.into_clause.is_some() {
         return Vec::new();
@@ -2099,7 +2566,7 @@ fn output_keys<'a>(s: &'a SelectStmt, dialect: Dialect, trust: &Trust, catalog: 
         return Vec::new();
     }
     if dialect == Dialect::Postgres {
-        let at_this_level = s.target_list.iter().chain(&s.sort_clause).chain(&s.distinct_clause).chain(&s.window_clause).chain(&s.group_clause);
+        let at_this_level = s.target_list.iter().chain(&s.sort_clause).chain(distinct).chain(&s.window_clause).chain(&s.group_clause);
         if calls_at_this_level(at_this_level).set_returning(catalog).is_some() {
             return Vec::new();
         }
@@ -2159,8 +2626,8 @@ fn output_keys<'a>(s: &'a SelectStmt, dialect: Dialect, trust: &Trust, catalog: 
         keys.extend(s.group_clause.iter().map(|g| part(g, false)).collect::<Option<Key>>());
         return keys;
     }
-    if !s.distinct_clause.is_empty() {
-        let plain = s.distinct_clause.iter().all(|d| d.node.is_none());
+    if !distinct.is_empty() {
+        let plain = distinct.iter().all(|d| d.node.is_none());
         let key: Option<Key> = if plain {
             s.target_list
                 .iter()
@@ -2177,7 +2644,7 @@ fn output_keys<'a>(s: &'a SelectStmt, dialect: Dialect, trust: &Trust, catalog: 
                 })
                 .collect()
         } else {
-            s.distinct_clause.iter().map(|d| part(d, true)).collect()
+            distinct.iter().map(|d| part(d, true)).collect()
         };
         keys.extend(key);
     }
@@ -2203,7 +2670,7 @@ fn output_keys<'a>(s: &'a SelectStmt, dialect: Dialect, trust: &Trust, catalog: 
                 .iter()
                 .filter_map(|p| match output(r, &p.name) {
                     Some(name) => Some(Some(Part { name, relation: p.relation.clone(), column: p.column.clone() })),
-                    None if p.name.starts_with('(') => Some(from.kept_expression(s, r, p)),
+                    None if expression(&p.name).is_some() => Some(from.kept_expression(s, r, p)),
                     None if matches!(from.items[r].source, Source::Relation(_)) && from.pinned_by_value(r, &p.name, catalog) => None,
                     None => Some(from.equated_output(r, p, &output, catalog)),
                 })
@@ -2216,32 +2683,22 @@ fn output_keys<'a>(s: &'a SelectStmt, dialect: Dialect, trust: &Trust, catalog: 
 
 /// The keys of a set operation's rows. Without ALL every operator returns distinct rows, so the
 /// whole row is a key, where each column passes one table column through on both sides and the
-/// two are of one type, whose equality the row's columns then compare under. INTERSECT returns only
-/// rows of its left side, and EXCEPT a subset of them, with ALL or without, so those keep its keys.
-/// UNION ALL has none.
+/// two are of one type ([`passed_through`]): the rows are distinct under the operation's collation,
+/// and so under any as strict. A key of either side says nothing of the result: the operation
+/// compares its rows under the type and the collation both sides convert to, which may hold two
+/// of a key's values equal. UNION ALL has none.
 fn set_keys(s: &SelectStmt, left: &SelectStmt, right: &SelectStmt, dialect: Dialect, trust: &Trust, catalog: &Catalog) -> Vec<Key> {
-    use protobuf::SetOperation as Op;
     let mut keys = Vec::new();
-    if s.op == Op::SetopIntersect as i32 || s.op == Op::SetopExcept as i32 {
-        let names = output_names(left).unwrap_or_default();
-        let unconverted = |p: &Part| names.iter().position(|n| n.as_deref() == Some(p.name.as_str())).is_some_and(|at| unconverted(left, right, at, dialect, trust, catalog));
-        keys.extend(output_keys(left, dialect, trust, catalog).into_iter().filter(|key| key.iter().all(unconverted)));
-    }
     if !s.all {
+        let names = output_names(left);
         let whole = || -> Option<Key> {
-            let (names, others) = (output_names(left)?, output_names(right)?);
-            if names.len() != others.len() {
-                return None;
-            }
             names
+                .as_ref()?
                 .iter()
-                .zip(&others)
-                .map(|(name, other)| {
-                    let (name, other) = (name.as_deref()?, other.as_deref()?);
-                    let (relation, column) = output_base(left, name, dialect, trust, catalog)?;
-                    let (other_relation, other_column) = output_base(right, other, dialect, trust, catalog)?;
-                    let ty = |r: &str, c: &str| catalog.column_types.get(r).and_then(|t| t.get(c)).copied();
-                    (ty(&relation, &column).is_some() && ty(&relation, &column) == ty(&other_relation, &other_column)).then(|| Part { name: name.to_string(), relation, column })
+                .enumerate()
+                .map(|(at, name)| {
+                    let ((relation, column), _) = passed_through(left, right, at, dialect, trust, catalog)?;
+                    Some(Part { name: name.clone()?, relation, column })
                 })
                 .collect()
         };
@@ -2250,16 +2707,19 @@ fn set_keys(s: &SelectStmt, left: &SelectStmt, right: &SelectStmt, dialect: Dial
     keys
 }
 
-/// Whether output column `at` of a set operation is its left side's column unconverted: each side
-/// passes one table column through, both of one type. Otherwise the operation may convert the left
-/// side's values to a type in which two of them are equal (two `bigint` keys to one `float8`), and
-/// the left side's keys hold no more.
-fn unconverted(left: &SelectStmt, right: &SelectStmt, at: usize, dialect: Dialect, trust: &Trust, catalog: &Catalog) -> bool {
-    let (Some(names), Some(others)) = (output_names(left), output_names(right)) else { return false };
-    let (Some(Some(name)), Some(Some(other))) = (names.get(at), others.get(at)) else { return false };
-    let ty = |s: &SelectStmt, name: &str| output_base(s, name, dialect, trust, catalog).and_then(|(r, c)| catalog.column_types.get(&r).and_then(|t| t.get(&c)).copied());
-    let left_type = ty(left, name);
-    names.len() == others.len() && left_type.is_some() && left_type == ty(right, other)
+/// The table columns behind output column `at` of a set operation, the left side's and the right
+/// side's, where each side passes one table column through, both of one type.
+fn passed_through(left: &SelectStmt, right: &SelectStmt, at: usize, dialect: Dialect, trust: &Trust, catalog: &Catalog) -> Option<((String, String), (String, String))> {
+    let (names, others) = (output_names(left)?, output_names(right)?);
+    if names.len() != others.len() {
+        return None;
+    }
+    let (name, other) = (names.get(at)?.as_deref()?, others.get(at)?.as_deref()?);
+    let (relation, column) = output_base(left, name, dialect, trust, catalog)?;
+    let (other_relation, other_column) = output_base(right, other, dialect, trust, catalog)?;
+    let ty = |r: &str, c: &str| catalog.column_types.get(r).and_then(|t| t.get(c)).copied();
+    let left_type = ty(&relation, &column);
+    (left_type.is_some() && left_type == ty(&other_relation, &other_column)).then_some(((relation, column), (other_relation, other_column)))
 }
 
 /// The result keys of one rewritten SELECT: each set of output columns, by name, no two of its rows
@@ -2270,8 +2730,7 @@ fn unconverted(left: &SelectStmt, right: &SelectStmt, at: usize, dialect: Dialec
 /// a type two of whose values may read alike.
 ///
 /// - Without ALL, UNION, INTERSECT and EXCEPT return distinct rows: the whole output is a key.
-///   INTERSECT and EXCEPT, with ALL or without, return only rows of their left side, which keep its
-///   keys. UNION ALL has none.
+///   No key of either side is one of the result's ([`set_keys`]). UNION ALL has none.
 /// - GROUP BY returns one row per group: its expressions, where each is an output column, are a key
 ///   (not under GROUPING SETS, ROLLUP or CUBE). A group of NULLs is one group, so the columns may be
 ///   NULL.
@@ -2287,7 +2746,7 @@ fn unconverted(left: &SelectStmt, right: &SelectStmt, at: usize, dialect: Dialec
 pub fn result_keys(sql: &str, trust: &Trust, catalog: &Catalog, columns: &[(String, bool)], identifies: &[bool]) -> Vec<Vec<String>> {
     crate::stack::run(|| {
         let Ok(s) = one_select(sql, Dialect::Postgres) else { return Vec::new() };
-        let keys = select_keys(&s, trust, &with_fields(&s, catalog), columns);
+        let keys = answering(|| select_keys(&s, trust, &with_fields(&s, catalog), columns));
         // A column whose name another output column also has is not one a row can be read by.
         let named = |i: usize| columns.get(i).filter(|(name, _)| identifies.get(i) == Some(&true) && columns.iter().filter(|(other, _)| other == name).count() == 1).map(|(name, _)| name.clone());
         let readable: Vec<Vec<usize>> = keys
@@ -2313,24 +2772,9 @@ pub fn result_keys(sql: &str, trust: &Trust, catalog: &Catalog, columns: &[(Stri
 
 /// The keys of a SELECT's rows as [`result_keys`] reads them, each a list of output positions.
 fn select_keys(s: &SelectStmt, trust: &Trust, catalog: &Catalog, columns: &[(String, bool)]) -> Vec<Vec<usize>> {
-    if s.limit_count.is_some() || s.limit_offset.is_some() {
-        return select_keys(&unlimited(s), trust, catalog, columns);
-    }
     let whole: Vec<usize> = (0..columns.len()).collect();
-    if let (Some(left), Some(right)) = (s.larg.as_deref(), s.rarg.as_deref()) {
-        use protobuf::SetOperation as Op;
-        let mut keys = Vec::new();
-        if !s.all {
-            keys.push(whole);
-        }
-        // A set operation's columns are its left side's, by position and by name, where neither
-        // side's values are converted to a common type.
-        if s.op == Op::SetopIntersect as i32 || s.op == Op::SetopExcept as i32 {
-            let scoped = catalog.scoped(&with_names(s), s.with_clause.as_ref(), None);
-            let kept = select_keys(left, trust, &scoped, columns).into_iter().filter(|key| key.iter().all(|&at| unconverted(left, right, at, Dialect::Postgres, trust, &scoped)));
-            keys.extend(kept.collect::<Vec<_>>());
-        }
-        return keys;
+    if s.larg.is_some() && s.rarg.is_some() {
+        return if s.all { Vec::new() } else { vec![whole] };
     }
     if !s.values_lists.is_empty() || s.into_clause.is_some() {
         return Vec::new();
@@ -2350,7 +2794,7 @@ fn select_keys(s: &SelectStmt, trust: &Trust, catalog: &Catalog, columns: &[(Str
         return keys;
     }
     // The keys of the FROM's rows, which DISTINCT only thins out, a table's primary key first.
-    let plain = SelectStmt { distinct_clause: Vec::new(), ..s.clone() };
+    let plain = output_keys_read(s, Reading::Indistinct, Dialect::Postgres, trust, catalog);
     let at = |name: &str| {
         let mut found = columns.iter().enumerate().filter(|(_, (n, _))| n == name).map(|(i, _)| i);
         match (found.next(), found.next()) {
@@ -2358,7 +2802,7 @@ fn select_keys(s: &SelectStmt, trust: &Trust, catalog: &Catalog, columns: &[(Str
             _ => None,
         }
     };
-    for key in output_keys(&plain, Dialect::Postgres, trust, catalog) {
+    for key in plain {
         keys.extend(key.iter().map(|p| at(&p.name).filter(|&i| !columns[i].1)).collect::<Option<Vec<usize>>>());
     }
     // A row of the FROM is one row of each item, so a key of every item, together, is a key of the
@@ -2401,22 +2845,17 @@ fn named_entry<'a>(s: &'a SelectStmt, name: &str) -> Named<'a> {
     for t in &s.target_list {
         let Some(NodeEnum::ResTarget(r)) = t.node.as_ref() else { return Named::Unknown };
         let Some(value) = r.val.as_deref() else { return Named::Unknown };
-        if expands(value) {
-            if matches!(value.node.as_ref(), Some(NodeEnum::AIndirection(_))) {
-                return Named::Unknown;
-            }
-            continue;
-        }
-        let own = if r.name.is_empty() { implicit_name(value).map(|(n, _)| n) } else { Some(r.name.clone()) };
-        match own {
-            Some(own) if own == name => {
+        match entry_name(r) {
+            EntryName::Expands if matches!(value.node.as_ref(), Some(NodeEnum::AIndirection(_))) => return Named::Unknown,
+            EntryName::Expands => {}
+            EntryName::Named(own) if own == name => {
                 if !matches!(found, Named::None) {
                     return Named::Unknown;
                 }
                 found = Named::One(r);
             }
-            Some(_) => {}
-            None => return Named::Unknown,
+            EntryName::Named(_) => {}
+            EntryName::Unread => return Named::Unknown,
         }
     }
     found
@@ -2464,6 +2903,27 @@ fn expands(node: &protobuf::Node) -> bool {
         Some(NodeEnum::ColumnRef(c)) => last_is_star(&c.fields),
         Some(NodeEnum::AIndirection(i)) => last_is_star(&i.indirection),
         _ => false,
+    }
+}
+
+/// The name an entry of a select list gives its output column, as Postgres names it.
+enum EntryName {
+    /// A `*`, `t.*` or `(composite).*`, whose columns keep their own names: an alias on one is
+    /// ignored (`t.* as x`).
+    Expands,
+    /// An alias, or the name Postgres gives an entry without one ([`implicit_name`]).
+    Named(String),
+    /// An expression whose name the engine does not read, which may be any.
+    Unread,
+}
+
+/// The name entry `r` of a select list gives its output column ([`EntryName`]).
+fn entry_name(r: &protobuf::ResTarget) -> EntryName {
+    match r.val.as_deref() {
+        Some(value) if expands(value) => EntryName::Expands,
+        _ if !r.name.is_empty() => EntryName::Named(r.name.clone()),
+        Some(value) => implicit_name(value).map_or(EntryName::Unread, |(name, _)| EntryName::Named(name)),
+        None => EntryName::Unread,
     }
 }
 
@@ -2544,7 +3004,7 @@ fn clause_column(s: &SelectStmt, from: &From, e: &protobuf::Node, clause: KeyCla
 pub fn total_order(sql: &str, trust: &Trust, catalog: &Catalog, columns: &[(String, bool)], plain: &[bool]) -> bool {
     crate::stack::run(|| {
         let Ok(s) = one_select(sql, Dialect::Postgres) else { return false };
-        ordered_select(&s, trust, &with_fields(&s, catalog), columns, plain)
+        answering(|| ordered_select(&s, trust, &with_fields(&s, catalog), columns, plain))
     })
 }
 
@@ -2773,7 +3233,7 @@ fn stable_sort_key(s: &SelectStmt, from: Option<&From>, e: &protobuf::Node, posi
 /// not read.
 fn stable_output(s: &SelectStmt, at: usize, trust: &Trust, catalog: &Catalog) -> bool {
     if let (Some(left), Some(right)) = (s.larg.as_deref(), s.rarg.as_deref()) {
-        let scoped = catalog.scoped(&with_names(s), s.with_clause.as_ref(), None);
+        let scoped = catalog.scoped(s.with_clause.as_ref(), None);
         return stable_output(left, at, trust, &scoped) && stable_output(right, at, trust, &scoped);
     }
     let from = From::read(s, catalog);
@@ -2790,21 +3250,24 @@ fn stable_expression(from: &From, e: &protobuf::Node, trust: &Trust, catalog: &C
     if mentions_window(e) || mentions(e, "SubLink") || mentions(e, "JsonArrayQueryConstructor") || mentions(e, "JsonArrayAgg") || mentions(e, "JsonObjectAgg") || calls_volatile(e, catalog) {
         return false;
     }
-    fn calls(v: &Value, trust: &Trust) -> bool {
+    // A user's function of any name may turn on the order too, an aggregate or one whose body
+    // runs one, a user's overload of a built-in's name included: the catalog says which names
+    // have one.
+    fn calls(v: &Value, catalog: &Catalog) -> bool {
         match v {
             Value::Object(map) => map.iter().all(|(key, child)| {
                 let ok = match key.as_str() {
-                    "FuncCall" => last_name(child.get("funcname")).is_some_and(|n| trust.builtin(&n) && !ORDER_SENSITIVE.contains(&n.as_str())),
+                    "FuncCall" => last_name(child.get("funcname")).is_some_and(|n| !ORDER_SENSITIVE.contains(&n.as_str()) && !catalog.user_functions.contains(&n)),
                     _ => true,
                 };
-                ok && calls(child, trust)
+                ok && calls(child, catalog)
             }),
-            Value::Array(items) => items.iter().all(|i| calls(i, trust)),
+            Value::Array(items) => items.iter().all(|i| calls(i, catalog)),
             _ => true,
         }
     }
     let Ok(tree) = serde_json::to_value(e) else { return false };
-    if !calls(&tree, trust) {
+    if !calls(&tree, catalog) {
         return false;
     }
     let passed = |i: usize, column: &str| stable_column(from, i, column, trust, catalog);
@@ -2852,7 +3315,7 @@ fn stable_column(from: &From, i: usize, column: &str, trust: &Trust, catalog: &C
 /// whose order the engine reads as deterministic.
 fn deterministic_output(s: &SelectStmt, at: usize, trust: &Trust, catalog: &Catalog) -> bool {
     if let (Some(left), Some(right)) = (s.larg.as_deref(), s.rarg.as_deref()) {
-        let scoped = catalog.scoped(&with_names(s), s.with_clause.as_ref(), None);
+        let scoped = catalog.scoped(s.with_clause.as_ref(), None);
         return deterministic_output(left, at, trust, &scoped) && deterministic_output(right, at, trust, &scoped);
     }
     let from = From::read(s, catalog);
@@ -2888,7 +3351,7 @@ fn from_ordered(s: &SelectStmt, from: &From, sorted: &HashSet<(usize, String)>, 
     // table's column passed through unchanged that holds no NULL.
     let sorted_key = |i: usize| -> bool {
         from.item_keys(i, Dialect::Postgres, trust, catalog).iter().any(|key| {
-            !key.is_empty() && key.iter().all(|p| !p.name.starts_with('(') && sorted.contains(&(i, p.name.clone())) && not_null(&p.relation, &p.column))
+            !key.is_empty() && key.iter().all(|p| expression(&p.name).is_none() && sorted.contains(&(i, p.name.clone())) && not_null(&p.relation, &p.column))
         })
     };
     let n = from.items.len();
@@ -2966,7 +3429,7 @@ pub fn sort_probe(sql: &str, columns: &[String]) -> Option<(Option<String>, Vec<
 
 /// The names of a SELECT's output columns by position: an alias, or a column's own name, and
 /// `None` for an entry the engine does not name. `None` for the whole where the list holds `*`,
-/// whose width the statement does not say. A set operation's are its first arm's.
+/// `t.*` or `(composite).*`, whose width the statement does not say. A set operation's are its first arm's.
 fn output_names(s: &SelectStmt) -> Option<Vec<Option<String>>> {
     if let Some(left) = s.larg.as_deref() {
         return output_names(left);
@@ -2975,12 +3438,10 @@ fn output_names(s: &SelectStmt) -> Option<Vec<Option<String>>> {
         .iter()
         .map(|t| {
             let Some(NodeEnum::ResTarget(r)) = t.node.as_ref() else { return Some(None) };
-            if !r.name.is_empty() {
-                return Some(Some(r.name.clone()));
-            }
-            match r.val.as_deref().and_then(|v| v.node.as_ref()) {
-                Some(NodeEnum::ColumnRef(c)) if c.fields.last().is_some_and(|f| matches!(f.node, Some(NodeEnum::AStar(_)))) => None,
-                Some(NodeEnum::ColumnRef(c)) => Some(c.fields.iter().filter_map(field_name).last().map(String::from)),
+            let column = matches!(r.val.as_deref().and_then(|v| v.node.as_ref()), Some(NodeEnum::ColumnRef(_)));
+            match entry_name(r) {
+                EntryName::Expands => None,
+                EntryName::Named(name) if column || !r.name.is_empty() => Some(Some(name)),
                 _ => Some(None),
             }
         })
@@ -3030,9 +3491,24 @@ fn inner_name(column: &str, body: &SelectStmt, columns: &[String]) -> Option<Str
 
 /// `f` of a view's defining SELECT, as `pg_get_viewdef` prints it; `None` where it does not parse
 /// as one SELECT. The definition's names resolve as they do in the statement, which the server
-/// prints them for.
+/// prints them for. In an [`answering`] run, each text is parsed once and its tree kept to the
+/// run's end ([`Answers`]).
 fn view_select<T>(definition: &str, f: impl FnOnce(&SelectStmt) -> T) -> Option<T> {
-    let parsed = crate::stack::parse(definition).ok()?;
+    let kept = ANSWERS.with(|answers| answers.borrow().as_ref().map(|answers| answers.parsed.get(definition).cloned()));
+    let parsed = match kept {
+        Some(Some(parsed)) => parsed,
+        running => {
+            let parsed = Rc::new(crate::stack::parse(definition).ok()?);
+            if running.is_some() {
+                ANSWERS.with(|answers| {
+                    if let Some(answers) = answers.borrow_mut().as_mut() {
+                        answers.parsed.insert(definition.to_string(), parsed.clone());
+                    }
+                });
+            }
+            parsed
+        }
+    };
     let [stmt] = parsed.protobuf.stmts.as_slice() else { return None };
     match stmt.stmt.as_deref()?.node.as_ref()? {
         NodeEnum::SelectStmt(select) => Some(f(select)),
@@ -3052,19 +3528,19 @@ fn output_is_deterministic(s: &SelectStmt, name: &str, catalog: &Catalog) -> boo
     s.target_list.iter().any(|target| {
         let Some(NodeEnum::ResTarget(r)) = target.node.as_ref() else { return false };
         let Some(value) = r.val.as_deref() else { return false };
-        if let Some(NodeEnum::ColumnRef(c)) = value.node.as_ref() {
-            if c.fields.last().is_some_and(|f| matches!(f.node, Some(NodeEnum::AStar(_)))) {
+        match (entry_name(r), value.node.as_ref()) {
+            (EntryName::Expands, Some(NodeEnum::ColumnRef(c))) => {
                 // `*` over one item, or `q.*`, keeps that item's column of the name.
                 let i = match c.fields.len() {
                     1 if from.items.len() == 1 && !from.natural && from.using.is_empty() => Some(0),
                     2 => from.items.iter().position(|it| Some(it.alias.as_str()) == c.fields.first().and_then(field_name)),
                     _ => None,
                 };
-                return i.is_some_and(|i| from.item_column_is_deterministic(i, name, catalog));
+                i.is_some_and(|i| from.item_column_is_deterministic(i, name, catalog))
             }
+            (EntryName::Named(out), _) => out == name && !mentions(value, "CollateClause") && serde_json::to_value(value).is_ok_and(|tree| !from.may_bring_collation(&tree, catalog)),
+            _ => false,
         }
-        let out = if r.name.is_empty() { implicit_name(value).map(|(n, _)| n) } else { Some(r.name.clone()) };
-        out.as_deref() == Some(name) && !mentions(value, "CollateClause") && serde_json::to_value(value).is_ok_and(|tree| !from.may_bring_collation(&tree, catalog))
     })
 }
 
@@ -3073,7 +3549,9 @@ fn relation_column_is_deterministic(catalog: &Catalog, relation: &str, column: &
     catalog.column_types.get(relation).is_some_and(|types| types.contains_key(column)) && !catalog.nondeterministic.get(relation).is_some_and(|n| n.contains(column))
 }
 
-/// The table column behind output column `name` of a SELECT, passed through unchanged.
+/// The table column behind output column `name` of a SELECT, passed through unchanged. A name two
+/// entries of the select list may give is refused, as a reader of it gets one of them and which is
+/// not certain: `select p.code, m.c as code` has a `code` under each side's collation.
 fn output_base(s: &SelectStmt, name: &str, dialect: Dialect, trust: &Trust, catalog: &Catalog) -> Option<(String, String)> {
     if s.larg.is_some() || s.rarg.is_some() || !s.values_lists.is_empty() {
         return None;
@@ -3082,22 +3560,38 @@ fn output_base(s: &SelectStmt, name: &str, dialect: Dialect, trust: &Trust, cata
     if from.refused.is_some() {
         return None;
     }
-    s.target_list.iter().find_map(|target| {
-        let Some(NodeEnum::ResTarget(r)) = target.node.as_ref() else { return None };
-        let Some(NodeEnum::ColumnRef(c)) = r.val.as_deref().and_then(|v| v.node.as_ref()) else { return None };
-        if c.fields.last().is_some_and(|f| matches!(f.node, Some(NodeEnum::AStar(_)))) {
-            // `*` over one item, or `q.*`, keeps that item's column of the name.
-            let i = match c.fields.len() {
-                1 if from.items.len() == 1 && !from.natural && from.using.is_empty() => 0,
-                2 => from.items.iter().position(|it| Some(it.alias.as_str()) == c.fields.first().and_then(field_name))?,
-                _ => return None,
-            };
-            return from.base(i, name, dialect, trust, catalog);
+    // Each entry that may give the name, with the table column it passes through, if one.
+    let mut giving = s.target_list.iter().filter_map(|target| {
+        let Some(NodeEnum::ResTarget(r)) = target.node.as_ref() else { return Some(None) };
+        let column = match r.val.as_deref().and_then(|v| v.node.as_ref()) {
+            Some(NodeEnum::ColumnRef(c)) => Some(c),
+            _ => None,
+        };
+        match (entry_name(r), column) {
+            (EntryName::Named(out), Some(c)) if out == name => Some(from.place_column(c, catalog).and_then(|(i, column)| from.base(i, &column, dialect, trust, catalog))),
+            (EntryName::Named(out), _) if out == name => Some(None),
+            (EntryName::Named(_), _) => None,
+            // `(composite).*`, and an expression the engine does not name, may give any name.
+            (EntryName::Unread, _) | (EntryName::Expands, None) => Some(None),
+            (EntryName::Expands, Some(c)) => {
+                // `*` over one item, or `q.*`, keeps that item's column of the name, where it has one.
+                let i = match c.fields.len() {
+                    1 if from.items.len() == 1 && !from.natural && from.using.is_empty() => Some(0),
+                    2 => from.items.iter().position(|it| Some(it.alias.as_str()) == c.fields.first().and_then(field_name)),
+                    _ => None,
+                };
+                match i {
+                    Some(i) if from.columns_known(i, catalog) && !from.has_column(i, name, catalog) => None,
+                    Some(i) => Some(from.base(i, name, dialect, trust, catalog)),
+                    None => Some(None),
+                }
+            }
         }
-        let (i, column) = from.place_column(c, catalog)?;
-        let out = if r.name.is_empty() { column.as_str() } else { r.name.as_str() };
-        (out == name).then(|| from.base(i, &column, dialect, trust, catalog)).flatten()
-    })
+    });
+    match (giving.next(), giving.next()) {
+        (Some(base), None) => base,
+        _ => None,
+    }
 }
 
 fn not_key_shaped(s: &SelectStmt) -> Option<&'static str> {
@@ -3118,7 +3612,7 @@ fn not_key_shaped(s: &SelectStmt) -> Option<&'static str> {
 
 /// The key proof over the whole FROM: every item is determined ([`From`]), so the FROM has one
 /// row at most; or `SELECT DISTINCT` (`DISTINCT ON`) over values that are the same in every row.
-fn one_row(s: &SelectStmt, dialect: Dialect, trust: &Trust, catalog: &Catalog) -> Result<(), String> {
+fn one_row(s: &SelectStmt, from: &From, dialect: Dialect, trust: &Trust, catalog: &Catalog) -> Result<(), String> {
     // With no FROM there is one row before the WHERE, which only removes it: on Postgres, whose
     // select list the caller has found no set-returning call in, the statement returns one row
     // at most (`SELECT 1 WHERE $1`).
@@ -3128,7 +3622,6 @@ fn one_row(s: &SelectStmt, dialect: Dialect, trust: &Trust, catalog: &Catalog) -
     if s.from_clause.is_empty() {
         return Err("a SELECT with no FROM and a WHERE can return no row or one, and the engine proves that only through a LIMIT".into());
     }
-    let from = From::read(s, catalog);
     if let Some(why) = from.refused {
         return Err(why.to_string());
     }
@@ -3197,7 +3690,7 @@ fn key_bounds(
             return Err(format!("`{relation}` here is the WITH query of that name, which has no unique index"));
         }
     }
-    let from = From::target(rv, where_clause, with, joined);
+    let from = From::target(rv, where_clause, with, joined, catalog);
     if from.refused.is_some() {
         return Err("a write that joins what the engine does not read returns a row per pair it matches".into());
     }
@@ -3224,27 +3717,25 @@ fn dml_here(sql: &str, trust: &Trust, catalog: &Catalog) -> Option<Result<Cardin
         return None;
     }
     let node = stmts.pop().and_then(|s| s.stmt).and_then(|n| n.node)?;
-    dml_node(&node, trust, catalog)
+    answering(|| dml_node(&node, trust, catalog))
 }
 
 /// How many rows an INSERT's SELECT returns, read with the INSERT's WITH queries in its scope:
 /// `with input as (select :id::int as id) insert … select input.id from input` writes one row.
 fn inserted_rows(i: &protobuf::InsertStmt, s: &SelectStmt, trust: &Trust, catalog: &Catalog) -> Result<Cardinality, String> {
     const WHY: &str = "an INSERT … SELECT returns a row per row the SELECT produces";
-    let own;
-    let select = match i.with_clause.as_ref() {
-        Some(_) if s.with_clause.is_some() => return Err(WHY.into()),
-        Some(with) => {
-            own = SelectStmt { with_clause: Some(with.clone()), ..s.clone() };
-            &own
-        }
-        None => s,
-    };
     let catalog = Catalog { row_fields: None, ..catalog.clone() };
-    if exactly_one_select(select, Dialect::Postgres, trust, &catalog).is_ok() {
-        return Ok(Cardinality::One);
+    let rows = |select: &SelectStmt| {
+        if exactly_one_select(select, Dialect::Postgres, trust, &catalog).is_ok() {
+            return Ok(Cardinality::One);
+        }
+        at_most_one_select(select, Dialect::Postgres, trust, &catalog).map(|()| Cardinality::AtMostOne).map_err(|_| WHY.to_string())
+    };
+    match i.with_clause.as_ref() {
+        Some(_) if s.with_clause.is_some() => Err(WHY.into()),
+        Some(with) => inserted(s, || SelectStmt { with_clause: Some(with.clone()), ..s.clone() }, rows),
+        None => rows(s),
     }
-    at_most_one_select(select, Dialect::Postgres, trust, &catalog).map(|()| Cardinality::AtMostOne).map_err(|_| WHY.to_string())
 }
 
 fn dml_node(node: &NodeEnum, trust: &Trust, catalog: &Catalog) -> Option<Result<Cardinality, String>> {
@@ -3288,6 +3779,8 @@ fn dml_node(node: &NodeEnum, trust: &Trust, catalog: &Catalog) -> Option<Result<
                 Some(c) if c.action == protobuf::OnConflictAction::OnconflictNothing as i32 => Ok(Cardinality::AtMostOne),
                 // `DO UPDATE … WHERE` leaves a conflicting row alone, and returns nothing for it.
                 Some(c) if c.action == protobuf::OnConflictAction::OnconflictUpdate as i32 && (c.where_clause.is_some() || written_before || skipped(TRIGGER_ROW_INSERT | TRIGGER_ROW_UPDATE)) => Ok(Cardinality::AtMostOne),
+                // `DO SELECT` returns the conflicting row as it stands, but `DO SELECT … WHERE` returns nothing for one the condition rejects. With no lock it returns that row again for each row that conflicts with it, so a unique column in its RETURNING need not be distinct.
+                Some(c) if c.action == protobuf::OnConflictAction::OnconflictSelect as i32 && c.where_clause.is_some() => Ok(Cardinality::AtMostOne),
                 _ if skipped(TRIGGER_ROW_INSERT) => Ok(Cardinality::AtMostOne),
                 _ => Ok(Cardinality::One),
             }
@@ -3626,6 +4119,85 @@ fn is_equality(e: &protobuf::AExpr) -> bool {
     e.kind == protobuf::AExprKind::AexprOp as i32 && e.name.last().and_then(field_name) == Some("=")
 }
 
+/// `test IN (sub)`, which the parser writes as `test = ANY (sub)` with no operator name: the
+/// tested expression and the subquery.
+fn one_row_in(node: &protobuf::Node) -> Option<(&protobuf::Node, &SelectStmt)> {
+    let Some(NodeEnum::SubLink(l)) = node.node.as_ref() else { return None };
+    if l.sub_link_type != protobuf::SubLinkType::AnySublink as i32 || !(l.oper_name.is_empty() || (l.oper_name.len() == 1 && l.oper_name.last().and_then(field_name) == Some("="))) {
+        return None;
+    }
+    let Some(NodeEnum::SelectStmt(sub)) = l.subselect.as_deref()?.node.as_ref() else { return None };
+    Some((l.testexpr.as_deref()?, sub))
+}
+
+/// How many views deep [`varies_through_views`] reads before it takes a view to vary.
+const VIEW_DEPTH: usize = 4;
+
+/// Whether a statement calls something volatile ([`calls_volatile`]), in its own text or in the
+/// definition of a view it reads, `depth` views deep at most.
+fn varies_through_views(node: &protobuf::Node, catalog: &Catalog, depth: usize) -> bool {
+    if calls_volatile(node, catalog) {
+        return true;
+    }
+    fn views<'v>(v: &Value, catalog: &'v Catalog, out: &mut Vec<&'v String>) {
+        match v {
+            Value::Object(map) => map.iter().for_each(|(key, child)| {
+                if key == "RangeVar" {
+                    let part = |name: &str| child.get(name).and_then(Value::as_str).unwrap_or_default();
+                    if let Some(definition) = catalog.views.get(&crate::analyze::relation_name(part("schemaname"), part("relname"))) {
+                        out.push(definition);
+                    }
+                }
+                views(child, catalog, out);
+            }),
+            Value::Array(items) => items.iter().for_each(|i| views(i, catalog, out)),
+            _ => {}
+        }
+    }
+    let Ok(tree) = serde_json::to_value(node) else { return true };
+    let mut read = Vec::new();
+    views(&tree, catalog, &mut read);
+    read.into_iter().any(|definition| view_varies(definition, catalog, depth))
+}
+
+/// Whether a view's definition calls something volatile ([`varies_through_views`]); a definition
+/// past `depth`, or one the parser does not read, may.
+fn view_varies(definition: &str, catalog: &Catalog, depth: usize) -> bool {
+    if depth == 0 {
+        return true;
+    }
+    let Ok(parsed) = crate::stack::parse(definition) else { return true };
+    match parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()) {
+        Some(node) => varies_through_views(node, catalog, depth - 1),
+        None => true,
+    }
+}
+
+/// Whether a statement reads a view anywhere in it, by any name the catalog knows as one.
+fn reads_view(s: &SelectStmt, catalog: &Catalog) -> bool {
+    fn walk(v: &Value, catalog: &Catalog) -> bool {
+        match v {
+            Value::Object(map) => map.iter().any(|(key, child)| {
+                let view = key == "RangeVar" && {
+                    let part = |name: &str| child.get(name).and_then(Value::as_str).unwrap_or_default();
+                    catalog.views.contains_key(&crate::analyze::relation_name(part("schemaname"), part("relname")))
+                };
+                view || walk(child, catalog)
+            }),
+            Value::Array(items) => items.iter().any(|i| walk(i, catalog)),
+            _ => false,
+        }
+    }
+    serde_json::to_value(s).map_or(true, |tree| walk(&tree, catalog))
+}
+
+/// A scalar subquery of `sub`'s statement: the value `col IN (sub)` compares `col` with, where
+/// `sub` returns one row at most.
+fn scalar_of(sub: &SelectStmt) -> protobuf::Node {
+    let link = protobuf::SubLink { sub_link_type: protobuf::SubLinkType::ExprSublink as i32, subselect: Some(Box::new(protobuf::Node { node: Some(NodeEnum::SelectStmt(Box::new(sub.clone()))) })), ..Default::default() };
+    protobuf::Node { node: Some(NodeEnum::SubLink(Box::new(link))) }
+}
+
 /// The column name this expression is, when it names a column of `alias` — `alias.col`, or a bare
 /// `col`, which SQL resolves to the innermost relation that has it, and a unique key's column is
 /// one this relation has.
@@ -3680,7 +4252,7 @@ pub fn never_a_row(sql: &str, dialect: Dialect) -> Option<&'static str> {
 fn one_select(sql: &str, dialect: Dialect) -> Result<Box<SelectStmt>, String> {
     let text = match dialect {
         Dialect::Postgres => sql.to_string(),
-        Dialect::Sqlite | Dialect::Mysql => infer::dollar_placeholders(sql),
+        Dialect::Sqlite | Dialect::Mysql | Dialect::Clickhouse | Dialect::Sqlserver => infer::dollar_placeholders(sql),
     };
     let parsed = crate::stack::parse(&text).map_err(|_| match dialect {
         Dialect::Postgres => "the statement does not parse".to_string(),
@@ -3797,9 +4369,11 @@ fn walk(v: &Value, calls: &mut Calls) {
                         }
                     }
                     "AExpr" => {
+                        use protobuf::AExprKind;
+                        let between = [AExprKind::AexprBetween, AExprKind::AexprNotBetween, AExprKind::AexprBetweenSym, AExprKind::AexprNotBetweenSym].map(|k| k as i64);
                         match last_name(child.get("name")) {
                             // `a BETWEEN x AND y` is spelled with the comparisons it expands to.
-                            Some(op) if op.contains("BETWEEN") => calls.operators.extend(["<", ">", "<=", ">="].map(String::from)),
+                            Some(_) if child.get("kind").and_then(Value::as_i64).is_some_and(|k| between.contains(&k)) => calls.operators.extend(["<", ">", "<=", ">="].map(String::from)),
                             Some(op) => calls.operators.push(op),
                             None => {}
                         }
@@ -3816,6 +4390,89 @@ fn walk(v: &Value, calls: &mut Calls) {
 
 #[cfg(test)]
 mod tests {
+    std::thread_local! {
+        pub(super) static EXACT_PROOFS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// How many statements the proofs [`answered`] keeps were proved anew.
+        pub(super) static PROOFS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn a_statement_nested_in_another_is_proved_once_at_each_level() {
+        // Each level reads the one below it as a FROM item, and asks about it from several places:
+        // its rows and then its keys, the FROM again for DISTINCT or GROUP BY, a WITH query by its
+        // name and again as an item. Proved anew at each asking, the work doubled with each level.
+        // Each shape with the row count it has over a pinned row, at every depth; over every row
+        // of `todos`, each is many.
+        let shapes: [(fn(&str) -> String, &str); 9] = [
+            (|q| format!("SELECT id FROM ({q}) s"), "at_most_one"),
+            (|q| format!("SELECT id FROM (WITH c AS ({q}) SELECT id FROM c) s"), "at_most_one"),
+            (|q| format!("SELECT t.id FROM todos t LEFT JOIN ({q}) s ON s.id = t.id"), "many"),
+            (|q| format!("SELECT t.id FROM todos t JOIN ({q}) s ON s.id = t.id"), "at_most_one"),
+            (|q| format!("SELECT DISTINCT id FROM ({q}) s"), "at_most_one"),
+            (|q| format!("SELECT id FROM ({q}) s GROUP BY id"), "at_most_one"),
+            (|q| format!("SELECT s.id FROM todos t, LATERAL ({q}) s"), "many"),
+            (|q| format!("SELECT id FROM ({q} INTERSECT SELECT id FROM todos) s"), "at_most_one"),
+            (|q| format!("SELECT id FROM ({q} LIMIT 2) s"), "at_most_one"),
+        ];
+        crate::stack::run(|| {
+            let (catalog, trust, columns) = (stock(), Trust::default(), [("id".to_string(), false)]);
+            for (shape, pinned) in shapes {
+                for (base, rows) in [("SELECT id FROM todos", "many"), ("SELECT id FROM todos WHERE id = $1", pinned)] {
+                    let proofs = |depth: usize| {
+                        let sql = (0..depth).fold(base.to_string(), |q, _| shape(&q));
+                        PROOFS.set(0);
+                        let found = match (exactly_one(&sql, Dialect::Postgres, &trust, &catalog), at_most_one(&sql, Dialect::Postgres, &trust, &catalog)) {
+                            (Ok(()), _) => "one",
+                            (_, Ok(())) => "at_most_one",
+                            _ => "many",
+                        };
+                        result_keys(&sql, &trust, &catalog, &columns, &[true]);
+                        total_order(&format!("{sql} ORDER BY id"), &trust, &catalog, &columns, &[true]);
+                        assert_eq!(found, rows, "{sql}");
+                        (PROOFS.get(), sql)
+                    };
+                    // As many proofs for each level deeper, however deep.
+                    let ((a, _), (b, _), (c, _), (d, sql)) = (proofs(10), proofs(20), proofs(30), proofs(40));
+                    assert!(d - c <= b - a, "{a}, {b}, {c} and {d} proofs at 10, 20, 30 and 40 levels: {sql}");
+                }
+            }
+            // A WITH query read from two places, each under a WITH query of its own the statement
+            // never reads, is proved once, in the scope it is written in.
+            let chain = |depth: usize| {
+                let ctes = (1..=depth).fold("WITH c0 AS (SELECT id FROM todos)".to_string(), |q, i| {
+                    let p = i - 1;
+                    format!("{q}, c{i} AS (SELECT l.id FROM (WITH a{i} AS (SELECT 1) SELECT id FROM (SELECT id FROM c{p}) z) l JOIN (WITH b{i} AS (SELECT 1) SELECT id FROM (SELECT id FROM c{p}) z) r ON r.id = l.id)")
+                });
+                let sql = format!("{ctes} SELECT id FROM c{depth}");
+                PROOFS.set(0);
+                result_keys(&sql, &trust, &catalog, &columns, &[true]);
+                assert!(at_most_one(&format!("{sql} WHERE id = $1"), Dialect::Postgres, &trust, &catalog).is_ok(), "{sql}");
+                PROOFS.get()
+            };
+            let (a, b, c, d) = (chain(5), chain(10), chain(15), chain(20));
+            assert!(d - c <= b - a, "{a}, {b}, {c} and {d} proofs at 5, 10, 15 and 20 levels");
+        });
+    }
+
+    #[test]
+    fn the_upper_bound_reuses_the_exact_row_count_of_each_subquery() {
+        for (sql, selects) in [
+            ("WITH totals AS (SELECT count(*) AS n FROM todos) SELECT n FROM totals", 2),
+            ("SELECT s.n FROM (SELECT t.n FROM (SELECT count(*) AS n FROM todos) t) s", 3),
+            ("SELECT s.n FROM (SELECT count(*) AS n FROM todos) s LEFT JOIN users u ON u.id = s.n", 2),
+            ("SELECT s.n FROM (SELECT 1 AS n) s CROSS JOIN LATERAL (SELECT s.n) t", 3),
+            ("SELECT s.n FROM (SELECT 1 AS n) s LEFT JOIN (SELECT 2 AS n) t ON false", 3),
+            ("SELECT s.n FROM (SELECT 1 AS n) s LEFT JOIN
+                (SELECT t.n FROM (SELECT 2 AS n) t LEFT JOIN (SELECT count(*) AS n FROM todos) c ON t.n = c.n) r
+                ON s.n = r.n", 5),
+        ] {
+            EXACT_PROOFS.set(0);
+            assert_eq!(pg(sql), Ok(()), "{sql}");
+            assert_eq!(EXACT_PROOFS.get(), selects, "{sql}");
+        }
+        assert!(pg("SELECT s.n FROM (SELECT 1 AS n) s LEFT JOIN (SELECT id FROM todos) t ON true").is_err());
+    }
+
     #[test]
     fn a_trigger_keeps_the_row_where_every_return_is_a_row() {
         let (update, insert, delete) = (TRIGGER_ROW_UPDATE, TRIGGER_ROW_INSERT, TRIGGER_ROW_DELETE);
@@ -3882,6 +4539,25 @@ mod tests {
         c.functions.insert("random".into());
         c.volatile.insert("random".into());
         c
+    }
+
+    #[test]
+    fn nested_from_scopes_add_only_their_own_cte_names() {
+        let sql = "with x(v) as (select 1) select * from (with z(w) as (select v from x) select * from (select * from x, z) q, z) s";
+        let catalog = Catalog::default();
+        view_select(sql, |outer| {
+            From::read(outer, &catalog).through(0, &catalog, |inner, scope, _| {
+                assert_eq!(scope.enclosing_ctes, ["x"]);
+                let from = From::read(inner, scope);
+                // The subquery sees `z`, and `z`'s own statement does not.
+                for (i, names, bodies) in [(0, vec!["x", "z"], vec!["x", "z"]), (1, vec!["x"], vec!["x"])] {
+                    from.through(i, scope, |_, child, _| {
+                        assert_eq!(child.enclosing_ctes, names);
+                        assert_eq!(child.enclosing_bodies.iter().map(|(name, _, _, _)| name.as_str()).collect::<Vec<_>>(), bodies);
+                    }).unwrap();
+                }
+            }).unwrap();
+        }).unwrap();
     }
 
     #[test]
@@ -4023,12 +4699,24 @@ mod tests {
     }
 
     #[test]
+    fn a_column_named_as_an_expression_prints_is_that_column_and_never_the_expression() {
+        let mut c = joined();
+        // `create table users (…, "(lower(name))" text unique)`: a column, which the catalog
+        // reports with no type of an expression's.
+        c.unique_keys.get_mut("users").expect("users").push(vec!["(lower(name))".into()]);
+        c.column_types.get_mut("users").expect("users").insert("(lower(name))".into(), oid::TEXT);
+        let at = |sql: &str| at_most_one(sql, Dialect::Postgres, &Trust::default(), &c);
+        assert!(at("select id from users where lower(name) = $1").is_err());
+        assert_eq!(at(r#"select id from users where "(lower(name))" = $1"#), Ok(()));
+    }
+
+    #[test]
     fn a_unique_index_over_an_expression_or_with_a_predicate_bounds_what_it_covers() {
         let mut c = joined();
         // `create unique index on users (lower(email))`, `… on posts (title) where score is null`,
         // `… on comments (body) where body is not null`, as the catalog reports them.
-        c.unique_keys.get_mut("users").expect("users").push(vec!["(lower(email))".into()]);
-        c.column_types.get_mut("users").expect("users").insert("(lower(email))".into(), oid::TEXT);
+        c.unique_keys.get_mut("users").expect("users").push(vec!["\0(lower(email))".into()]);
+        c.column_types.get_mut("users").expect("users").insert("\0(lower(email))".into(), oid::TEXT);
         c.partial_keys.insert("posts".into(), vec![(vec!["title".into()], "score IS NULL".into())]);
         c.partial_keys.insert("comments".into(), vec![(vec!["body".into()], "body IS NOT NULL".into())]);
         c.partial_keys.insert("profiles".into(), vec![(vec!["bio".into()], "bio = 'active'::text".into())]);
@@ -4203,6 +4891,47 @@ mod tests {
         c.nondeterministic.clear();
         c.deterministic_only = true;
         assert_eq!(at("select id from ck_u where code = my_value()", &c), Ok(()));
+    }
+
+    #[test]
+    fn a_set_operation_keeps_no_key_its_right_side_compares_under_a_nondeterministic_collation() {
+        let mut c = catalog();
+        c.unique_keys.insert("ck_u".into(), vec![vec!["code".into()], vec!["id".into()]]);
+        c.unique_keys.insert("ck_t".into(), vec![vec!["id".into()], vec!["ci".into()]]);
+        let columns = |cols: &[(&str, u32)]| cols.iter().map(|(n, t)| (n.to_string(), *t)).collect();
+        c.column_types.insert("ck_u".into(), columns(&[("id", oid::INT4), ("code", oid::TEXT)]));
+        c.column_types.insert("ck_t".into(), columns(&[("id", oid::INT4), ("ci", oid::TEXT), ("plain", oid::TEXT)]));
+        c.nondeterministic.insert("ck_t".into(), ["ci".to_string()].into_iter().collect());
+        c.functions.insert("upper".to_string());
+        let at = |sql: &str| at_most_one(sql, Dialect::Postgres, &Trust::default(), &c);
+        // The right side's case-insensitive collation is the operation's, so 'a' and 'A', two keys
+        // of `code`, both come through and both equal 'a'.
+        for sql in [
+            "select q.code from (select u.code from ck_u u except all select t.ci from ck_t t) q where q.code = 'a'",
+            "select q.code from (select u.code from ck_u u intersect all select t.ci from ck_t t) q where q.code = 'a'",
+            "select q.code from (select u.code from ck_u u except all select s.ci from (select t.ci from ck_t t) s) q where q.code = 'a'",
+            "select q.code from (select u.code from ck_u u except all select t.ci from ck_t t) q join ck_u u on u.code = q.code where u.id = 1",
+            // The right side's second `ci` compares under the collation; its first does not.
+            "select q.code from (select upper(u.code) as c, u.code from ck_u u except all select t.plain as ci, t.ci from ck_t t) q where q.code = 'a'",
+            // `(composite).*` gives columns the statement does not name, and shifts those after it.
+            "select q.code from (select u.id, u.code, (row('x', 'y')::plain_pair).* from ck_u u except all select (row(1, 'a')::ci_pair).*, t.plain, t.plain as tail from ck_t t) q where q.code = 'a'",
+            // A column list renames the second `code` alone, which a lookup by name would read as the first.
+            "select q.code from (select u.code from ck_u u except all select s.chosen from (select t.plain as code, t.ci as code from ck_t t) s (plain, chosen)) q where q.code = 'a'",
+            // No key of either side is the result's, under any collation.
+            "select q.code from (select u.code from ck_u u except all select t.plain from ck_t t) q where q.code = 'a'",
+            "select q.ci from (select t.ci from ck_t t except all select u.code from ck_u u) q where q.ci = 'a'",
+        ] {
+            refused(at(sql), "", sql);
+        }
+        for sql in [
+            // Without ALL the rows are distinct under the right side's collation, and so bytewise.
+            "select q.code from (select u.code from ck_u u except select t.ci from ck_t t) q where q.code = 'a'",
+        ] {
+            assert_eq!(at(sql), Ok(()), "{sql}");
+        }
+        let key_of = |sql: &str| result_keys(sql, &Trust::default(), &c, &[("code".to_string(), false)], &[true]);
+        assert_eq!(key_of("select u.code from ck_u u except all select t.ci from ck_t t"), Vec::<Vec<String>>::new());
+        assert_eq!(key_of("select u.code from ck_u u except all select t.plain from ck_t t"), Vec::<Vec<String>>::new());
     }
 
     fn at_most(sql: &str) -> Result<(), String> {
@@ -4543,6 +5272,27 @@ mod tests {
 
     fn pg_most(sql: &str) -> Result<(), String> {
         at_most_one(sql, Dialect::Postgres, &Trust::default(), &stock())
+    }
+
+    #[test]
+    fn every_proof_reads_a_nested_statement_with_its_parents_with_queries() {
+        // The inner `a` holds each todo once per user, and the enclosing `a`'s key is no key of it.
+        let shadowed = "WITH a AS (SELECT id FROM todos) SELECT * FROM (WITH a (id) AS (SELECT t.id FROM todos t CROSS JOIN users u) SELECT x.id FROM todos x JOIN (SELECT id FROM a WHERE id = $2) s ON s.id = x.id) w WHERE w.id = $1";
+        assert!(pg_most(shadowed).is_err());
+        // The row count of a subquery reads the enclosing WITH query its keys do.
+        assert_eq!(pg_most("WITH a AS (SELECT id FROM todos) SELECT * FROM (SELECT id FROM a WHERE id = $1) s"), Ok(()));
+        // A WITH query's statement reads the names where it is written: the `todos` it reads is the
+        // table, whatever the statement that reads it calls `todos`.
+        assert_eq!(pg_most("WITH c AS (SELECT id FROM todos) SELECT * FROM (WITH todos AS (SELECT 1) SELECT * FROM (SELECT id FROM c WHERE id = $1) q) s"), Ok(()));
+        // A write that joins a WITH query beside it joins the WITH query, whose every row has the
+        // same `k`, and not the table `x`, whose `k` is a key.
+        let mut keyed = stock();
+        keyed.unique_keys.insert("x".into(), vec![vec!["k".into()]]);
+        let write = "WITH x AS (SELECT id, 1 AS k FROM todos), u AS (UPDATE todos SET id = todos.id FROM x WHERE x.k = $1 AND todos.id = x.id RETURNING todos.id) SELECT * FROM u";
+        assert!(at_most_one(write, Dialect::Postgres, &Trust::default(), &keyed).is_err());
+        // A WITH query after it is no name its statement sees: `todos` there is the table.
+        assert_eq!(pg_most("WITH u AS (UPDATE todos AS t SET id = t.id FROM todos AS x WHERE x.id = 2 AND t.id = x.id RETURNING t.id), todos AS (SELECT 1 AS id) SELECT * FROM u"), Ok(()));
+        assert_eq!(pg_most("WITH u AS (SELECT x.id FROM todos x WHERE x.id = $1), todos AS (SELECT 1 AS id) SELECT * FROM u"), Ok(()));
     }
 
     #[test]
@@ -4912,8 +5662,8 @@ mod tests {
         assert_eq!(key_of("select distinct on (title) p.author_id as title, p.title as t from posts p", &[("title", false), ("t", true)]), key(&["title"]));
         assert_eq!(key_of("select p.title from posts p union select u.name from users u", &[("title", true)]), key(&["title"]));
         assert_eq!(key_of("select p.title from posts p union all select u.name from users u", &[("title", true)]), None);
-        assert_eq!(key_of("select p.id from posts p except all select u.id from users u", &[("id", false)]), key(&["id"]));
-        // A side converted to a common type may make two of its keys equal.
+        // A side's key is none of the result's: a common type or collation may make two of its values equal.
+        assert_eq!(key_of("select p.id from posts p except all select u.id from users u", &[("id", false)]), None);
         assert_eq!(key_of("select p.id from posts p except all select 0::float8 where false", &[("id", false)]), None);
         assert_eq!(key_of("select p.id from posts p except all select p.score from posts p", &[("id", false)]), None);
         assert_eq!(key_of("select * from (values (1), (1)) v (x)", &[("x", true)]), None);
@@ -4954,6 +5704,25 @@ mod tests {
         }
         let columns: Vec<(String, bool)> = columns.iter().map(|(n, nullable)| (n.to_string(), *nullable)).collect();
         total_order(sql, &Trust::default(), &c, &columns, &vec![false; columns.len()])
+    }
+
+    #[test]
+    fn a_users_function_is_no_stable_sort_key() {
+        // A user's aggregate may turn on the order it reads its rows in, whatever its name, and so
+        // may a function of theirs whose body runs one.
+        let sql = "select p.author_id, last_agg(p.id) as l from posts p group by p.author_id order by l, p.author_id";
+        let columns: Vec<(String, bool)> = [("author_id", false), ("l", true)].iter().map(|(n, nullable)| (n.to_string(), *nullable)).collect();
+        let ordered = |users: bool| {
+            let mut c = joined();
+            c.not_null.insert("posts".into(), ["id", "author_id"].iter().map(|c| c.to_string()).collect());
+            c.functions.insert("last_agg".into());
+            if users {
+                c.user_functions.insert("last_agg".into());
+            }
+            total_order(sql, &Trust::default(), &c, &columns, &[false, false])
+        };
+        assert!(ordered(false));
+        assert!(!ordered(true));
     }
 
     #[test]

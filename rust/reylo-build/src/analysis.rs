@@ -6,7 +6,10 @@
 //! says so on standard error, once per process and reason, in the loader's words.
 //!
 //! The cache is the TypeScript loader's (`src/analyze.ts`): the same file names, the same entry and
-//! the same schema fingerprint, so a crate and a package in one directory would share it.
+//! the same schema fingerprint, read by the engine's own query as the loader's engine reads it
+//! (`reylo_engine`'s `schema` of each database), so a crate and a package in one directory share it.
+//! On SQLite an entry's name holds the functions of the SQLite that reads the file too, so a crate
+//! whose SQLite is built with other functions than the package's keeps entries of its own.
 //!
 //! Each database is behind the feature of its name, which brings its engine and its client, so a
 //! crate that runs on one database builds neither of the others. With none on, nothing is read, and
@@ -26,7 +29,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 use reylo_engine::Failure;
 #[cfg(feature = "postgres")]
-use tokio_postgres::Client;
+use reylo_engine::postgres::Driven;
 
 const ENTRY_VERSION: u64 = 1;
 #[cfg(any(feature = "postgres", feature = "mysql"))]
@@ -34,6 +37,9 @@ const ENTRY_VERSION: u64 = 1;
 /// `src/analyze.ts`): the statements of one compile are checked against one fingerprint, and a
 /// migration shows up in an editor's next expansion within seconds.
 const SCHEMA_TTL: Duration = Duration::from_secs(5);
+/// How many times a statement is analyzed while the schema moves under its analysis, before the
+/// last analysis is given and written nowhere (`ANALYSES` in `src/analyze.ts`).
+const ANALYSES: u32 = 3;
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 /// Once the database is found unreachable, statements are read from `reylo/.cache/` for a minute
 /// instead of each paying the connect timeout (`OFFLINE_TTL` in `src/analyze.ts`).
@@ -49,6 +55,9 @@ struct Session<C, D> {
     /// The schema's fingerprint, or why the database could not be reached, and when.
     schema: Option<(Result<String, String>, Instant)>,
     answers: AnswerCache<D>,
+    /// Whether the last connection was retired at a lock timeout, so that the next stands in for it.
+    #[cfg(feature = "postgres")]
+    retired: bool,
 }
 
 #[cfg(any(feature = "postgres", feature = "mysql"))]
@@ -73,7 +82,7 @@ impl<C, D> Session<C, D> {
 }
 
 #[cfg(feature = "postgres")]
-static POSTGRES: Mutex<Option<Session<Client, reylo_engine::clients::tokio_postgres::Describe>>> = Mutex::new(None);
+static POSTGRES: Mutex<Option<Session<Driven, reylo_engine::clients::tokio_postgres::Describe>>> = Mutex::new(None);
 #[cfg(feature = "mysql")]
 static MYSQL: Mutex<Option<Session<mysql_async::Conn, reylo_engine::clients::mysql_async::Describe>>> = Mutex::new(None);
 #[cfg(any(feature = "postgres", feature = "mysql"))]
@@ -95,21 +104,10 @@ fn runtime() -> Result<&'static tokio::runtime::Runtime, String> {
 fn session<C, D>(cell: &'static Mutex<Option<Session<C, D>>>, url: &str) -> MutexGuard<'static, Option<Session<C, D>>> {
     let mut guard = cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if guard.as_ref().map_or(true, |s| s.url != url) {
-        *guard = Some(Session { url: url.to_string(), conn: None, schema: None, answers: AnswerCache::default() });
+        *guard = Some(Session { url: url.to_string(), conn: None, schema: None, answers: AnswerCache::default(), #[cfg(feature = "postgres")] retired: false });
     }
     guard
 }
-/// The schema fingerprints of Postgres and MySQL: the loader's own queries (`FINGERPRINT` in
-/// `src/analyze.ts`), as its definitions write them out, so that an entry either writes is current
-/// for both.
-#[cfg(feature = "postgres")]
-const POSTGRES_FINGERPRINT: &str = include_str!("fingerprint-postgres.sql");
-#[cfg(feature = "mysql")]
-const MYSQL_FINGERPRINT: &str = include_str!("fingerprint-mysql.sql");
-/// SQLite's whole schema, and the functions of the SQLite that opened it, as the loader reads them.
-#[cfg(feature = "sqlite")]
-const SQLITE_FINGERPRINT: &str = include_str!("fingerprint-sqlite.sql");
-
 impl Dialect {
     fn name(self) -> &'static str {
         match self {
@@ -119,15 +117,17 @@ impl Dialect {
         }
     }
 
-    /// The engine's fingerprint, where the crate builds the database's engine.
-    fn fingerprint(self) -> Option<&'static str> {
+    /// What names the analyses the crate's engine gives in `reylo/.cache/`, beside the statement and
+    /// the schema, as the loader's engine names its own (its ping's fingerprint), where the crate
+    /// builds the database's engine.
+    fn fingerprint(self) -> Option<String> {
         match self {
             #[cfg(feature = "postgres")]
-            Dialect::Postgres => Some(reylo_engine::engines::postgres::FINGERPRINT),
+            Dialect::Postgres => Some(reylo_engine::postgres::cache_fingerprint()),
             #[cfg(feature = "sqlite")]
-            Dialect::Sqlite => Some(reylo_engine::engines::sqlite::FINGERPRINT),
+            Dialect::Sqlite => Some(reylo_engine::sqlite::cache_fingerprint().to_string()),
             #[cfg(feature = "mysql")]
-            Dialect::Mysql => Some(reylo_engine::engines::mysql::FINGERPRINT),
+            Dialect::Mysql => Some(reylo_engine::mysql::cache_fingerprint()),
             #[allow(unreachable_patterns)]
             _ => None,
         }
@@ -153,6 +153,8 @@ impl Dialect {
             "postgres" | "postgresql" => Ok(Dialect::Postgres),
             "sqlite" | "file" => Ok(Dialect::Sqlite),
             "mysql" => Ok(Dialect::Mysql),
+            "sqlserver" | "mssql" => Err("the Rust crate runs its queries on sqlx, which has no SQL Server driver: type SQL Server's statements with the npm package `reylo`".into()),
+            "clickhouse+http" | "clickhouse+https" => Err("the Rust crate runs its queries on sqlx, which has no ClickHouse driver: type ClickHouse's statements with the npm package `reylo`".into()),
             other => Err(format!("cannot tell the database from the URL's scheme {other:?}: reylo reads postgres://, postgresql://, mysql://, file: and sqlite: URLs")),
         }
     }
@@ -160,8 +162,22 @@ impl Dialect {
 
 /// The analysis of `sql` and the database it is for, or the message a build shows for it. The
 /// project is the one `dir` is in: the crate's directory for the macro and a build script, the
-/// `.sql` file's for the generator.
+/// `.sql` file's for the generator. An entry holds the error the type check gives a Postgres
+/// session whose DateStyle is not ISO's, for `.run()` in TypeScript, which reads a date as the
+/// text the session writes; sqlx reads it in the binary format, which no DateStyle changes, so a
+/// build leaves that error out.
 pub fn analyze(dir: &Path, sql: &str) -> Result<(Dialect, Value), String> {
+    #[cfg_attr(not(feature = "postgres"), allow(unused_mut))]
+    let (dialect, mut analysis) = recorded(dir, sql)?;
+    #[cfg(feature = "postgres")]
+    if let Some(diagnostics) = analysis["diagnostics"].as_array_mut() {
+        diagnostics.retain(|d| d["code"].as_u64() != Some(reylo_engine::postgres::DATE_STYLE.into()));
+    }
+    Ok((dialect, analysis))
+}
+
+/// The analysis of `sql` as `reylo/.cache/` records it, and the database it is for.
+fn recorded(dir: &Path, sql: &str) -> Result<(Dialect, Value), String> {
     let located = locate(dir)?;
     let queries = located.cache.join("queries");
     let Some(url) = located.url.clone() else {
@@ -225,7 +241,7 @@ fn locate(manifest: &Path) -> Result<Located, String> {
         return Ok(located.clone());
     }
     let project = reylo_engine::project::Project::resolve(manifest, std::env::vars().collect())?;
-    let (url, source) = project.type_check_url()?.map_or((None, String::new()), |(url, source)| (Some(url), source));
+    let (url, source) = project.analysis_url()?.map_or((None, String::new()), |(url, source)| (Some(url), source));
     let cache = project.root.join(project.config.dir.as_deref().unwrap_or("reylo")).join(".cache");
     let located = Located { root: project.root.clone(), cache, url, source, missing: project.missing_url() };
     held.retain(|(m, _, _)| m != manifest);
@@ -242,6 +258,19 @@ pub fn home(dir: &Path) -> Result<(PathBuf, PathBuf), String> {
     Ok((project.root, home))
 }
 
+/// What the project file found from `dir` leaves out of the migrations' reads, `migrate.exclude`, as
+/// JSON, which `reylo::migrate!()` compiles in, and the project file's path, if there is one.
+pub fn exclude(dir: &Path) -> Result<(String, Option<PathBuf>), String> {
+    let project = reylo_engine::project::Project::resolve(dir, std::env::vars().collect())?;
+    Ok((serde_json::to_string(&project.config.migrate.exclude).map_err(|e| e.to_string())?, project.file))
+}
+
+/// Whether the project file at or above `dir` declares the schema itself, in `migrate.schema`, in
+/// place of `schema.sql`.
+pub fn declares_schema(dir: &Path) -> Result<bool, String> {
+    Ok(reylo_engine::project::Project::resolve(dir, std::env::vars().collect())?.config.migrate.schema.is_some())
+}
+
 fn home_of(project: &reylo_engine::project::Project) -> PathBuf {
     project.root.join(project.config.dir.as_deref().unwrap_or("reylo"))
 }
@@ -255,9 +284,9 @@ pub fn old_lock(home: &Path, shown: &str) -> Option<String> {
         return None;
     }
     Some(if home.join("reylo.lock").is_file() {
-        format!("Both {shown}/reylo-lock.yaml and {shown}/reylo.lock are here: {shown}/reylo.lock is the lock, and {shown}/reylo-lock.yaml its name before 0.8.0, so keep {shown}/reylo.lock and delete the other, with git rm {shown}/reylo-lock.yaml")
+        format!("Both {shown}/reylo-lock.yaml and {shown}/reylo.lock exist: {shown}/reylo.lock is the lock, and {shown}/reylo-lock.yaml its name before 0.8.0, so keep {shown}/reylo.lock and delete the other, with git rm {shown}/reylo-lock.yaml, or rm {shown}/reylo-lock.yaml in jj")
     } else {
-        format!("The lock's old name is {shown}/reylo-lock.yaml: rename it to {shown}/reylo.lock, with git mv {shown}/reylo-lock.yaml {shown}/reylo.lock")
+        format!("The lock still has its old name, {shown}/reylo-lock.yaml: rename it to {shown}/reylo.lock, with git mv {shown}/reylo-lock.yaml {shown}/reylo.lock, or mv {shown}/reylo-lock.yaml {shown}/reylo.lock in jj")
     })
 }
 
@@ -272,27 +301,15 @@ pub fn watched(dir: &Path) -> Vec<PathBuf> {
 }
 
 #[cfg(feature = "postgres")]
-async fn postgres(located: &Located, queries: &Path, sql: &str, session: &mut Session<Client, reylo_engine::clients::tokio_postgres::Describe>) -> Result<Value, String> {
+async fn postgres(located: &Located, queries: &Path, sql: &str, session: &mut Session<Driven, reylo_engine::clients::tokio_postgres::Describe>) -> Result<Value, String> {
     let statement = statement_key(Dialect::Postgres, sql).expect("the feature builds the engine");
     let server = server(&session.url);
     let schema = match session.fresh() {
         Some(schema) => schema,
-        None => {
-            let schema = match postgres_client(&mut session.conn, &session.url).await {
-                Ok(client) => {
-                    let rows = client.query(POSTGRES_FINGERPRINT, &[]).await.map_err(|e| format!("the schema fingerprint failed: {}", e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_string())))?;
-                    Ok(fingerprint(&rows.iter().map(|row| vec![row.get::<_, Option<String>>(0).map_or(Value::Null, Value::from)]).collect::<Vec<_>>()))
-                }
-                // Out of reach: the cache answers. A refused login or a URL's bad TLS settings is the build's error.
-                Err(Failure::Unreachable(why)) => Err(why),
-                Err(other) => return Err(other.to_string()),
-            };
-            session.learned(schema.clone());
-            schema
-        }
+        None => postgres_schema(session).await?,
     };
     // Out of reach: the entries are used as they are.
-    let schema = match schema {
+    let mut schema = match schema {
         Ok(schema) => schema,
         Err(why) => return offline(located, queries, &statement, &server, false, &located.cannot_connect(&session.url, &why)),
     };
@@ -300,23 +317,63 @@ async fn postgres(located: &Located, queries: &Path, sql: &str, session: &mut Se
     if let Some(entry) = current(&own, &schema) {
         return Ok(entry);
     }
-    let client = match postgres_client(&mut session.conn, &session.url).await {
-        Ok(client) => client,
-        Err(Failure::Unreachable(why)) => return offline(located, queries, &statement, &server, false, &located.cannot_connect(&session.url, &why)),
-        Err(other) => return Err(other.to_string()),
-    };
-    let analysis = reylo_engine::clients::tokio_postgres::analyze(client, sql, &mut session.answers).await.map_err(|e| e.to_string())?;
-    remember(&located.cache, &own, Dialect::Postgres, &schema, &analysis)
+    for tries in 1.. {
+        let client = match postgres_client(&mut session.conn, &mut session.retired, &session.url).await {
+            Ok(client) => client,
+            Err(Failure::Unreachable(why)) => return offline(located, queries, &statement, &server, false, &located.cannot_connect(&session.url, &why)),
+            Err(other) => return Err(other.to_string()),
+        };
+        let analysis = client.analyze(None, sql, &mut session.answers).await;
+        // A lock timeout leaves the statement's other describes queued on the connection behind the same
+        // lock: the next statement opens a new one rather than wait behind them.
+        if matches!(&analysis, Err(reylo_engine::ReplayError::Host(e)) if e.kind == reylo_engine::HostErrorKind::Locked) {
+            client.retire();
+            session.conn = None;
+            session.retired = true;
+        }
+        let analysis = analysis.map_err(|e| e.to_string())?;
+        let now = postgres_schema(session).await;
+        if matches!(now, Ok(Err(_))) {
+            // The database gone: the next statement tries it again, rather than a minute offline, with
+            // none of the engine's answers, since nothing will tell it whether the schema moved meanwhile.
+            session.schema = None;
+            session.answers.clear();
+        }
+        match moved(&schema, now, tries) {
+            Moved::No => return remember(&located.cache, &own, Dialect::Postgres, Some(&schema), &analysis),
+            Moved::To(now) => schema = now,
+            Moved::Unknown => return remember(&located.cache, &own, Dialect::Postgres, None, &analysis),
+        }
+    }
+    unreachable!("the loop returns")
 }
 
-/// The session's client, connected again where the server closed it.
+/// The schema's fingerprint read now, which the session learns, or why the database could not be
+/// reached; the outer error is the build's (a refused login, a URL's bad TLS settings, a failed query).
 #[cfg(feature = "postgres")]
-async fn postgres_client<'c>(conn: &'c mut Option<Client>, url: &str) -> Result<&'c Client, Failure> {
-    if conn.as_ref().map_or(true, Client::is_closed) {
+async fn postgres_schema(session: &mut Session<Driven, reylo_engine::clients::tokio_postgres::Describe>) -> Result<Result<String, String>, String> {
+    let schema = match postgres_client(&mut session.conn, &mut session.retired, &session.url).await {
+        Ok(client) => Ok(reylo_engine::postgres::schema(client).await.map_err(|e| format!("the schema fingerprint failed: {}", e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_string())))?.fingerprint),
+        // Out of reach: the cache answers.
+        Err(Failure::Unreachable(why)) => Err(why),
+        Err(other) => return Err(other.to_string()),
+    };
+    session.learned(schema.clone());
+    Ok(schema)
+}
+
+/// The session's client, connected again where the server closed it, or where a lock timeout retired it.
+#[cfg(feature = "postgres")]
+async fn postgres_client<'c>(conn: &'c mut Option<Driven>, retired: &mut bool, url: &str) -> Result<&'c Driven, Failure> {
+    if conn.as_ref().map_or(true, |client| client.is_closed()) {
         if let Some(refusal) = reylo_engine::postgres::transaction_pooler(url) {
             return Err(Failure::Error(refusal));
         }
-        *conn = Some(reylo_engine::postgres::open(url).await?.0);
+        let client = if *retired { reylo_engine::postgres::open_replacement(url).await?.0 } else { reylo_engine::postgres::open_driven(url).await?.0 };
+        *retired = false;
+        // Waiting on a table's lock at most as long as the type check does.
+        reylo_engine::postgres::bound_lock_wait(&client).await;
+        *conn = Some(client);
     }
     Ok(conn.as_ref().expect("connected above"))
 }
@@ -327,25 +384,9 @@ async fn mysql(located: &Located, queries: &Path, sql: &str, session: &mut Sessi
     let server = server(&session.url);
     let schema = match session.fresh() {
         Some(schema) => schema,
-        None => {
-            // A kept connection the server has since dropped fails the fingerprint: once more on a new one.
-            let kept = session.conn.is_some();
-            let mut rows = mysql_fingerprint(&mut session.conn, &session.url).await;
-            if kept && matches!(rows, Ok(Err(_))) {
-                session.conn = None;
-                rows = mysql_fingerprint(&mut session.conn, &session.url).await;
-            }
-            let schema = match rows {
-                Ok(Ok(rows)) => Ok(fingerprint(&rows)),
-                Ok(Err(e)) => return Err(format!("the schema fingerprint failed: {e}")),
-                Err(Failure::Unreachable(why)) => Err(why),
-                Err(other) => return Err(other.to_string()),
-            };
-            session.learned(schema.clone());
-            schema
-        }
+        None => mysql_schema(session).await?,
     };
-    let schema = match schema {
+    let mut schema = match schema {
         Ok(schema) => schema,
         Err(why) => return offline(located, queries, &statement, &server, false, &located.cannot_connect(&session.url, &why)),
     };
@@ -353,42 +394,71 @@ async fn mysql(located: &Located, queries: &Path, sql: &str, session: &mut Sessi
     if let Some(entry) = current(&own, &schema) {
         return Ok(entry);
     }
-    let conn = match mysql_conn(&mut session.conn, &session.url).await {
-        Ok(conn) => conn,
-        Err(Failure::Unreachable(why)) => return offline(located, queries, &statement, &server, false, &located.cannot_connect(&session.url, &why)),
-        Err(other) => return Err(other.to_string()),
-    };
-    let analysis = reylo_engine::clients::mysql_async::analyze(conn, sql, &mut session.answers).await;
-    if analysis.is_err() {
-        // The connection may be what failed: the next statement opens a new one.
-        session.conn = None;
+    for tries in 1.. {
+        let conn = match mysql_conn(&mut session.conn, &session.url).await {
+            Ok(conn) => conn,
+            Err(Failure::Unreachable(why)) => return offline(located, queries, &statement, &server, false, &located.cannot_connect(&session.url, &why)),
+            Err(other) => return Err(other.to_string()),
+        };
+        let analysis = reylo_engine::clients::mysql_async::analyze(conn, sql, &mut session.answers).await;
+        if analysis.is_err() {
+            // The connection may be what failed: the next statement opens a new one.
+            session.conn = None;
+        }
+        let analysis = analysis.map_err(|e| e.to_string())?;
+        let now = mysql_schema(session).await;
+        if matches!(now, Ok(Err(_))) {
+            // The database gone: the next statement tries it again, rather than a minute offline, with
+            // none of the engine's answers, since nothing will tell it whether the schema moved meanwhile.
+            session.schema = None;
+            session.answers.clear();
+        }
+        match moved(&schema, now, tries) {
+            Moved::No => return remember(&located.cache, &own, Dialect::Mysql, Some(&schema), &analysis),
+            Moved::To(now) => schema = now,
+            Moved::Unknown => return remember(&located.cache, &own, Dialect::Mysql, None, &analysis),
+        }
     }
-    remember(&located.cache, &own, Dialect::Mysql, &schema, &analysis.map_err(|e| e.to_string())?)
+    unreachable!("the loop returns")
 }
 
-/// The fingerprint's rows as the loader reads them, each value as mysql2 decodes it; the outer
-/// error is a database that cannot be reached.
+/// The schema's fingerprint read now, which the session learns, or why the database could not be
+/// reached; the outer error is the build's.
 #[cfg(feature = "mysql")]
-async fn mysql_fingerprint(conn: &mut Option<mysql_async::Conn>, url: &str) -> Result<Result<Vec<Vec<Value>>, mysql_async::Error>, Failure> {
-    use mysql_async::prelude::Queryable;
-    let conn = mysql_conn(conn, url).await?;
-    Ok(async {
-        let mut result = conn.query_iter(MYSQL_FINGERPRINT).await?;
-        let types: Vec<u8> = result.columns_ref().iter().map(|c| c.column_type() as u8).collect();
-        let mut rows = Vec::new();
-        while let Some(row) = result.next().await? {
-            rows.push(row.unwrap().into_iter().zip(&types).map(|(value, code)| reylo_engine::clients::mysql_async::decoded(value, *code)).collect::<Vec<Value>>());
-        }
-        Ok(rows)
+async fn mysql_schema(session: &mut Session<mysql_async::Conn, reylo_engine::clients::mysql_async::Describe>) -> Result<Result<String, String>, String> {
+    // A kept connection the server has since dropped fails the fingerprint: once more on a new one.
+    let kept = session.conn.is_some();
+    let mut rows = mysql_fingerprint(&mut session.conn, &session.url).await;
+    if kept && matches!(rows, Ok(Err(_))) {
+        session.conn = None;
+        rows = mysql_fingerprint(&mut session.conn, &session.url).await;
     }
-    .await)
+    let schema = match rows {
+        Ok(Ok(schema)) => Ok(schema.fingerprint),
+        Ok(Err(e)) => return Err(format!("the schema fingerprint failed: {e}")),
+        Err(Failure::Unreachable(why)) => Err(why),
+        Err(other) => return Err(other.to_string()),
+    };
+    session.learned(schema.clone());
+    Ok(schema)
+}
+
+/// The schema's fingerprint as the loader's engine reads it; the outer error is a database that
+/// cannot be reached.
+#[cfg(feature = "mysql")]
+async fn mysql_fingerprint(conn: &mut Option<mysql_async::Conn>, url: &str) -> Result<Result<reylo_engine::Schema, mysql_async::Error>, Failure> {
+    let conn = mysql_conn(conn, url).await?;
+    Ok(reylo_engine::mysql::schema(conn).await)
 }
 
 /// The session's connection, opened where there is none.
 #[cfg(feature = "mysql")]
 async fn mysql_conn<'c>(conn: &'c mut Option<mysql_async::Conn>, url: &str) -> Result<&'c mut mysql_async::Conn, Failure> {
     if conn.is_none() {
-        *conn = Some(reylo_engine::mysql::open(url).await?.0);
+        let mut opened = reylo_engine::mysql::open(url).await?.0;
+        // Waiting on a table's lock at most as long as the type check does.
+        reylo_engine::mysql::bound_lock_wait(&mut opened).await;
+        *conn = Some(opened);
     }
     Ok(conn.as_mut().expect("connected above"))
 }
@@ -403,30 +473,28 @@ fn sqlite(located: &Located, queries: &Path, url: &str, sql: &str) -> Result<Val
         return offline(located, queries, &statement, &server, true, &located.cannot_connect(url, "it does not exist"));
     }
     let conn = rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-    let rows = {
-        let mut stmt = conn.prepare(SQLITE_FINGERPRINT).map_err(|e| format!("the schema fingerprint failed: {e}"))?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((0..4)
-                    .map(|i| match row.get_ref(i) {
-                        Ok(rusqlite::types::ValueRef::Integer(n)) => json!(n),
-                        Ok(rusqlite::types::ValueRef::Text(t)) => json!(String::from_utf8_lossy(t)),
-                        _ => Value::Null,
-                    })
-                    .collect::<Vec<Value>>())
-            })
-            .map_err(|e| format!("the schema fingerprint failed: {e}"))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("the schema fingerprint failed: {e}"))?;
-        rows
-    };
-    let schema = fingerprint(&rows);
+    let mut schema = sqlite_schema(&conn)?;
     let own = queries.join(format!("{statement}-{}.json", &sha256(&server)[..16]));
-    if let Some(entry) = current(&own, &schema) {
+    if let Some(entry) = current(&own, &schema.fingerprint) {
         return Ok(entry);
     }
-    let analysis = reylo_engine::clients::rusqlite::analyze(&conn, sql, &mut AnswerCache::default()).map_err(|e| e.to_string())?;
-    remember(&located.cache, &own, Dialect::Sqlite, &schema, &analysis)
+    for tries in 1.. {
+        let analysis = reylo_engine::clients::rusqlite::analyze(&conn, sql, &mut AnswerCache::default()).map_err(|e| e.to_string())?;
+        // The file's schema stamp moves with every change to its schema, so a stamp that moved is a
+        // schema that changed in between, even one changed back to the same fingerprint.
+        match sqlite_schema(&conn) {
+            Ok(now) if now == schema => return remember(&located.cache, &own, Dialect::Sqlite, Some(&schema.fingerprint), &analysis),
+            Ok(now) if tries < ANALYSES => schema = now,
+            _ => return remember(&located.cache, &own, Dialect::Sqlite, None, &analysis),
+        }
+    }
+    unreachable!("the loop returns")
+}
+
+/// The schema's fingerprint and stamp, read now, as the loader's engine reads them.
+#[cfg(feature = "sqlite")]
+fn sqlite_schema(conn: &rusqlite::Connection) -> Result<reylo_engine::Schema, String> {
+    reylo_engine::sqlite::schema(conn).map_err(|e| format!("the schema fingerprint failed: {e}"))
 }
 
 /// Where the database cannot be reached (`found` says which, and why): this server's entry for the
@@ -475,8 +543,23 @@ fn place(url: &str) -> String {
     let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
     let (authority, path) = rest.find('/').map_or((rest, ""), |at| rest.split_at(at));
     let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
-    let host = if host.is_empty() { query.split('&').find_map(|p| p.strip_prefix("host=")).unwrap_or("localhost") } else { host };
-    format!("{host}{path}")
+    // The query's host and database, decoded, the last of each, as the engine reads them: a host
+    // where the URL names none, and a database whatever the path says, as `?dbname=` names one.
+    let param = |name: &str| query.split('&').filter_map(|p| p.split_once('=')).filter(|(n, _)| decoded(n) == name).map(|(_, v)| decoded(v)).last();
+    // The query's host and port replace the URL's own, as the engine reads them.
+    let (own_host, own_port) = match host.rsplit_once(':') {
+        Some((name, port)) if !host.contains(',') && !port.contains(']') => (name, Some(port)),
+        _ => (host, None),
+    };
+    let name = param("host").unwrap_or_else(|| if own_host.is_empty() { "localhost".to_string() } else { own_host.to_string() });
+    let host = match param("port").filter(|p| !p.is_empty()).or_else(|| own_port.map(String::from)) {
+        Some(port) => format!("{name}:{port}"),
+        None => name,
+    };
+    match param("dbname") {
+        Some(dbname) => format!("{host}/{dbname}"),
+        None => format!("{host}{path}"),
+    }
 }
 
 /// Says that a statement was built from `entry` in the cache without the database's schema to hold
@@ -525,10 +608,50 @@ fn current(file: &Path, schema: &str) -> Option<Value> {
     (entry["schema"].as_str() == Some(schema)).then(|| entry["analysis"].clone())
 }
 
-fn remember(cache: &Path, file: &Path, dialect: Dialect, schema: &str, analysis: &reylo_engine::Analysis) -> Result<Value, String> {
+/// Whether the schema's fingerprint moved during an analysis made under `schema`, read again once it
+/// ended (`#analyze` in `src/analyze.ts`). The fingerprint read before it may be as old as
+/// `SCHEMA_TTL`, and an entry labelled with one a migration has since moved would be served to a
+/// database that still has the old schema, or has gone back to it.
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+enum Moved {
+    /// The entry is written under it.
+    No,
+    /// The statement is analyzed again, on the schema as it is now (the session dropped the engine's answers).
+    To(String),
+    /// The database could not be read, or the schema kept moving: the analysis is given, and written nowhere.
+    Unknown,
+}
+
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+fn moved(schema: &str, now: Result<Result<String, String>, String>, tries: u32) -> Moved {
+    match now {
+        Ok(Ok(now)) if now == schema => Moved::No,
+        Ok(Ok(now)) if tries < ANALYSES => Moved::To(now),
+        _ => Moved::Unknown,
+    }
+}
+
+/// The analysis as the build reads it, and written to `file` under `schema` where there is one,
+/// unless it carries an error no analysis is kept with: the server's own rather than the
+/// statement's, or a privilege's, which a grant does not move the schema's fingerprint for
+/// (`reylo_engine::server_errors::kept`).
+fn remember(cache: &Path, file: &Path, dialect: Dialect, schema: Option<&str>, analysis: &reylo_engine::Analysis) -> Result<Value, String> {
+    let engine = match dialect {
+        Dialect::Postgres => reylo_engine::Dialect::Postgres,
+        Dialect::Mysql => reylo_engine::Dialect::Mysql,
+        Dialect::Sqlite => reylo_engine::Dialect::Sqlite,
+    };
+    let kept = analysis.diagnostics.iter().all(|d| d.server_code.as_deref().is_none_or(|code| reylo_engine::server_errors::kept(engine, code, Some(&d.message))));
     let analysis = serde_json::to_value(analysis).map_err(|e| e.to_string())?;
-    let at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-    write_entry(cache, file, &json!({ "version": ENTRY_VERSION, "dialect": dialect.name(), "schema": schema, "analysis": analysis, "at": at }));
+    // An entry of an older schema is no answer where the database now refuses the statement, so a
+    // build with the database out of reach does not build from it.
+    if schema.is_some() && !kept {
+        let _ = fs::remove_file(file);
+    }
+    if let Some(schema) = schema.filter(|_| kept) {
+        let at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        write_entry(cache, file, &json!({ "version": ENTRY_VERSION, "dialect": dialect.name(), "schema": schema, "analysis": analysis, "at": at }));
+    }
     Ok(analysis)
 }
 
@@ -538,27 +661,72 @@ fn statement_key(dialect: Dialect, sql: &str) -> Option<String> {
     Some(sha256(&json!([ENTRY_VERSION, dialect.fingerprint()?, dialect.name(), sql]).to_string())[..32].to_string())
 }
 
-/// The server, without credentials: the scheme, the user, the host and port, and the database.
+/// The server, without credentials: the scheme, the user, the host and port, the database, and the
+/// URL's parameters that choose the server or the database, as `#server` in `src/analyze.ts` names
+/// it (both are held to entry-name-cases.json). A name is matched decoded, as the engine and the
+/// loader's bridge to a Unix socket read it. A name and its value are kept as written, since each
+/// reader of the URL decodes a value its own way, so that a database written two ways is at most
+/// analyzed again under a name of its own. They keep the URL's order, which decides which of
+/// `socket` and `socketPath` the engine opens. The URL alone names the connection: no variable of
+/// the environment is part of it.
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 fn server(url: &str) -> String {
-    let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
-    let (authority, path) = rest.split_once('/').map_or((rest, String::new()), |(a, p)| (a, format!("/{}", p.split('?').next().unwrap_or(""))));
+    let (base, query) = url.split_once('?').unwrap_or((url, ""));
+    let (scheme, rest) = base.split_once("://").unwrap_or(("", base));
+    let (authority, path) = rest.split_once('/').map_or((rest, String::new()), |(a, p)| (a, format!("/{p}")));
     let (user, host) = authority.rsplit_once('@').map_or(("", authority), |(u, h)| (u.split(':').next().unwrap_or(""), h));
-    format!("{scheme}://{user}@{host}{path}")
+    // libpq's, as the engine reads them, and mysql2's socket (`CHOOSING` in `src/analyze.ts`).
+    let choosing: &[&str] = match Dialect::of(url) {
+        Ok(Dialect::Postgres) => &["dbname", "host", "hostaddr", "options", "port", "user"],
+        Ok(Dialect::Mysql) => &["socket", "socketPath"],
+        _ => &[],
+    };
+    let listed = |pair: &str| decoded(pair.split('=').next().unwrap_or_default());
+    let chosen: Vec<&str> = query.split('&').filter(|pair| choosing.contains(&listed(pair).as_str())).collect();
+    let query = if chosen.is_empty() { String::new() } else { format!("?{}", chosen.join("&")) };
+    format!("{scheme}://{user}@{host}{path}{query}")
+}
+
+/// A URL parameter's name decoded as `decodeURIComponent` decodes it, or as written where that
+/// throws: a `%` that starts no escape, or escapes that are no UTF-8.
+fn decoded(value: &str) -> String {
+    let hex = |at: usize| value.as_bytes().get(at).and_then(|b| char::from(*b).to_digit(16));
+    let mut bytes = Vec::with_capacity(value.len());
+    let mut at = 0;
+    while let Some(&b) = value.as_bytes().get(at) {
+        if b != b'%' {
+            bytes.push(b);
+            at += 1;
+            continue;
+        }
+        let (Some(high), Some(low)) = (hex(at + 1), hex(at + 2)) else { return value.to_string() };
+        bytes.push((high * 16 + low) as u8);
+        at += 3;
+    }
+    String::from_utf8(bytes).unwrap_or_else(|_| value.to_string())
 }
 
 fn sha256(text: &str) -> String {
     Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The schema's fingerprint from the fingerprint query's rows, as the loader hashes them.
-fn fingerprint(rows: &[Vec<Value>]) -> String {
-    sha256(&serde_json::to_string(rows).unwrap_or_default())[..16].to_string()
-}
-
 fn read_entry(file: &Path) -> Option<Value> {
     let entry: Value = serde_json::from_str(&fs::read_to_string(file).ok()?).ok()?;
-    (entry["version"].as_u64() == Some(ENTRY_VERSION)).then_some(entry)
+    (entry["version"].as_u64() == Some(ENTRY_VERSION) && kept_entry(&entry)).then_some(entry)
+}
+
+/// Whether an entry carries no error an analysis is not kept with (`reylo_engine::server_errors::kept`),
+/// as one an older build wrote may. One of a dialect this build does not name is read as it is.
+fn kept_entry(entry: &Value) -> bool {
+    let dialect = match entry["dialect"].as_str() {
+        Some("postgres") => reylo_engine::Dialect::Postgres,
+        Some("mysql") => reylo_engine::Dialect::Mysql,
+        Some("sqlite") => reylo_engine::Dialect::Sqlite,
+        Some("clickhouse") => reylo_engine::Dialect::Clickhouse,
+        _ => return true,
+    };
+    let diagnostics = entry["analysis"]["diagnostics"].as_array().map_or(&[][..], Vec::as_slice);
+    diagnostics.iter().all(|d| d["server_code"].as_str().is_none_or(|code| reylo_engine::server_errors::kept(dialect, code, d["message"].as_str())))
 }
 
 /// The entry written last for the statement, by any server.
@@ -591,8 +759,23 @@ fn write_entry(cache: &Path, file: &Path, entry: &Value) {
 
 #[cfg(test)]
 mod tests {
-    use super::{newest_entry, offline_entry, old_lock, place, sha256, unverified_line, utc_day, ENTRY_VERSION};
+    use super::{newest_entry, offline_entry, old_lock, place, read_entry, sha256, unverified_line, utc_day, ENTRY_VERSION};
     use serde_json::json;
+
+    #[test]
+    fn an_entry_with_an_error_no_analysis_is_kept_with_is_read_as_none() {
+        let file = std::env::temp_dir().join(format!("reylo-build-kept-{}.json", std::process::id()));
+        let read = |code: &str, message: &str| {
+            std::fs::write(&file, json!({"version": ENTRY_VERSION, "dialect": "mysql", "at": 1, "analysis": {"diagnostics": [{"message": message, "start": 0, "length": 1, "code": 6, "server_code": code}]}}).to_string()).unwrap();
+            read_entry(&file).is_some()
+        };
+        assert!(read("1054", "Unknown column 'x' in 'field list' (ER_BAD_FIELD_ERROR)"));
+        // A deadlock, a Vitess shard with no tablet, a privilege, kept by an older build.
+        assert!(!read("1213", "Deadlock found when trying to get lock; try restarting transaction (ER_LOCK_DEADLOCK)"));
+        assert!(!read("1105", "target: shop.0.primary: no healthy tablet available for 'keyspace:\"shop\" shard:\"0\" tablet_type:PRIMARY'"));
+        assert!(!read("1142", "SELECT command denied to user 'app'@'%' for table 'users' (ER_TABLEACCESS_DENIED_ERROR)"));
+        std::fs::remove_file(&file).unwrap();
+    }
 
     #[test]
     fn an_unreachable_server_builds_from_its_own_entry_alone() {
@@ -613,6 +796,61 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any(feature = "postgres", feature = "mysql"))]
+    fn an_entry_is_named_by_the_parameters_that_choose_the_database() {
+        // The loader names its entries by the same cases (tests/analyze.test.ts).
+        let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!("entry-name-cases.json")).unwrap();
+        for case in cases {
+            let url = case["url"].as_str().unwrap();
+            // ClickHouse's are the loader's alone: the crate reads no ClickHouse.
+            if super::Dialect::of(url).is_err() {
+                continue;
+            }
+            assert_eq!(super::server(url), case["server"].as_str().unwrap(), "{}", case["case"]);
+        }
+    }
+
+    #[test]
+    #[cfg(any(feature = "postgres", feature = "mysql"))]
+    fn urls_named_alike_reach_one_database_as_the_engine_reads_them() {
+        // A name two cases share is one database to the engine, so that a build that cannot reach it
+        // never reads another database's entry; and no variable of the environment moves where a URL
+        // reaches, since a name holds none of them.
+        let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!("entry-name-cases.json")).unwrap();
+        let every = |name: &str| match name {
+            "PGHOST" => Some("elsewhere".to_string()),
+            "PGPORT" => Some("7777".to_string()),
+            "PGUSER" => Some("ci".to_string()),
+            "PGPASSWORD" => Some("secret".to_string()),
+            "PGDATABASE" => Some("other".to_string()),
+            "PGOPTIONS" => Some("-c search_path=other".to_string()),
+            "PGSSLMODE" => Some("require".to_string()),
+            _ => None,
+        };
+        let none = |_: &str| None;
+        let mut reached: Vec<(String, String, String)> = Vec::new();
+        for case in &cases {
+            let url = case["url"].as_str().unwrap();
+            let target = |env: &dyn Fn(&str) -> Option<String>| match super::Dialect::of(url) {
+                #[cfg(feature = "postgres")]
+                Ok(super::Dialect::Postgres) => Some(reylo_engine::postgres::target(url, env)),
+                #[cfg(feature = "mysql")]
+                Ok(super::Dialect::Mysql) => Some(reylo_engine::mysql::target(url)),
+                _ => None,
+            };
+            let Some(Ok(bare)) = target(&none) else { continue };
+            assert_eq!(target(&every), Some(Ok(bare.clone())), "{}: the PG variables moved where it reaches", case["case"]);
+            let name = super::server(url);
+            for (other, reaches, said) in &reached {
+                if *other == name {
+                    assert_eq!(*reaches, bare, "{} and {} share the name {name}", case["case"], said);
+                }
+            }
+            reached.push((name, bare, case["case"].to_string()));
+        }
+    }
+
+    #[test]
     fn a_build_from_the_cache_says_so_in_the_loaders_words() {
         assert_eq!(utc_day(0), "1970-01-01");
         assert_eq!(utc_day(951_782_400_000), "2000-02-29");
@@ -625,6 +863,109 @@ mod tests {
         assert_eq!(place("mysql://root@127.0.0.1:3306"), "127.0.0.1:3306");
         assert_eq!(place("postgres:///shop?host=/var/run/postgresql"), "/var/run/postgresql/shop");
         assert_eq!(place("postgres:///shop"), "localhost/shop");
+        // A database `?dbname=` names, over the path's, and a host decoded.
+        assert_eq!(place("postgres://app@db.internal/?dbname=shop"), "db.internal/shop");
+        assert_eq!(place("postgres://app@db.internal/other?dbname=shop"), "db.internal/shop");
+        assert_eq!(place("postgres:///shop?host=%2Fvar%2Frun%2Fpostgresql"), "/var/run/postgresql/shop");
+        assert_eq!(place("postgres://app@localhost:5432/shop?host=db.internal&port=6543"), "db.internal:6543/shop");
+        assert_eq!(place("postgres://app@localhost:5433/shop?host=db.internal"), "db.internal:5433/shop");
+    }
+
+    /// The same as the loader's test of it (`tests/analyze.test.ts`): the session read the fingerprint
+    /// before the migration, and still trusts it when it analyzes the next statement.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn an_analysis_made_after_a_migration_is_written_under_the_migrated_schemas_fingerprint() {
+        let Ok(server) = std::env::var("REYLO_TEST_PG") else { return };
+        let name = format!("reylo_build_migrated_{}", std::process::id());
+        let url = format!("{}/{name}", server.rsplit_once('/').unwrap().0);
+        let run = |url: &str, sql: &str| {
+            super::runtime().unwrap().block_on(async {
+                let (client, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls).await.unwrap();
+                tokio::spawn(connection);
+                client.batch_execute(sql).await.unwrap();
+            })
+        };
+        run(&server, &format!("drop database if exists {name} with (force)"));
+        run(&server, &format!("create database {name}"));
+        run(&url, "create table u (b int); create table t (a int)");
+        let dir = std::env::temp_dir().join(&name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".reylo.yaml"), format!("direct_url: {url}\n")).unwrap();
+        super::analyze(&dir, "select b from u").unwrap();
+        run(&url, "alter table t alter a set not null");
+        let (_, analysis) = super::analyze(&dir, "select a from t").unwrap();
+        assert_eq!((analysis["columns"][0]["name"].as_str(), analysis["columns"][0]["nullable"].as_bool()), (Some("a"), None));
+        let mut labels: Vec<String> = std::fs::read_dir(dir.join("reylo/.cache/queries")).unwrap().map(|e| serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(e.unwrap().path()).unwrap()).unwrap()["schema"].as_str().unwrap().to_string()).collect();
+        labels.dedup();
+        assert_eq!(labels.len(), 2, "both entries are labelled with the fingerprint from before the migration");
+        run(&server, &format!("drop database {name} with (force)"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The entries' schemas under a project's `reylo/.cache/`.
+    #[cfg(any(feature = "mysql", feature = "sqlite"))]
+    fn labels(dir: &std::path::Path) -> Vec<String> {
+        let mut labels: Vec<String> = std::fs::read_dir(dir.join("reylo/.cache/queries")).unwrap().map(|e| serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(e.unwrap().path()).unwrap()).unwrap()["schema"].as_str().unwrap().to_string()).collect();
+        labels.sort();
+        labels.dedup();
+        labels
+    }
+
+    /// The Postgres test's, on MySQL.
+    #[cfg(feature = "mysql")]
+    #[test]
+    fn on_mysql_an_analysis_made_after_a_migration_is_written_under_the_migrated_schemas_fingerprint() {
+        use mysql_async::prelude::Queryable;
+        let Ok(server) = std::env::var("REYLO_TEST_MYSQL") else { return };
+        let name = format!("reylo_build_migrated_mysql_{}", std::process::id());
+        let url = format!("{}/{name}", server.trim_end_matches('/'));
+        let run = |url: &str, sql: &str| {
+            super::runtime().unwrap().block_on(async {
+                let mut conn = mysql_async::Conn::new(mysql_async::Opts::from_url(url).unwrap()).await.unwrap();
+                conn.query_drop(sql).await.unwrap();
+                conn.disconnect().await.unwrap();
+            })
+        };
+        run(&server, &format!("drop database if exists {name}"));
+        run(&server, &format!("create database {name}"));
+        run(&url, "create table u (b int)");
+        run(&url, "create table t (a int)");
+        let dir = std::env::temp_dir().join(&name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".reylo.yaml"), format!("direct_url: {url}\n")).unwrap();
+        super::analyze(&dir, "select b from u").unwrap();
+        run(&url, "alter table t modify a int not null");
+        let (_, analysis) = super::analyze(&dir, "select a from t").unwrap();
+        assert_eq!((analysis["columns"][0]["name"].as_str(), analysis["columns"][0]["nullable"].as_bool()), (Some("a"), None));
+        assert_eq!(labels(&dir).len(), 2, "both entries are labelled with the fingerprint from before the migration");
+        run(&server, &format!("drop database {name}"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// On SQLite, where every statement reads the file's schema again: an analysis made after a
+    /// migration is labelled with the migrated schema's fingerprint, as the engine reads it.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn on_sqlite_an_analysis_made_after_a_migration_is_written_under_the_migrated_schemas_fingerprint() {
+        let dir = std::env::temp_dir().join(format!("reylo-build-migrated-sqlite-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("app.db");
+        let db = rusqlite::Connection::open(&file).unwrap();
+        db.execute_batch("create table u (b int); create table t (a int)").unwrap();
+        std::fs::write(dir.join(".reylo.yaml"), "direct_url: file:./app.db\n").unwrap();
+        super::analyze(&dir, "select b from u").unwrap();
+        db.execute_batch("create table t2 (a int not null); drop table t; alter table t2 rename to t").unwrap();
+        let (_, analysis) = super::analyze(&dir, "select a from t").unwrap();
+        assert_eq!((analysis["columns"][0]["name"].as_str(), analysis["columns"][0]["nullable"].as_bool()), (Some("a"), None));
+        let now = reylo_engine::sqlite::schema(&db).unwrap().fingerprint;
+        assert_eq!(labels(&dir).len(), 2);
+        assert!(labels(&dir).contains(&now), "the second entry is labelled with the migrated schema's fingerprint");
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -636,9 +977,9 @@ mod tests {
         std::fs::write(home.join("reylo.lock"), "migrations:\n").unwrap();
         assert_eq!(old_lock(&home, "reylo"), None);
         std::fs::rename(home.join("reylo.lock"), home.join("reylo-lock.yaml")).unwrap();
-        assert_eq!(old_lock(&home, "reylo").as_deref(), Some("The lock's old name is reylo/reylo-lock.yaml: rename it to reylo/reylo.lock, with git mv reylo/reylo-lock.yaml reylo/reylo.lock"));
+        assert_eq!(old_lock(&home, "reylo").as_deref(), Some("The lock still has its old name, reylo/reylo-lock.yaml: rename it to reylo/reylo.lock, with git mv reylo/reylo-lock.yaml reylo/reylo.lock, or mv reylo/reylo-lock.yaml reylo/reylo.lock in jj"));
         std::fs::write(home.join("reylo.lock"), "migrations:\n").unwrap();
-        assert!(old_lock(&home, "reylo").is_some_and(|e| e.starts_with("Both reylo/reylo-lock.yaml and reylo/reylo.lock are here: ") && e.ends_with("with git rm reylo/reylo-lock.yaml")));
+        assert!(old_lock(&home, "reylo").is_some_and(|e| e.starts_with("Both reylo/reylo-lock.yaml and reylo/reylo.lock exist: ") && e.ends_with("with git rm reylo/reylo-lock.yaml, or rm reylo/reylo-lock.yaml in jj")));
         std::fs::remove_dir_all(&home).unwrap();
     }
 }

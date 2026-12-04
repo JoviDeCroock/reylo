@@ -9,18 +9,20 @@
 // this module never imports: a query reaches them through its module, so that a bundle holds only
 // the databases its queries are written for.
 
+import { readingRetyped, retypedOf } from "./trace.ts";
 import type { QueryError } from "./query-error.ts";
-import { columnKind, describe, given, hstoreText, isArrayValued, isMultirangeKind, isRangeKind, isRowKind, numbersInJson, ParameterError, postgresInterval, postgresLiteral, postgresYear, rowMasks, withinDimensions, zoned, type Columns, type JsonNumbers, type Kind } from "./values.ts";
-import { bareName, isMysqlSet, schemaOf, type EngineType } from "./engine-type.ts";
+import { given, isLevel, ParameterError, stale, type numbersInJson, type withinDimensions, type writeJson, rowMasks, vectorText, type Columns, type JsonNumbers, type Kind } from "./values.ts";
+import { schemaOf, type EngineType } from "./engine-type.ts";
 import { withSqlcommenter } from "./sqlcommenter.ts";
 import type { JsonSchema } from "./engine-type.ts";
 import type { SqlMode } from "./engine-core.ts";
+import type { ValueChecks } from "./value-checks.ts";
 import type { Checks } from "./checks.ts";
 import type { Members, Structured } from "./rows.ts";
 import type { RowBuilder } from "./row.ts";
-import { decodeCodecs, encodePlan, type Libraries, type Plan } from "./codecs.ts";
+import type { CodecRuntime, Libraries, Plan } from "./codecs.ts";
 
-export type Dialect = "postgres" | "mysql" | "sqlite";
+export type Dialect = "postgres" | "mysql" | "sqlite" | "clickhouse" | "sqlserver";
 
 /**
  * pg's Pool, Client and PoolClient; PGlite and its transactions; Neon's Pool and Client;
@@ -110,6 +112,8 @@ export type DurableObjectStorage = { readonly sql: DurableObjectSql };
 export type D1Client = {
   prepare(sql: string): { bind(...values: any[]): { all(): Promise<{ results: unknown[] }> } };
 };
+/** The clients `batch()` takes: Cloudflare D1's database and sessions, whose batch() runs D1's statements as one, and a Drizzle database over one. */
+export type BatchClient = (D1Client & { batch(statements: any[]): Promise<unknown[]> }) | DrizzleDatabase<D1Client & { batch(statements: any[]): Promise<unknown[]> }>;
 /** @libsql/client's Client and Transaction: execute({ sql, args }) → { rows }. */
 export type LibsqlClient = {
   execute(statement: { sql: string; args: any[] }): Promise<{ rows: unknown[] }>;
@@ -126,11 +130,15 @@ export type TursoClient = {
   prepare(sql: string): TursoStatement | PromiseLike<TursoStatement>;
   /** postgres.js's transaction has a prepare(name) of any type too; exec() tells Turso's apart. */
   exec(sql: string): Promise<unknown>;
+  /** Turso Cloud's HTTP client, @tursodatabase/serverless, has reconnect(), and its statement's all() takes one array: run refuses it. */
+  reconnect?: never;
 };
 type TursoStatement = { all(...params: any[]): Promise<unknown[]> };
 /** The sqlite3 package's callback Database: all(sql, params, callback). */
 export type Sqlite3Client = {
   all(sql: string, params: any[], callback: (error: Error | null, rows: any[]) => void): unknown;
+  /** Turso Cloud's HTTP client has an all(sql, ...values) that this type would take, and reconnect(), which sqlite3's Database lacks. */
+  reconnect?: never;
 };
 /** The sqlite package's promise Database: all(sql, params) → rows. */
 export type SqlitePromiseClient = {
@@ -165,19 +173,37 @@ export type KnexClient = {
   raw(...args: any[]): unknown;
   transaction(...args: any[]): unknown;
 };
+// Each dialect's drivers' own clients, once: a Drizzle database takes any of them as its `$client`,
+// so a driver added to the list is taken under Drizzle too.
+type PostgresDriverClient = PgQueryClient | NeonHttpClient | UnsafeClient | CallableClient | SlonikClient;
+type MysqlDriverClient = MysqlExecuteClient | Mysql2CallbackClient | MariadbClient | MariadbCallbackClient | BunSqlClient;
+type SyncSqliteDriverClient = SyncSqliteClient | SqliteWasmDatabase | SqlJsDatabase | DurableObjectSql;
+type SqliteDriverClient = SyncSqliteDriverClient | D1Client | LibsqlClient | TursoClient | Sqlite3Client | SqlitePromiseClient | BunSqlClient;
 /** Every Postgres client `run` takes, or a transaction, savepoint or connection taken from one. */
-export type PostgresClient = PgQueryClient | NeonHttpClient | UnsafeClient | CallableClient | SlonikClient | DrizzleDatabase<PgQueryClient | NeonHttpClient | UnsafeClient | CallableClient> | DrizzlePgTransaction | KnexClient;
+export type PostgresClient = PostgresDriverClient | DrizzleDatabase<PostgresDriverClient> | DrizzlePgTransaction | KnexClient;
 /** Every MySQL client `run` takes, or a transaction or connection taken from one. */
-export type MysqlClient = MysqlExecuteClient | Mysql2CallbackClient | MariadbClient | MariadbCallbackClient | BunSqlClient | DrizzleDatabase<MysqlExecuteClient | Mysql2CallbackClient | MariadbClient | BunSqlClient> | DrizzleMysqlTransaction | KnexClient;
+export type MysqlClient = MysqlDriverClient | DrizzleDatabase<MysqlDriverClient> | DrizzleMysqlTransaction | KnexClient;
+/**
+ * `@clickhouse/client`'s and `@clickhouse/client-web`'s client: exec() runs a statement and hands
+ * back the response's bytes, which Reylo reads itself.
+ */
+export type ClickhouseClient = { exec(params: any): PromiseLike<unknown>; query(params: any): PromiseLike<unknown>; insert(params: any): PromiseLike<unknown>; command(params: any): PromiseLike<unknown> };
+/**
+ * mssql's ConnectionPool and Transaction, which make a request for each statement (`request()`),
+ * and a Request of either: input(name, type, value) and query(text) → { recordset }.
+ */
+export type MssqlClient = { request(): unknown; begin?(...args: any[]): unknown; connect?(...args: any[]): unknown } | { input(name: string, ...args: any[]): unknown; query(text: string): PromiseLike<unknown>; batch(text: string): PromiseLike<unknown> };
+/** Every SQL Server client `run` takes, or a transaction or a request taken from one. */
+export type SqlserverClient = MssqlClient;
 /** Every SQLite client `run` takes, or a transaction taken from one. */
-export type SqliteClient = SyncSqliteClient | SqliteWasmDatabase | SqlJsDatabase | DurableObjectSql | D1Client | LibsqlClient | TursoClient | Sqlite3Client | SqlitePromiseClient | BunSqlClient | DrizzleDatabase<SyncSqliteClient | SqlJsDatabase | DurableObjectStorage | D1Client | LibsqlClient | BunSqlClient> | DrizzleSqliteTransaction | KnexClient;
+export type SqliteClient = SqliteDriverClient | DrizzleDatabase<SqliteDriverClient | DurableObjectStorage> | DrizzleSqliteTransaction | KnexClient;
 
 // Each dialect's clients are one named union, so a hover over `run` reads
 // `run(client: PostgresClient, …)` rather than listing every client's shape.
-export type ClientFor<D extends Dialect> = D extends "postgres" ? PostgresClient : D extends "mysql" ? MysqlClient : SqliteClient;
+export type ClientFor<D extends Dialect> = D extends "postgres" ? PostgresClient : D extends "mysql" ? MysqlClient : D extends "clickhouse" ? ClickhouseClient : D extends "sqlserver" ? SqlserverClient : SqliteClient;
 
 /** The clients `runSync` takes: the synchronous SQLite drivers, and none for Postgres or MySQL. */
-export type SyncClientFor<D extends Dialect> = D extends "sqlite" ? SyncSqliteClient | SqliteWasmDatabase | SqlJsDatabase | DurableObjectSql | DrizzleDatabase<SyncSqliteClient | SqlJsDatabase | DurableObjectStorage> | DrizzleSyncSqliteTransaction : never;
+export type SyncClientFor<D extends Dialect> = D extends "sqlite" ? SyncSqliteDriverClient | DrizzleDatabase<SyncSqliteDriverClient | DurableObjectStorage> | DrizzleSyncSqliteTransaction : never;
 
 export type QueryModule<D extends Dialect = Dialect> = {
   readonly dialect: D;
@@ -189,7 +215,7 @@ export type QueryModule<D extends Dialect = Dialect> = {
   readonly text?: string | undefined;
   /** The binding order for `text`: one name per placeholder of the rewritten statement. */
   readonly order?: readonly string[] | undefined;
-  /** Each placeholder's place in `text`, as the engine found it: where Reylo splits the statement for a driver that takes it in pieces (Slonik's tag) or writes the values into it (mysql2 on a server that refuses prepared statements, src/decode-mysql.ts). A build step writes them for Postgres and MySQL; those two drivers refuse a query without them. */
+  /** Each placeholder's place in `text`, as the engine found it: where Reylo splits the statement for a driver that takes it in pieces (Slonik's tag) or writes the values into it (mysql2 on a server that refuses prepared statements, src/decode-mysql.ts). A ClickHouse placeholder carries its parameter's type, which Reylo reads at its mark to write the value (src/decode-clickhouse.ts). A build step writes them for every dialect; those two drivers and a ClickHouse statement with parameters refuse a query without them. */
   readonly marks?: Marks | undefined;
   /** How the MySQL session the statement was built on reads strings, where another `sql_mode` would read the statement otherwise: Reylo writes values into its text only on a session that reads it the same way (src/decode-mysql.ts). */
   readonly sqlMode?: SqlMode | undefined;
@@ -197,8 +223,12 @@ export type QueryModule<D extends Dialect = Dialect> = {
   readonly inputs?: Inputs | undefined;
   /** Each output column's name and kind (src/values.ts), in order: what the run time gives each value (every build step puts it in the module). */
   readonly columns?: Columns | undefined;
-  /** Where each Postgres JSON column, by position beside `columns`, holds a float or a decimal that may be NaN or an infinity, which the run time gives as that number, or a Postgres array it holds to one level (src/values.ts, `numbersInJson`); `null` for a column that holds neither. */
+  /** Where each JSON column, by position beside `columns`, holds a 64-bit integer, whose number past 2^53 - 1 the run time refuses, or on Postgres a float or a decimal that may be NaN or an infinity, which the run time gives as that number, or a Postgres array it holds to one level (src/values.ts, `numbersInJson`); `null` for a column that holds none. */
   readonly nonFinite?: readonly (JsonNumbers | null)[] | undefined;
+  /** The reading of `nonFinite`'s plans (src/values.ts, `numbersInJson`), which a build step passes where a column has one. */
+  readonly jsonNumbers?: typeof numbersInJson | undefined;
+  /** The writer of a JSON parameter's text (src/values.ts, `writeJson`), which a build step passes where a parameter is JSON. */
+  readonly jsonWriter?: typeof writeJson | undefined;
   /** Each row as an object of the columns' names, one shape for every row (src/row.ts): every build step puts it in the module, beside `columns`. */
   readonly row?: RowBuilder | undefined;
   /** The result key: output columns, by name, that identify each row of the result, where the analysis proves one. */
@@ -207,10 +237,16 @@ export type QueryModule<D extends Dialect = Dialect> = {
   readonly ordered?: boolean | undefined;
   /** How many rows the statement returns, which a query's Standard Query says beside its `decode`. */
   readonly cardinality?: "many" | "one" | "maybeOne" | "none" | undefined;
+  /** Whether the engine finds nothing in the statement that could write: the query's `readOnly`, which lets a driver whose cancel rejects before the database answers take a signal. */
+  readonly readOnly?: boolean | undefined;
+  /** Whether the result is its one column's values, a column the statement gives no name, so that whatever name the database makes up for it says nothing. */
+  readonly value?: boolean | undefined;
   /** The columns that hold a family the project file's `js.codecs` gives another type, by name, each with where in its value the codecs stand (src/codecs.ts). */
   readonly codecs?: Readonly<Record<string, Plan>> | undefined;
   /** The classes the codecs build values with, which the module imports from the app's install (src/codecs.ts). */
   readonly libraries?: Libraries | undefined;
+  /** `js.codecs` at run time (src/codecs.ts), which a build step passes where the statement holds a value a codec gives another type. */
+  readonly codecRuntime?: CodecRuntime | undefined;
   /** Each structured parameter in insert position, with the lists of `text` the run time writes again for the keys a call carries. */
   readonly structured?: readonly Structured[] | undefined;
   /** The `.sql` file the module was built from, relative to the project's root, for messages. */
@@ -221,9 +257,60 @@ export type QueryModule<D extends Dialect = Dialect> = {
   readonly sqlcommenter?: boolean | undefined;
   /** The checks of a typed JSON, structured or cast parameter (src/checks.ts), which a build step passes where the statement has one. */
   readonly checks?: Checks | undefined;
+  /** The hold of an array column to its dimensions (src/values.ts, `withinDimensions`), which a build step passes where a Postgres column holds an array. */
+  readonly dimensions?: typeof withinDimensions | undefined;
+  /** The checks of a parameter's value by its kind (src/value-checks.ts), each of which a build step passes where a parameter needs it. */
+  readonly valueChecks?: ValueChecks | undefined;
   /** The dialect's half of the run time, which its define function passes (src/index.ts). */
   readonly runtime: Runtime<D>;
+  /** The drivers the statement runs on, which a build step passes for the ones the project installs (src/loader.ts, `moduleDrivers`), in the order they are tried. */
+  readonly drivers?: readonly DriverClient<D, any>[] | undefined;
 };
+
+/**
+ * One driver's way of running a statement: a module passes the drivers its project installs
+ * (src/loader.ts, `moduleDrivers`), so that an app's bundle holds those drivers' code and no
+ * other. `P` is what the dialect's run time hands each, its statement bound for its drivers.
+ */
+export type DriverClient<D extends Dialect = Dialect, P = Bound> = {
+  /** What this driver takes, as the refusal of any other client names it. */
+  readonly label: string;
+  /** The rows of the statement on `c`, or undefined where `c` is not this driver's. */
+  run?(c: AnyClient, prepared: P): Promise<unknown[]> | undefined;
+  /** Whether `c` is this driver's and answers at once (SQLite's synchronous clients), which `runSync` then runs on. */
+  atOnce?(c: AnyClient): boolean;
+  /** The rows of the statement on a client `atOnce` took: at once, or a promise where its statement answers with one. */
+  runSync?(c: AnyClient, prepared: P): unknown[] | Promise<unknown[]>;
+  /** How `c` runs statements as one batch of the driver's own (Cloudflare D1's batch()), or undefined where `c` is not this driver's or runs no batch. */
+  batch?(c: AnyClient): Batcher<P> | undefined;
+  /** The rows of `run` on a connection a wrapper lends (a Knex instance's), or undefined where `c` is no such wrapper. */
+  lend?(c: AnyClient, dialect: Dialect, run: (connection: AnyClient) => unknown[] | Promise<unknown[]>, signal?: AbortSignal): Promise<unknown[]> | undefined;
+};
+
+/** The drivers a query runs on: a module passes them, and a query defined by hand with `defineQuery` has every one. */
+export function driversOf<D extends Dialect>(query: QueryModule<D>): readonly DriverClient<D, any>[] {
+  if (query.drivers) return query.drivers;
+  throw stale(query.source, "the drivers it runs on");
+}
+
+/**
+ * The driver's client under a Drizzle database, transaction or savepoint, else `c` itself. Every
+ * module unwraps one, whether or not the build found drizzle-orm: one taken for its driver's client
+ * would be run by another driver's way (a Drizzle MySQL database has PlanetScale's execute()).
+ */
+function unwrapped(query: QueryModule, c: AnyClient): AnyClient {
+  return query.drivers ? underneath(c) : (query.runtime.wrappers?.underneath(c) ?? c);
+}
+
+/** The rows of `run` on a connection a wrapper lends (a Knex instance), by the drivers that know one, or undefined where `c` is no such wrapper. */
+function lent(query: QueryModule, c: AnyClient, run: (connection: AnyClient) => unknown[] | Promise<unknown[]>, signal: AbortSignal | undefined): Promise<unknown[]> | undefined {
+  if (!query.drivers) return query.runtime.wrappers?.knex(c, query.dialect, run, signal);
+  for (const d of query.drivers) {
+    const rows = d.lend?.(c, query.dialect, run, signal);
+    if (rows !== undefined) return rows;
+  }
+  return undefined;
+}
 
 /**
  * What the run time does differently on each database, each in its database's own module: running
@@ -237,21 +324,174 @@ export type Runtime<D extends Dialect = Dialect> = {
   readonly dialect: D;
   /** The rows of the bound statement on `c`, or undefined where `c` is none of this database's clients that answer through a promise. */
   run(c: AnyClient, query: QueryModule<D>, bound: Bound): Promise<unknown[] | undefined>;
+  /** How `c` runs bound statements as one batch, by the first of the module's drivers that runs one there (`executeBatch`), or undefined where none does. */
+  batch?(c: AnyClient, query: QueryModule<D>): Batcher<{ readonly query: QueryModule<D>; readonly bound: Bound }> | undefined;
   /** SQLite's synchronous clients (better-sqlite3, node:sqlite, bun:sqlite, Turso's compat Database, SQLite Wasm's and sql.js's Database, a Durable Object's SQL storage): the rows at once, or a promise where a statement answers with one. */
   runSync?(c: AnyClient, query: QueryModule<D>, bound: Bound): unknown[] | Promise<unknown[]>;
+  /** Whether `c` is one of the clients `runSync` takes, which `.run()` hands to it too. */
+  answersAtOnce?(c: AnyClient, query: QueryModule<D>): boolean;
+  /** `.runSync()`'s whole path (`executeSync`), for the database whose clients answer at once: any other database's refuses (`refuseSync`). */
+  executeSync?(client: SyncClientFor<D>, query: QueryModule<D>, params: ParamsInput): unknown[];
+  /** The clients Drizzle and Knex wrap, for the databases they run on (`wrappers`). */
+  readonly wrappers?: Wrappers;
+  /** What `.run()` checks on the client before the statement runs (Postgres's `lc_monetary`, for a `money` parameter). */
+  before?(c: AnyClient, query: QueryModule<D>): Promise<void>;
+  /** The rows of an asynchronous client as `.run()` returns them, where the driver's need more (Postgres's numbers inside JSON, and its arrays' dimensions). */
+  after?(query: QueryModule<D>, rows: unknown[]): unknown[];
+  /** The bound statement as the database's drivers take it, after each value is bound (`statement`); `run` is false for a Standard Query's values, which bind to the module's own text. */
+  bind?(query: QueryModule<D>, bound: Bound, run: boolean): Bound;
+  /** A parameter's value of the engine's type `type`, checked, as the database's drivers bind it (`statement`): neither is null or undefined. */
+  encode: (type: EngineType, kind: Kind, v: unknown, name: string) => unknown;
+  /** A bound value as the database reads it with no declared type, which a Standard Query's `encode` returns (Postgres's text, `rawStatement`); every other database's as it is bound. */
+  rawValue?(query: QueryModule<D>, name: string, v: unknown): unknown;
+  /** The clients `.run()` takes, in the refusal of any other (`unsupported`), for a dialect whose module names no drivers. */
+  readonly clients?: string;
   /** The database's error `error` is, or undefined where it is another (`.try()`). */
   readError(error: unknown): QueryError<D> | undefined | Promise<QueryError<D> | undefined>;
   /** The same at once, for the synchronous clients (`.trySync()`). */
   readErrorSync?(error: unknown): QueryError<D> | undefined;
   /** A column's raw value as `.run()` gives it, as a Standard Query's `decode` maps it (src/standard-query.ts). */
-  decoder(name: string, kind: Kind, delim: string | undefined, nonFinite: JsonNumbers | undefined, nestedArrays: boolean | undefined): (v: never) => unknown;
+  decoder(name: string, kind: Kind, delim: string | undefined, inJson: ((v: unknown) => unknown) | undefined, nestedArrays: boolean | undefined, dropped?: boolean, dimensions?: typeof withinDimensions): (v: never) => unknown;
 };
 
 /** Placeholders' places in a statement: `[start, end]` for each, at JavaScript's offsets, in text order. */
 export type Marks = readonly (readonly [number, number])[];
 
-/** The statement as Reylo sends it, its values in binding order, the parameter each binds, and each placeholder's place in the text sent, where the module carries them. */
-export type Bound = { text: string; values: unknown[]; names: readonly string[]; marks: Marks | undefined };
+/** The statement as Reylo sends it, its values in binding order, the parameter each binds, each placeholder's place in the text sent, where the module carries them, and the call's signal, which a driver that can cancel a statement it sent cancels it on. */
+export type Bound = { text: string; values: unknown[]; names: readonly string[]; marks: Marks | undefined; signal?: AbortSignal | undefined; taken?: boolean };
+
+/**
+ * An AbortSignal, as Reylo reads one: typed here rather than by the DOM's or Node's lib, which a
+ * project that type-checks Reylo's sources may leave out. Every runtime Reylo runs on has the class.
+ */
+export type AbortSignal = {
+  readonly aborted: boolean;
+  readonly reason: any;
+  addEventListener(type: "abort", listener: () => void, options?: { once?: boolean }): void;
+  removeEventListener(type: "abort", listener: () => void): void;
+};
+
+/** What `.run()` and `.try()` take after the parameters. */
+export type RunOptions = {
+  /**
+   * Cancels the statement. Already aborted, the call rejects with `signal.reason` and sends nothing;
+   * aborted while the statement runs, the driver cancels it where it takes the signal, and a statement
+   * that then fails rejects with `signal.reason`; on any other driver the statement runs to its end,
+   * with the database's own outcome. One the database finished first resolves as it would have,
+   * except where a cancel can leave a write behind it (Drizzle's Postgres driver, Neon's HTTP and
+   * mysql2, which reject the moment the signal aborts, and ClickHouse), which take it only for a
+   * statement that writes nothing (`readOnly`).
+   */
+  readonly signal?: AbortSignal | undefined;
+};
+
+/**
+ * A connection a pool or a wrapper hands out, waited for no longer than `signal` lasts: aborted
+ * first, it rejects with the signal's reason, and the connection, once it comes, goes straight back
+ * through `giveBack`, having run nothing.
+ */
+export function checkedOut<T>(getting: PromiseLike<T>, signal: AbortSignal | undefined, giveBack: (connection: T) => unknown): Promise<T> {
+  const got = Promise.resolve(getting);
+  if (signal === undefined) return got;
+  return new Promise<T>((resolve, reject) => {
+    let gone = false;
+    const abort = () => {
+      gone = true;
+      reject(signal.reason);
+    };
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+    got.then(
+      (connection) => {
+        signal.removeEventListener("abort", abort);
+        if (!gone) return resolve(connection);
+        try {
+          Promise.resolve(giveBack(connection)).catch(() => {});
+        } catch {}
+      },
+      (error) => {
+        signal.removeEventListener("abort", abort);
+        reject(error);
+      },
+    );
+  });
+}
+
+/**
+ * The call's signal, for a driver that hands it to its own cancellation, which marks it taken: a
+ * statement that then fails with the cancellation's own error (`cancellation`) rejects with the
+ * signal's reason, where on any other driver, or with any other error, the statement's own stands. `readOnly` alone: where the driver's cancel can leave a write behind
+ * it, one that rejects the moment its signal aborts, before the database has answered (Neon's HTTP,
+ * Drizzle's driver, mysql2), and ClickHouse, which keeps what a killed write wrote, a statement that
+ * may write takes none, so that a write the database made is never reported as cancelled.
+ */
+export function takeSignal(query: QueryModule, bound: Bound, readOnly: boolean): AbortSignal | undefined {
+  if (bound.signal === undefined || (readOnly && query.readOnly !== true)) return undefined;
+  bound.taken = true;
+  return bound.signal;
+}
+
+/**
+ * Whether `error` is the cancellation's own, which a statement its driver cancelled on the signal
+ * fails with: the signal's reason, an AbortError, or Postgres's query_canceled (57014), which
+ * postgres.js also gives a query it cancels before sending it, itself or as what the driver's error
+ * wraps (`cause`, or Neon's `sourceError`). ClickHouse's cancellation is Reylo's own abort of its
+ * request (src/decode-clickhouse.ts). Any other error, a unique violation or a lost connection, is
+ * the statement's own, and the call rejects with it.
+ */
+function cancellation(error: unknown, signal: AbortSignal): boolean {
+  let e: unknown = error;
+  for (let depth = 0; depth < 4; depth++) {
+    if (e === signal.reason) return true;
+    if (e === null || typeof e !== "object") return false;
+    const { name, code, cause, sourceError } = e as { name?: unknown; code?: unknown; cause?: unknown; sourceError?: unknown };
+    if (name === "AbortError" || code === "57014") return true;
+    e = cause ?? sourceError;
+  }
+  return false;
+}
+
+/** The signal of a call's options (`RunOptions`), refused where the options are anything else, so that a mistyped one never runs a statement that cannot be cancelled. */
+export function signalOf(options: unknown): AbortSignal | undefined {
+  if (options === undefined) return undefined;
+  if (options === null || typeof options !== "object" || isSignal(options)) throw new TypeError(`The options after the parameters are an object, { signal }; got ${isSignal(options) ? "an AbortSignal itself: pass { signal }" : String(options)}.`);
+  for (const key of Object.keys(options)) if (key !== "signal") throw new TypeError(`The options after the parameters take signal alone; got ${JSON.stringify(key)}.`);
+  const { signal } = options as RunOptions;
+  if (signal === undefined || isSignal(signal)) return signal;
+  throw new TypeError(`The option signal takes an AbortSignal; got ${signal === null ? "null" : typeof signal}.`);
+}
+
+const isSignal = (s: unknown): s is AbortSignal => s !== null && typeof s === "object" && typeof (s as AbortSignal).aborted === "boolean" && typeof (s as AbortSignal).addEventListener === "function" && typeof (s as AbortSignal).removeEventListener === "function";
+
+/**
+ * `running`, with `cancel` run once if `signal` aborts before it settles: the driver's own way of
+ * cancelling the statement it sent. The listener is removed once `running` settles, so a signal
+ * that outlives many statements holds none of them, and the result waits for a cancel that
+ * started to finish.
+ */
+export function whileRunning<T>(running: Promise<T>, signal: AbortSignal | undefined, cancel: () => unknown): Promise<T> {
+  if (signal === undefined) return running;
+  let cancelling: Promise<unknown> | undefined;
+  const abort = () => {
+    try {
+      // A cancel that fails leaves the statement to finish as it would have.
+      cancelling = Promise.resolve(cancel()).catch(() => {});
+    } catch {}
+  };
+  if (signal.aborted) abort();
+  else signal.addEventListener("abort", abort, { once: true });
+  const settle = () => {
+    signal.removeEventListener("abort", abort);
+    return cancelling;
+  };
+  return running.then(
+    async (value) => (await settle(), value),
+    async (error) => {
+      await settle();
+      throw error;
+    },
+  );
+}
 
 /**
  * Each parameter by name: `type` is the engine's type for it. The run time reads it where a
@@ -263,9 +503,35 @@ export type Bound = { text: string; values: unknown[]; names: readonly string[];
  * then refuses, given or left out, except that a JSON parameter's null there is JSON's null; a
  * query defined by hand without it binds what it is given.
  */
-export type Inputs = Readonly<Record<string, { readonly type: EngineType; readonly schema?: JsonSchema; readonly cast?: string; readonly members?: Members; readonly delimiter?: string; readonly nullable?: boolean; readonly codec?: Plan }>>;
+export type Inputs = Readonly<Record<string, { readonly type: EngineType; readonly kind?: Kind; readonly schema?: JsonSchema; readonly cast?: string; readonly members?: Members; readonly delimiter?: string; readonly nullable?: boolean; readonly codec?: Plan }>>;
 
 export type AnyClient = Record<string, any> & ((...args: any[]) => any);
+
+/** Where the client `effect` from `reylo/effect` passes to `.run()` for a SQLite or Postgres statement keeps the Effect SQL client it reads through (src/effect.ts). */
+export const EFFECT_SQL: unique symbol = Symbol.for("reylo.effectSql");
+
+/**
+ * A statement's run on an Effect SQL client (src/effect.ts), each rejecting with the `SqlError`
+ * Effect's client raised. On SQLite, `driver` is the client's own name for its driver
+ * (`sqlite-node`, `d1`, …), `exact` whether it reads every INTEGER as a BigInt, and `raw` the
+ * statement's result as the driver returned it. On Postgres, `text` runs the statement with
+ * every column in the text format, each value the server's text, and `key` is the client, under
+ * which Reylo keeps what it learned of the database's own types.
+ */
+export type EffectSql = {
+  readonly [EFFECT_SQL]:
+    | {
+        readonly dialect: "sqlite";
+        readonly driver: string;
+        readonly exact: boolean;
+        raw(text: string, values: unknown[]): Promise<unknown>;
+      }
+    | {
+        readonly dialect: "postgres";
+        readonly key: object;
+        text(text: string, values: (string | null)[]): Promise<{ readonly fields: readonly { readonly name: string; readonly dataTypeId: number }[]; readonly values: readonly (readonly (string | null)[])[] }>;
+      };
+};
 
 /**
  * The parameters: an object keyed by name, or by number for positional placeholders (`$1` and
@@ -283,30 +549,140 @@ export function execute<D extends Dialect>(
   client: ClientFor<D>,
   query: QueryModule<D>,
   params: ParamsInput = {},
+  signal?: AbortSignal,
 ): unknown[] | Promise<unknown[]> {
-  const c = underneath(client as AnyClient);
-  if (isKnex(c)) return onKnexConnection(c, query.dialect, (connection) => execute(connection as ClientFor<D>, query, params));
-  const runSync = query.runtime.runSync;
-  if (runSync && (isSyncSqlite(c) || isDurableObjectSql(c))) return withCodecs(query, executeSyncSqlite(c, query, params, runSync));
-  const nonFinite = query.dialect === "postgres" && query.nonFinite !== undefined && query.columns !== undefined ? rowMasks(query.columns, query.nonFinite) : [];
-  // A Postgres array column holds the dimensions its type declares and no more (src/values.ts, `withinDimensions`), unless the project lets it nest.
-  const arrays = query.dialect === "postgres" && !query.nestedArrays ? (query.columns ?? []).filter(([, kind]) => kind.endsWith("[]")) : [];
-  if (!nonFinite.length && !arrays.length) return withCodecs(query, executeAsync(c, query, params));
-  return withCodecs(query, executeAsync(c, query, params).then((rows) => {
-    for (const row of rows as Record<string, unknown>[]) {
-      // Postgres writes a non-finite float or decimal inside JSON as text, whichever driver reads it.
-      for (const [name, at] of nonFinite) row[name] = numbersInJson(row[name], at, name);
-      for (const [name, kind] of arrays) withinDimensions(row[name], kind, name);
+  const { runtime } = query;
+  const c = unwrapped(query, client as AnyClient);
+  const onConnection = lent(query, c, (connection) => execute(connection as ClientFor<D>, query, params, signal), signal);
+  if (onConnection) return onConnection;
+  if (runtime.answersAtOnce?.(c, query)) {
+    // A connection a wrapper lent may have come after the signal aborted.
+    if (signal?.aborted) throw signal.reason;
+    return withCodecs(query, syncRows(c, query, params));
+  }
+  const rows = executeAsync(c, query, params, signal);
+  if (!jsonPlans(query).length && !runtime.after && !(query.codecs !== undefined && Object.keys(query.codecs).length > 0)) return rows;
+  // What a later step throws carries the columns the decoder found retyped, which are often why.
+  return rows.then((r) => readingRetyped(retypedOf(r), () => finished(query, r) as unknown[]));
+}
+
+/** A driver's rows as `.run()` returns them: what each JSON column's plan reads inside its document, the database's own last step (`Runtime`, `after`), then the codecs. */
+function finished(query: QueryModule, rows: unknown[]): unknown[] | Promise<unknown[]> {
+  const plans = jsonPlans(query);
+  const after = query.runtime.after;
+  return withCodecs(query, after ? after(query, inJson(query, rows, plans)) : inJson(query, rows, plans));
+}
+
+/** A driver's batch, in three steps, so that an error in one statement's names its query: each bound statement as the driver's own, all of them run as one, then each one's rows from its result. */
+export type Batcher<P> = {
+  statement(prepared: P): unknown;
+  run(statements: unknown[]): Promise<readonly unknown[]>;
+  rows(prepared: P, result: unknown): unknown[];
+};
+
+const COMMITTED = "The batch committed, and a result could not be read: ";
+
+/** An error reading a batch's result, which comes once the database has committed every statement of it: its message says so, since nothing was rolled back. */
+export function committed(error: unknown): unknown {
+  if (error instanceof Error && error.message.startsWith(COMMITTED)) return error;
+  try {
+    if (!(error instanceof Error)) throw error;
+    const message = error.message;
+    error.message = COMMITTED + message;
+    if (typeof error.stack === "string" && !error.stack.includes(error.message)) error.stack = error.stack.replace(message, () => error.message);
+    return error;
+  } catch {
+    // A value that is no Error, or one whose message can't be written (a frozen error, a DOMException).
+    return new Error(COMMITTED + (error instanceof Error ? error.message : String(error)), { cause: error });
+  }
+}
+
+/** A statement of a batch (`executeBatch`): its query, its parameters, and the naming of Reylo's errors about it with its file. */
+export type BatchItem = { readonly query: QueryModule; readonly params: ParamsInput; named(error: unknown): unknown };
+
+/**
+ * Runs the statements on `client` as one batch of its driver's own, which commits all of them or
+ * none (`batch()`, src/index.ts): each bound as `.run()` binds it, so a value is refused before
+ * anything is sent, and each one's rows read as `.run()` reads them. A client whose driver runs no
+ * batch is refused, naming the ones that do.
+ */
+export async function executeBatch(client: BatchClient, items: readonly BatchItem[]): Promise<(() => Promise<unknown[]>)[]> {
+  const first = items[0]?.query;
+  if (first === undefined) return [];
+  const c = unwrapped(first, client as unknown as AnyClient);
+  const prepared: { query: QueryModule; bound: Bound }[] = [];
+  const statements: unknown[] = [];
+  let batcher: Batcher<{ query: QueryModule; bound: Bound }> | undefined;
+  for (const { query, params, named } of items) {
+    try {
+      if (query.dialect !== first.dialect) throw new TypeError(`batch() runs the statements of one database, and has a ${first.dialect} statement beside a ${query.dialect} one.`);
+      // Each query runs on the client only where its own drivers run a batch there, as `.run()` runs it only where its drivers take the client.
+      const own = c != null && (typeof c === "object" || typeof c === "function") ? query.runtime.batch?.(c, query) : undefined;
+      if (own === undefined) throw refuseBatch(query);
+      batcher ??= own;
+      checkParams(query, params);
+      if (query.runtime.before) await query.runtime.before(c!, query);
+      const p = { query, bound: statement(query, params) };
+      statements.push(batcher.statement(p));
+      prepared.push(p);
+    } catch (error) {
+      throw named(error);
     }
-    return rows;
-  }));
+  }
+  const results = await batcher!.run(statements);
+  // Each query's rows are read when its result is, so that an error reading one names it alone.
+  return prepared.map((p, i) => async () => {
+    try {
+      const rows = batcher!.rows(p, results[i]);
+      return await readingRetyped(retypedOf(rows), () => finished(p.query, rows));
+    } catch (error) {
+      throw committed(items[i]!.named(error));
+    }
+  });
+}
+
+/** A client the query's drivers run no batch on, naming the ones that do. */
+function refuseBatch(query: QueryModule): TypeError {
+  const takes = (query.drivers ?? []).filter((d) => d.batch).map((d) => d.label);
+  const where = query.source ? `${query.source}: ` : "";
+  if (!takes.length) return new TypeError(`${where}batch() runs no ${query.dialect} statement${query.dialect === "sqlite" ? " on the drivers this query's app depends on" : ""}: run each query with .run() inside the driver's own transaction.`);
+  return new TypeError(`${where}batch() takes ${takes.concat("a Drizzle database over one of them").join("; ")}, whose batch runs the statements as one. On any other client, run each query with .run() inside the driver's own transaction.`);
+}
+
+/**
+ * Each JSON column's plan of what the run time reads inside its document, by name: inside JSON a
+ * statement builds, Postgres writes a non-finite float or decimal as text, and JSON.parse rounds an
+ * integer past 2^53 - 1, whichever driver reads it.
+ */
+function jsonPlans(query: QueryModule): (readonly [name: string, at: JsonNumbers])[] {
+  return query.nonFinite !== undefined && query.columns !== undefined ? rowMasks(query.columns, query.nonFinite) : [];
+}
+
+/** The rows with what each JSON column's plan reads inside its document read there. */
+function inJson(query: QueryModule, rows: unknown[], plans: readonly (readonly [name: string, at: JsonNumbers])[]): unknown[] {
+  if (!plans.length) return rows;
+  const read = jsonNumbersOf(query);
+  for (const row of rows as Record<string, unknown>[]) for (const [name, at] of plans) row[name] = read(row[name], at, name);
+  return rows;
+}
+
+/** The reading of what a JSON column's plan reads inside its document (src/values.ts, `numbersInJson`): every build step passes it where a column has a plan. */
+export function jsonNumbersOf(query: QueryModule): typeof numbersInJson {
+  if (query.jsonNumbers) return query.jsonNumbers;
+  throw stale(query.source, "jsonNumbers, which reads the numbers inside the JSON it returns");
 }
 
 /** The rows with the codecs of the module's columns applied where they stand (src/codecs.ts): one pass, where a column holds one. */
 function withCodecs(query: QueryModule, rows: unknown[] | Promise<unknown[]>): unknown[] | Promise<unknown[]> {
   const codecs = query.codecs;
   if (codecs === undefined || Object.keys(codecs).length === 0) return rows;
-  return Array.isArray(rows) ? decodeCodecs(rows, codecs, query.libraries) : rows.then((r) => decodeCodecs(r, codecs, query.libraries));
+  return Array.isArray(rows) ? codecsOf(query).decodeCodecs(rows, codecs, query.libraries) : rows.then((r) => codecsOf(query).decodeCodecs(r, codecs, query.libraries));
+}
+
+/** `js.codecs` at run time (src/codecs.ts): every build step passes it where the statement holds a value a codec gives another type. */
+export function codecsOf(query: QueryModule): CodecRuntime {
+  if (query.codecRuntime) return query.codecRuntime;
+  throw stale(query.source, "codecRuntime, which converts the values js.codecs gives another type");
 }
 
 /**
@@ -344,13 +720,13 @@ const knexDrivers: Readonly<Record<string, Dialect>> = { pg: "postgres", mysql2:
  * rolled back has given its connection back to the pool, so it is refused, as Knex refuses it. Its
  * type cannot say which database an instance is for, so one for another database is refused here.
  */
-async function onKnexConnection(knex: AnyClient, dialect: Dialect, run: (connection: AnyClient) => unknown[] | Promise<unknown[]>): Promise<unknown[]> {
+async function onKnexConnection(knex: AnyClient, dialect: Dialect, run: (connection: AnyClient) => unknown[] | Promise<unknown[]>, signal?: AbortSignal): Promise<unknown[]> {
   const driver: unknown = knex.client.driverName;
   const database = typeof driver === "string" && Object.hasOwn(knexDrivers, driver) ? knexDrivers[driver] : undefined;
   if (typeof driver === "string" && database === undefined) throw new TypeError(`reylo cannot run on a Knex instance over ${driver}: it reads the connections of ${Object.keys(knexDrivers).join(", ")}.`);
   if (database !== undefined && database !== dialect) throw new TypeError(`reylo cannot run a ${dialect} statement on a Knex instance for ${driver}, a ${database} driver: pass a Knex instance for ${dialect}.`);
   if (typeof knex.isCompleted === "function" && knex.isCompleted()) throw new Error("reylo cannot run a statement on a Knex transaction that has already committed or rolled back: its connection is back in the pool.");
-  const connection = await knex.client.acquireConnection();
+  const connection: AnyClient = await checkedOut(knex.client.acquireConnection(), signal, (connection) => knex.client.releaseConnection(connection));
   try {
     return await run(connection);
   } finally {
@@ -358,64 +734,47 @@ async function onKnexConnection(knex: AnyClient, dialect: Dialect, run: (connect
   }
 }
 
+/** A Drizzle database's client and a Knex instance's connections, for the databases Drizzle and Knex run on (`Runtime`), so that a bundle of another holds neither. */
+export type Wrappers = {
+  /** The driver's client a Drizzle database runs on (`underneath`), else `c` itself. */
+  underneath(c: AnyClient): AnyClient;
+  /** The rows of `run` on a connection a Knex instance lends, or undefined where `c` is none. */
+  knex(c: AnyClient, dialect: Dialect, run: (connection: AnyClient) => unknown[] | Promise<unknown[]>, signal?: AbortSignal): Promise<unknown[]> | undefined;
+};
+export const wrappers: Wrappers = { underneath, knex: (c, dialect, run, signal) => (isKnex(c) ? onKnexConnection(c, dialect, run, signal) : undefined) };
+
+/** A Knex instance, transaction or savepoint over one of the dialect's drivers: Reylo runs on a connection it lends. */
+export const knexDriver: DriverClient = {
+  label: "a Knex instance over one of them",
+  lend: (c, dialect, run, signal) => (isKnex(c) ? onKnexConnection(c, dialect, run, signal) : undefined),
+};
+
 /** The synchronous path alone, for `runSync`: any other client is refused before anything runs. */
 export function executeSync<D extends Dialect>(client: SyncClientFor<D>, query: QueryModule<D>, params: ParamsInput = {}): unknown[] {
-  const c = underneath(client as unknown as AnyClient);
-  const refuse = (why: string) => new TypeError(`runSync takes a synchronous SQLite client (better-sqlite3, node:sqlite, bun:sqlite, the Database of @tursodatabase/database/compat, an oo1 Database of @sqlite.org/sqlite-wasm, sql.js's Database or a Durable Object's ctx.storage.sql); ${why}. run takes every client.`);
-  const runSync = query.runtime.runSync;
-  if (!runSync) throw refuse(`a ${query.dialect} statement has none`);
-  if (!isSyncSqlite(c) && !isDurableObjectSql(c)) throw refuse("this client answers through a promise");
-  const rows = executeSyncSqlite(c, query, params, runSync);
+  const c = unwrapped(query, client as unknown as AnyClient);
+  if (!query.runtime.runSync) throw refuseSync(`a ${query.dialect} statement has none`);
+  if (!query.runtime.answersAtOnce?.(c, query)) {
+    const atOnce = query.drivers?.filter((d) => d.atOnce).map((d) => d.label);
+    throw refuseSync(`this client answers through a promise, or is none of the synchronous drivers its app depends on (${atOnce?.join("; ") || "none"})`);
+  }
+  const rows = syncRows(c, query, params);
   if (Array.isArray(rows)) return withCodecs(query, rows) as unknown[];
   rows.catch(() => {});
-  throw refuse("this client's statement answered with a promise");
+  throw refuseSync("this client's statement answered with a promise");
 }
 
-function executeSyncSqlite<D extends Dialect>(c: AnyClient, query: QueryModule<D>, params: ParamsInput, runSync: NonNullable<Runtime<D>["runSync"]>): unknown[] | Promise<unknown[]> {
-  if (isSqlJs(c) && !sqlJsCurrent(c)) throw new TypeError(`This sql.js binds a BigInt as its text and throws SQLite's errors with no code, which .try() could not tell apart: reylo takes sql.js ${SQLJS_MIN} or later.`);
+/** `.runSync()` on a client that does not answer at once, naming the synchronous drivers the module runs on, or a statement of a database that has none. */
+export function refuseSync(why: string): TypeError {
+  return new TypeError(`.runSync() takes a synchronous SQLite client; ${why}. .run() takes every client.`);
+}
+
+/** The rows of a client that answers at once (`Runtime`, `answersAtOnce`). */
+function syncRows<D extends Dialect>(c: AnyClient, query: QueryModule<D>, params: ParamsInput): unknown[] | Promise<unknown[]> {
   checkParams(query, params);
-  return runSync(c, query, statement(query, params));
-}
-
-// SQLite Wasm's oo1 Database: prepare() and selectObjects(), which no other driver has. Its
-// statement has no all(), so it would otherwise be taken for better-sqlite3's.
-export function isSqliteWasm(c: AnyClient | null | undefined): boolean {
-  return c != null && typeof c.prepare === "function" && typeof c.selectObjects === "function";
-}
-
-// sql.js's Database, which getRowsModified() tells apart, answers at once as better-sqlite3's does.
-// Its statement has no all(), so it would otherwise be taken for better-sqlite3's.
-export function isSqlJs(c: AnyClient | null | undefined): boolean {
-  return c != null && typeof c.prepare === "function" && typeof c.getRowsModified === "function";
-}
-
-/** The first sql.js that binds a BigInt as an INTEGER and gives each SQLite error its code. */
-const SQLJS_MIN = "1.17.0";
-const sqlJsChecked = new WeakMap<object, boolean>();
-
-// Before SQLJS_MIN, sql.js bound a BigInt as its text, which an INTEGER compares unequal to, and
-// threw SQLite's errors with their message alone. Each database is asked once which its sql.js does:
-// a BigInt bound to typeof(?), and the code of a statement that does not parse.
-function sqlJsCurrent(db: AnyClient): boolean {
-  let current = sqlJsChecked.get(db);
-  if (current !== undefined) return current;
-  const st = db.prepare("select typeof(?)");
-  try {
-    st.bind([BigInt(0)]);
-    st.step();
-    current = st.get()[0] === "integer";
-  } finally {
-    st.free();
-  }
-  if (current) {
-    try {
-      db.prepare("select from").free();
-    } catch (e) {
-      current = (e as { code?: unknown }).code === "SQLITE_ERROR";
-    }
-  }
-  sqlJsChecked.set(db, current);
-  return current;
+  const rows = query.runtime.runSync!(c, query, statement(query, params));
+  const plans = jsonPlans(query);
+  if (!plans.length) return rows;
+  return Array.isArray(rows) ? inJson(query, rows, plans) : rows.then((r) => inJson(query, r, plans));
 }
 
 // A SQLite-backed Durable Object's `ctx.storage.sql`: exec() and databaseSize, and no prepare().
@@ -424,78 +783,31 @@ export function isDurableObjectSql(c: AnyClient | null | undefined): boolean {
   return c != null && typeof c.exec === "function" && typeof c.prepare !== "function" && typeof c.all !== "function" && "databaseSize" in c;
 }
 
-// A SQLite client with prepare() whose statements answer at once. D1 (batch()), sqlite3 and
-// sqlite (all() on the database), libSQL (execute()), Bun.sql (unsafe()) and Turso's promise API
-// are asynchronous. Turso's compat Database has batch() as D1 does, and answers at once; its
-// maxWriteReplicationIndex(), which every Database of Turso's has, tells it from D1's.
-function isSyncSqlite(c: AnyClient | null | undefined): boolean {
-  return (
-    c != null &&
-    typeof c.prepare === "function" &&
-    (typeof c.batch !== "function" || typeof c.maxWriteReplicationIndex === "function") &&
-    typeof c.all !== "function" &&
-    typeof c.execute !== "function" &&
-    typeof c.unsafe !== "function" &&
-    !isTurso(c)
-  );
-}
-
-// Turso's promise API (@tursodatabase/database): a Database has connect() and
-// maxWriteReplicationIndex() in every release from 0.4 (0.4 has no all(), so it looked synchronous,
-// and from 0.6 its all() took it for sqlite3's, whose callback it never calls); the Transaction
-// that transactionAsync() hands its callback (0.7 and later) has all() beside batch(), which
-// sqlite3's database lacks. The compat Database has no connect().
-export function isTurso(c: AnyClient): boolean {
-  return typeof c.prepare === "function" && ((typeof c.connect === "function" && typeof c.maxWriteReplicationIndex === "function") || (typeof c.all === "function" && typeof c.batch === "function"));
-}
-
-async function executeAsync(c: AnyClient | null | undefined, query: QueryModule, params: ParamsInput): Promise<unknown[]> {
-  if (c == null || (typeof c !== "object" && typeof c !== "function")) throw unsupported(c, query.dialect);
+async function executeAsync(c: AnyClient | null | undefined, query: QueryModule, params: ParamsInput, signal: AbortSignal | undefined): Promise<unknown[]> {
+  if (c == null || (typeof c !== "object" && typeof c !== "function")) throw unsupported(c, query);
+  // Effect SQL's client has an unsafe() whose statement is an Effect, which an await never runs:
+  // taken for Bun.sql's on SQLite, a read gave no rows and a write ran nothing. Effect 4 brands
+  // the client with a string, Effect 3's @effect/sql with a symbol.
+  if ("~effect/sql/SqlClient" in c || Symbol.for("@effect/sql/SqlClient") in c) throw new TypeError(`reylo cannot run a statement on an Effect SQL client: .run() takes a driver's own client. Inside an Effect, run the query with effect(query, params) from reylo/effect.`);
   checkParams(query, params);
-  if (query.dialect === "postgres") await checkMoneyLocale(c, query);
-  const rows = await query.runtime.run(c, query, statement(query, params));
-  if (rows === undefined) throw unsupported(c, query.dialect);
+  // Only a database with a check to make awaits one, so that a driver is handed the statement before anything else is awaited where none is made.
+  if (query.runtime.before) await query.runtime.before(c, query);
+  const bound = statement(query, params);
+  // A signal that aborted while a check or a wrapper's connection was awaited sends nothing.
+  if (signal !== undefined) {
+    if (signal.aborted) throw signal.reason;
+    bound.signal = signal;
+  }
+  let rows: unknown[] | undefined;
+  try {
+    rows = await query.runtime.run(c, query, bound);
+  } catch (error) {
+    if (bound.taken && signal?.aborted && cancellation(error, signal)) throw signal.reason;
+    throw error;
+  }
+  if (rows === undefined) throw unsupported(c, query);
   return rows;
 }
-
-/** The clients whose session writes a `money` in the C locale's form, which `checkMoneyLocale` has seen. */
-const moneyLocales = new WeakSet<object>();
-
-/** The statements that take a Postgres `money` parameter, anywhere in its value. */
-const moneyParams = new WeakMap<object, string | null>();
-
-/** Whether `t` holds a Postgres `money`, itself or in an array's elements or a structured parameter's fields. */
-function holdsMoney(t: EngineType): boolean {
-  if (t.kind === "opaque") return bareName(t) === "money";
-  if (t.kind === "array") return holdsMoney(t.element.type);
-  if (t.kind === "struct") return t.fields.some((f) => holdsMoney(f.type));
-  return false;
-}
-
-/**
- * Postgres reads a `money` parameter in the session's lc_monetary, which under another locale can
- * read the same text as another amount without an error (under de_DE, `1234.56` is 123456.00):
- * `.run()` reads a money in the C locale's form and refuses another, and a parameter is refused
- * under a session that does not write 1234.50 as the C locale's `$1,234.50`. A client is checked once, before the first statement that takes
- * one, by the text its session writes for 1234.50; a client whose check fails to run is not held up.
- */
-async function checkMoneyLocale(c: AnyClient, query: QueryModule): Promise<void> {
-  let name = moneyParams.get(query);
-  if (name === undefined) moneyParams.set(query, (name = Object.entries(query.inputs ?? {}).find(([, input]) => holdsMoney(input.type))?.[0] ?? null));
-  if (name === null || moneyLocales.has(c as object)) return;
-  let written: unknown;
-  try {
-    const rows = await executeAsync(c, { dialect: "postgres", runtime: query.runtime, sql: MONEY_CHECK, params: [], text: MONEY_CHECK, order: [], marks: [], columns: [["m", "text"]] }, {});
-    written = (rows[0] as { m?: unknown } | undefined)?.m;
-  } catch {
-    return;
-  }
-  if (written === "$1,234.50") return void moneyLocales.add(c as object);
-  throw new ParameterError(`Parameter "${name}" is a Postgres money, which Postgres reads in the session's lc_monetary, and this session writes 1234.50 as ${JSON.stringify(written)}, not the C locale's "$1,234.50", so it could store the parameter as another amount. Set lc_monetary = 'C' on the session, the role or the database, or cast the parameter to numeric in the statement (:${name}::numeric).`);
-}
-
-/** The text a session writes for a money of 1234.50, in its lc_monetary. */
-const MONEY_CHECK = "select 1234.50::numeric::money::text as m";
 
 // The parameters are an object, refused before anything reaches the database otherwise: an
 // array, which `run` took in the order of `params` from 2026-10-03, was dropped on 2026-10-20
@@ -510,7 +822,10 @@ function checkParams(query: QueryModule, input: unknown): asserts input is Recor
 // The rows are bound positionally in every dialect. A value left out binds NULL, as pg,
 // PGlite, better-sqlite3 and Bun.sql already do; postgres.js, mysql2, node:sqlite and libSQL
 // would reject it instead.
-function statement(query: QueryModule, params: ParamsInput) {
+function statement(query: QueryModule, params: ParamsInput, run = true) {
+  // A column of a family js.codecs gives another type is refused before the statement runs, not
+  // after a write it returns from has committed, where its module passes no codecRuntime.
+  if (query.codecs !== undefined && Object.keys(query.codecs).length) codecsOf(query);
   // The build step already compiled the statement; only the values need ordering.
   const compiled = compile(query);
   const bound: Bound = { text: compiled.text, values: compiled.order.map((name) => value(params, name)), names: compiled.order, marks: compiled.marks };
@@ -541,7 +856,7 @@ function statement(query: QueryModule, params: ParamsInput) {
     // A value of a family the project file's `js.codecs` gives another type takes that type alone,
     // wherever it stands in the parameter, a structured parameter's members among them, and is
     // bound as the text or the bytes its type reads (src/codecs.ts).
-    if (input?.codec !== undefined) bound.values[i] = encodePlan(input.codec, bound.values[i], name, query.dialect, query.libraries);
+    if (input?.codec !== undefined) bound.values[i] = codecsOf(query).encodePlan(input.codec, bound.values[i], name, query.dialect, query.libraries);
     // A structured parameter is checked against its column list and written as the JSON the
     // statement reads; in an insert, its lists name only the keys the call carries. It refuses
     // null itself, saying what to pass.
@@ -568,33 +883,52 @@ function statement(query: QueryModule, params: ParamsInput) {
     // An array parameter takes no NULL element, as its type says (`:ids::int[]` is `number[]`):
     // a NULL in `= any(:ids)` matches nothing. An array inside a
     // structured parameter's member keeps its NULL elements (src/rows.ts).
-    if (type?.kind === "array" && Array.isArray(bound.values[i])) {
-      const at = nullElement(bound.values[i] as unknown[]);
+    // A ClickHouse array's type says whether an element may be NULL, and its binder holds each to it.
+    if (type?.kind === "array" && Array.isArray(bound.values[i]) && query.dialect !== "clickhouse") {
+      const kind = kindOf(query, name);
+      const at = nullElement(bound.values[i] as unknown[], kind.endsWith("[]") ? kind.slice(0, -2) : undefined);
       if (at !== undefined) throw new ParameterError(`Parameter "${name}" is an array whose elements may not be null, and the element at ${at} is. Leave it out of the array.`);
     }
     // A `::type` written on MySQL or SQLite, whose cast turns a value it cannot read into 0 or
     // NULL: the value is checked against the type as written.
     const cast = query.inputs?.[name]?.cast;
     if (cast !== undefined && type !== undefined) checksFor(query, name).checkCast(name, cast, type, bound.values[i], query.dialect);
-    checkTime(type, name, bound.values[i], query.dialect);
-    checkBinary(type, name, bound.values[i], query.dialect);
-    bound.values[i] = jsonNull ? JSON_NULL : encode(type, bound.values[i], query.dialect, name);
+    const kind = type === undefined ? undefined : kindOf(query, name);
+    const v = bound.values[i];
+    if (v != null) checkValue(query, kind, type, name, v);
+    bound.values[i] = jsonNull ? JSON_NULL : type === undefined || kind === undefined || v == null ? v : query.runtime.encode(type, kind, v, name);
   });
   // Every MySQL and SQLite driver binds JSON text as text, which the database reads as JSON (a
   // structured parameter's is written already).
-  if (query.dialect !== "postgres") bound.values = bound.values.map((v, i) => (isJsonValue(query, bound.names[i]!, v) && query.inputs?.[bound.names[i]!]?.members === undefined ? jsonText(v) : v));
-  // SQLite holds an INTEGER in 64 bits, so a BigInt outside them has no exact form there.
-  // better-sqlite3, node:sqlite, libSQL, Turso's engine and SQLite Wasm refuse one, but bun:sqlite
-  // and Bun.sql keep its low 64 bits where the statement reads numbers (2^63 was stored as -2^63,
-  // and 2^64 + 5 as 5), and sqlite3 binds any BigInt as NULL.
-  if (query.dialect === "sqlite")
-    bound.values.forEach((v, i) => {
-      if (typeof v === "bigint" && (v >= 2n ** 63n || v < -(2n ** 63n))) throw new ParameterError(`Parameter "${bound.names[i]}" is ${v}, outside the 64-bit integers SQLite holds (-2^63 to 2^63 - 1), so no SQLite driver binds it exactly.`);
-    });
+  if (query.dialect !== "postgres") bound.values = bound.values.map((v, i) => (isJsonValue(query, bound.names[i]!, v) && query.inputs?.[bound.names[i]!]?.members === undefined ? jsonText(query, v, bound.names[i]!) : v));
+  // What the database's drivers need of the bound values beyond each one's: SQLite's 64-bit
+  // integers, and the numbers it writes into the statement.
+  if (query.runtime.bind) Object.assign(bound, query.runtime.bind(query, bound, run));
   // The comment naming the file goes on last, after a structured parameter's lists are written. It
-  // ends the statement on Postgres and MySQL, so every mark keeps its place.
-  bound.text = sentText(query, bound.text);
+  // ends the statement on Postgres and MySQL, so every mark keeps its place; on SQLite and ClickHouse
+  // it opens the statement, and every mark moves by its length.
+  const sent = sentText(query, bound.text);
+  const moved = sent.length - bound.text.length;
+  if ((query.dialect === "sqlite" || query.dialect === "clickhouse") && moved > 0 && bound.marks !== undefined) bound.marks = bound.marks.map(([start, end]) => [start + moved, end + moved] as const);
+  bound.text = sent;
   return bound;
+}
+
+/** Whether a parameter's kind takes a float, alone or as one of the kinds its value decides between, or is no kind the run time knows, so that -0 keeps its sign there. */
+export function takesFloat(kind: Kind): boolean {
+  const kinds = kind.split("|");
+  return kinds.includes("float") || kinds.includes("unknown");
+}
+
+/**
+ * A parameter's kind (src/values.ts, `columnKind`), which a build step writes beside its type, so
+ * that the run time binds by it with no reading of the type: a query defined by hand with
+ * `defineQuery` has each one.
+ */
+export function kindOf(query: QueryModule, name: string): Kind {
+  const kind = query.inputs?.[name]?.kind;
+  if (kind !== undefined) return kind;
+  throw stale(query.source, `the kind of parameter "${name}"`);
 }
 
 /** `text` as Reylo sends it: with the comment naming the query's file, where the module asks for one (src/sqlcommenter.ts). */
@@ -606,21 +940,24 @@ export function sentText(query: QueryModule, text: string): string {
  * The statement and its values in the database's raw form, which a Standard Query's `encode`
  * returns (src/standard-query.ts), bound as `.run()` binds them, its checks included: on Postgres
  * each value's text, which a driver binds with no declared type, so the server reads it as the
- * parameter's type; on MySQL and SQLite each value as a driver binds it.
+ * parameter's type; on MySQL and SQLite each value as a driver binds it, with no number written
+ * into the text, since the values bind to the module's own (a -0 or an infinity goes as it is).
+ * ClickHouse has no such form, and a Standard Query on it binds nothing (src/standard-query.ts).
  */
 export function rawStatement(query: QueryModule, params: unknown): { text: string; values: unknown[] } {
   checkParams(query, params);
-  const { text, values, names } = statement(query, params);
-  if (query.dialect !== "postgres") return { text, values };
-  return { text, values: values.map((v, i) => postgresText(query, names[i]!, v)) };
+  const bound = statement(query, params, false);
+  const { text, values, names } = bound;
+  const raw = query.runtime.rawValue;
+  return raw ? { text, values: values.map((v, i) => raw(query, names[i]!, v)) } : { text, values };
 }
 
 /** A bound value as the text Postgres's input function reads, as `.run()` sends it through pg. */
 export function postgresText(query: QueryModule, name: string, v: unknown): string | null {
   if (v == null) return null;
   const t = query.inputs?.[name]?.type;
-  if (isJsonValue(query, name, v)) return jsonText(v);
-  if (Array.isArray(v) && t?.kind === "array") return arrayLiteral(t.element.type.kind === "json" ? v.map((e) => (e == null ? e : JSON.stringify(e))) : v, query.inputs?.[name]?.delimiter);
+  if (isJsonValue(query, name, v)) return jsonText(query, v, name) ?? null;
+  if (Array.isArray(v) && t?.kind === "array") return arrayLiteral(t.element.type.kind === "json" ? jsonElements(query, v, name) : v, query.inputs?.[name]?.delimiter);
   if (Array.isArray(v)) return arrayLiteral(v);
   if (v instanceof Uint8Array) return asByteaHex(v) as string;
   if (typeof v === "boolean") return v ? "t" : "f";
@@ -629,19 +966,25 @@ export function postgresText(query: QueryModule, name: string, v: unknown): stri
   return String(v);
 }
 
+/** A `json[]` or `jsonb[]` parameter's elements, each as its JSON text (`jsonText`) or NULL. */
+export function jsonElements(query: QueryModule, array: readonly unknown[], name: string): unknown[] {
+  return array.map((e, i) => (e == null ? e : jsonText(query, e, name, `[${i}]`)));
+}
+
 /** The checks a parameter needs (src/checks.ts): every build step passes them where its statement has such a parameter. */
 function checksFor(query: QueryModule, name: string): Checks {
   if (query.checks) return query.checks;
-  throw new ParameterError(`Parameter "${name}" is a typed JSON, structured or cast parameter, which the run time checks with Reylo's checks; a query defined by hand passes them: defineQuery({ …, checks }) with checks from "reylo".`);
+  throw stale(query.source, `checks, which checks parameter "${name}"`);
 }
 
 /** Where an array, or an array inside it (a multidimensional one), holds null or undefined: `[2]`, `[1][0]`. */
-function nullElement(array: readonly unknown[], path = ""): string | undefined {
+function nullElement(array: readonly unknown[], element: Kind | undefined, path = ""): string | undefined {
   for (let i = 0; i < array.length; i++) {
     const e = array[i];
     if (e == null) return `${path}[${i}]`;
-    if (Array.isArray(e)) {
-      const inner = nullElement(e, `${path}[${i}]`);
+    // Only a level of the array is looked into (src/values.ts, `isLevel`): a JSON element's own null is its value's.
+    if (Array.isArray(e) && (element === undefined || isLevel(element, e))) {
+      const inner = nullElement(e, element, `${path}[${i}]`);
       if (inner !== undefined) return inner;
     }
   }
@@ -690,111 +1033,55 @@ const JSON_NULL: unique symbol = Symbol("JSON null");
 /** A JSON parameter's value as JSON: `JSON_NULL` as null. */
 export const jsonValue = (v: unknown) => (v === JSON_NULL ? null : v);
 
-/** A JSON parameter's value as the JSON text a driver binds. */
-export const jsonText = (v: unknown) => JSON.stringify(jsonValue(v));
+/** A JSON parameter's value as the JSON text a driver binds (src/values.ts, `writeJson`), refusing a number the database's JSON holds none for. */
+export const jsonText = (query: QueryModule, v: unknown, name: string, at = "") =>
+  jsonWriterOf(query)(
+    jsonValue(v),
+    query.dialect,
+    (message) => {
+      throw new ParameterError(`Parameter "${name}" ${message}`);
+    },
+    at,
+  );
 
-// A date or time value's type says whether it has a zone (src/render.ts),
-// and a value that would be read in a zone nobody chose is refused before the
-// statement runs. A `timestamp` or a `date` (MySQL's DATETIME and TIMESTAMP are the engine's
-// `timestamp`) takes no Date: pg and mysql2 wrote its wall-clock time in the app's zone,
-// postgres.js in the server's, PGlite and Bun.sql in UTC, and Bun.sql's `date` failed in every
-// zone. A `timestamptz` takes a string that names its zone, which is what `run` returns for one:
-// without a zone the server reads the text in the session's TimeZone, which the driver or the
-// server sets, and a Date is refused too, as every other type's value is but a string,
-// with the call that writes it as one.
+/** The writer of a JSON parameter's text (src/values.ts, `writeJson`), which every build step passes where a parameter is JSON. */
+function jsonWriterOf(query: QueryModule): typeof writeJson {
+  if (query.jsonWriter) return query.jsonWriter;
+  throw stale(query.source, "jsonWriter, which writes its JSON parameters");
+}
 
-export const isTime = (type: EngineType | undefined, dialect: Dialect) => type !== undefined && columnKind(type, dialect).split("|").every((part) => part === "timestamp" || part === "timestamptz" || part === "date");
-
-function checkTime(type: EngineType | undefined, name: string, v: unknown, dialect: Dialect): void {
-  if (type === undefined || v == null) return;
-  if (type.kind === "array") {
-    if (Array.isArray(v)) for (const e of v) checkTime(Array.isArray(e) ? type : type.element.type, name, e, dialect);
-    return;
-  }
-  const kind = columnKind(type, dialect);
-  if (kind === "timestamptz") {
-    if (v instanceof Date) {
-      throw new ParameterError(`Parameter "${name}" is a timestamptz, which takes the instant as a string that names its zone, as \`.run()\` returns one, not a Date: pass date.toISOString() ("2026-10-12T19:06:48.282Z").`);
-    }
-    if (typeof v === "string" && !zoned.test(v.trim())) {
-      throw new ParameterError(`Parameter "${name}" is a timestamptz, an instant, so a string for it names its zone ("2026-10-12T19:06:48.282Z", "2026-10-12 19:06:48+09", "2026-10-12 19:06:48 America/Los_Angeles"); got ${JSON.stringify(v)}, which the server would read in the session's time zone.`);
-    }
-  } else if (v instanceof Date && kind.split("|").every((part) => part === "timestamp" || part === "date")) {
-    throw new ParameterError(`Parameter "${name}" is a ${kind === "date" ? "date" : "timestamp"} without a time zone, so it takes the wall-clock text ("2026-10-12 19:06:48.282", "2026-10-12"), not a Date: drivers write a Date's time in different zones (the app's, the server's or UTC).`);
+/**
+ * A parameter's value held to its kind by the checks its module passes (src/value-checks.ts): a
+ * date or a time, binary data, and a NaN or an infinity, where its database holds none. A module
+ * that lacks the check its parameter needs is refused as stale.
+ */
+function checkValue(query: QueryModule, kind: Kind | undefined, type: EngineType | undefined, name: string, v: unknown): void {
+  const checks = query.valueChecks;
+  if (kind !== undefined && TIME.test(kind)) (checks?.time ?? needs(query, "timeCheck"))(kind, name, v);
+  if (kind !== undefined && BYTES.test(kind)) (checks?.binary ?? needs(query, "binaryCheck"))(kind, name, v);
+  if (typeof v === "number" && !Number.isFinite(v) && query.dialect !== "clickhouse") {
+    if (checks?.nonFinite) checks.nonFinite(type, name, v, query.dialect);
+    else if (query.dialect !== "postgres" || type?.kind === "float" || type?.kind === "decimal") needs(query, "nonFiniteCheck");
   }
 }
 
-// A binary parameter takes a Uint8Array (a Buffer is one), as `.run()` returns binary data and
-// as a structured parameter's binary member does (src/rows.ts). Anything else would reach the
-// driver as it is, and a string means something different on each database: Postgres reads it
-// as bytea's hex or escape text, MySQL stores the bytes of its UTF-8, and SQLite stores it as
-// TEXT, which comes back a string. So base64 text was stored as its own letters.
-function checkBinary(type: EngineType | undefined, name: string, v: unknown, dialect: Dialect): void {
-  if (type === undefined || v == null) return;
-  if (type.kind === "array" && columnKind(type, dialect).endsWith("[]")) {
-    if (Array.isArray(v)) for (const e of v) checkBinary(Array.isArray(e) ? type : type.element.type, name, e, dialect);
-    return;
-  }
-  if (columnKind(type, dialect) !== "bytes" || v instanceof Uint8Array) return;
-  throw new ParameterError(`Parameter "${name}" is binary data, so it takes a Uint8Array (a Buffer is one), as \`.run()\` returns one; got ${describe(v)}. ${v instanceof ArrayBuffer ? "Wrap an ArrayBuffer in one: new Uint8Array(buffer)." : "Decode base64 or hex text into one first."}`);
-}
+const TIME = /\b(?:timestamptz|timestamp|date)\b/;
+const BYTES = /\bbytes\b/;
+const needs = (query: QueryModule, piece: string): never => {
+  throw stale(query.source, `${piece}, which checks its parameters`);
+};
 
-// What `run` returns goes back in as the database reads it (the round-trip rule, src/render.ts):
-// on Postgres a date or time with an extended or BC year in Postgres's own form, which refuses
-// `+010000` and `0000`, and a negative interval with each part signed (`-P1D` as `P-1D`), since
-// Postgres refuses a sign before the `P`; on SQLite a truth value, which a BOOLEAN column returns, as 1 or 0, since
-// better-sqlite3 refuses a boolean ("SQLite3 can only bind numbers, strings, bigints, buffers, and
-// null") and libSQL binds `true` as the REAL 1.0. A query without `inputs` gets neither. On MySQL
-// a VECTOR, MySQL's one array, as the text of its floats, `[1,2.5]`, which the engine's
-// `to_vector(?)` reads: drivers left to themselves sent an array as the text "1,2,3" (mysql2's
-// execute() before 3.24) or expanded it into a list of values (mysql2's query(), mariadb). On Postgres a
-// pgvector vector the same way, as the text its input reads, and an array of vectors as an array
-// of those texts.
-function encode(type: EngineType | undefined, v: unknown, dialect: Dialect, name: string): unknown {
-  if (type === undefined || v == null) return v;
-  if (dialect === "sqlite") return typeof v === "boolean" ? (v ? 1 : 0) : v;
-  if (dialect === "mysql") {
-    // A SET goes as its members joined by commas, in the order its column declares them: MySQL
-    // stores a SET in that order, and compares one with a parameter's text as it is written.
-    if (type.kind === "array" && isMysqlSet(type) && v instanceof Set) {
-      const labels = type.element.type.kind === "enum" ? type.element.type.values : undefined;
-      return (labels === undefined ? [...v] : [...v].sort((a, b) => labels.indexOf(a as string) - labels.indexOf(b as string))).join(",");
-    }
-    return type.kind === "array" && bareName(type) === "vector" && Array.isArray(v) ? vectorText(v, name, "a VECTOR") : v;
-  }
-  const kind = columnKind(type, dialect);
-  // A row value, a geometric type and a range go as the text Postgres reads, from the object
-  // `.run()` returns for them, and an array of them as an array of those texts (below).
-  if (!kind.endsWith("[]") && (isRowKind(kind) || GEOMETRIC_KINDS.has(kind) || isRangeKind(kind) || isMultirangeKind(kind))) return postgresLiteral(type, v, (message) => {
-    throw new ParameterError(`Parameter "${name}" is ${message}`);
-  });
-  if (type.kind === "array" && kind.endsWith("[]")) return Array.isArray(v) ? v.map((e) => encode(Array.isArray(e) && !isArrayValued(columnKind(type.element.type, dialect)) ? type : type.element.type, e, dialect, name)) : v;
-  if (kind === "vector" && Array.isArray(v)) {
-    if (!v.length) throw new ParameterError(`Parameter "${name}" is a pgvector ${bareName(type)}, which has one dimension at least; got an empty array.`);
-    return vectorText(v, name, `a pgvector ${bareName(type)}`);
-  }
-  if (kind === "hstore" && typeof v === "object") return hstoreText(v, (message) => {
-    throw new ParameterError(`Parameter "${name}" ${message}`);
-  });
-  // A money holds cents in the C locale Reylo reads it in, and Postgres rounds a value past them
-  // without an error.
-  if (kind === "money" && (typeof v !== "string" || !/^-?\d+(?:\.\d{1,2}0*)?$/.test(v))) throw new ParameterError(`Parameter "${name}" is a Postgres money, which holds cents: pass its decimal text, with two digits after the point at most (1234.56); got ${describe(v)}.`);
-  if (typeof v !== "string") return v;
-  if (isTime(type, dialect)) return postgresYear(v);
-  return kind === "interval" ? postgresInterval(v) : v;
-}
+/** Whether a value of `kind` is a date or a time: a `timestamp`, a `timestamptz` or a `date`, alone or as each of the kinds its value decides between. */
+export const isTime = (kind: Kind) => kind.split("|").every((part) => part === "timestamp" || part === "timestamptz" || part === "date");
 
-/** Postgres's geometric types' kinds (src/values.ts). */
-const GEOMETRIC_KINDS: ReadonlySet<string> = new Set(["point", "line", "lseg", "box", "path", "polygon", "circle"]);
-
-/** A vector's floats as the text a VECTOR's `to_vector` and pgvector's input read; JSON's, which would write NaN and ±Infinity as null, so those are refused. */
-function vectorText(v: readonly unknown[], name: string, what: string): string {
+/** A vector's floats as the text a VECTOR's `to_vector` and pgvector's input read (src/values.ts), which hold no NaN or infinity, so those are refused. */
+export function vectorParameter(v: readonly unknown[], name: string, what: string): string {
   v.forEach((e, i) => {
     if (typeof e !== "number" || !Number.isFinite(e)) {
       throw new ParameterError(`Parameter "${name}" is ${what}, an array of finite numbers, and the element at [${i}] is ${typeof e === "string" ? JSON.stringify(e) : typeof e === "number" ? e : typeof e}.`);
     }
   });
-  return JSON.stringify(v);
+  return vectorText(v as readonly number[]);
 }
 
 /** Binary data as Postgres's hex form, `\x0102ff`: Neon's neon() before 0.10 sends a Buffer as JSON, and 0.10 and later send one as this form themselves. */
@@ -839,7 +1126,8 @@ function dateText(d: Date): string {
  * placeholder's place in it: the engine's compiled text where a build step wrote one into the
  * module. A query defined by hand without it is taken as written: its `sql` is the statement the
  * database receives, in the database's own placeholders (`$1` on Postgres, `?` on MySQL and
- * SQLite), and its `params` the binding order, one name per value. Nothing in the run time reads
+ * SQLite, `@p_1` on SQL Server, whose driver binds by name), and its `params` the binding order,
+ * one name per value. Nothing in the run time reads
  * a placeholder off the text: only the engine's lexer knows every string and comment of each dialect.
  */
 export function compile(query: QueryModule): { text: string; order: readonly string[]; marks: Marks | undefined } {
@@ -847,13 +1135,7 @@ export function compile(query: QueryModule): { text: string; order: readonly str
   return { text: query.sql, order: query.params, marks: query.marks };
 }
 
-const accepted: Record<Dialect, string> = {
-  postgres: "query(text, values) as on pg, PGlite, Neon, @vercel/postgres, pg-promise and Drizzle's Postgres driver; unsafe(text, values) as on postgres.js and Bun.sql; Neon's neon() function; a Slonik pool, connection or transaction; or a Drizzle database or Knex instance over one of them",
-  mysql: "execute(text, values) as on mysql2 and PlanetScale; query(text, values) as on mariadb's pool or connection, from its promise or callback API; unsafe(text, values) as on Bun.sql; a mysql2 callback pool or connection; or a Drizzle database or Knex instance over one of them",
-  sqlite: "prepare(sql) as on better-sqlite3, node:sqlite, bun:sqlite, Turso's @tursodatabase/database, Cloudflare D1, the oo1 Database of @sqlite.org/sqlite-wasm and sql.js; exec(sql, ...values) as on a Durable Object's ctx.storage.sql; execute({ sql, args }) as on @libsql/client; all(sql, params) as on sqlite3 and sqlite; unsafe(text, values) as on Bun.sql; or a Drizzle database or Knex instance over one of them",
-};
-
-function unsupported(c: unknown, dialect: Dialect): TypeError {
+function unsupported(c: unknown, { dialect, runtime, drivers }: QueryModule): TypeError {
   let seen: string;
   if (c === null || (typeof c !== "object" && typeof c !== "function")) seen = String(c);
   else {
@@ -879,7 +1161,10 @@ function unsupported(c: unknown, dialect: Dialect): TypeError {
         : typeof o?.$queryRawUnsafe === "function"
           ? ` Prisma decodes the values of its queries itself${typeof o.$transaction !== "function" ? inTx : ": pass a client of your database's driver, such as the pool its driver adapter was made with."}`
           : dialect === "postgres" && (typeof c === "function" || typeof (o as { query?: unknown } | null)?.query === "function" || typeof (o as { unsafe?: unknown } | null)?.unsafe === "function")
-              ? " It is none of those drivers' clients. A wrapper around one hands back the values its driver already converted, a Date for a timestamp and a string for a bigint, which reylo cannot read back: pass the driver's own pool, client or transaction, or keep the wrapper one of them, as a subclass or a proxy."
+              ? " A wrapper around a driver's client hands back the values its driver already converted, a Date for a timestamp and a string for a bigint, which reylo cannot read back: pass the driver's own pool, client or transaction, or keep the wrapper one of them, as a subclass or a proxy."
               : "";
-  return new TypeError(`reylo cannot run a ${dialect} statement on ${seen}. It takes a client with ${accepted[dialect]}.${hint}`);
+  // The drivers' own clients first, then the wrappers over them.
+  const labels = drivers && [...drivers.filter((d) => d.run || d.atOnce), ...drivers.filter((d) => !d.run && !d.atOnce)].map((d) => d.label).concat("a Drizzle database over one of them");
+  const takes = labels ? `It takes ${labels.join("; ")}. A module a bundler builds takes the drivers its app depends on: add your client's driver to the app's package.json, or to a package of its workspace it depends on, and build again.` : `It takes a client with ${runtime.clients}.`;
+  return new TypeError(`reylo cannot run a ${dialect} statement on ${seen}. ${takes}${hint}`);
 }

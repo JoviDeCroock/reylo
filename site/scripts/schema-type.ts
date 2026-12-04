@@ -11,10 +11,11 @@
 // (wiki/structured-params.md). A schema that says nothing more admits any JSON value, `Json`, as
 // src/render.ts writes it.
 
-export type Dialect = 'postgres' | 'mysql' | 'sqlite';
+export type Dialect = 'postgres' | 'mysql' | 'sqlite' | 'clickhouse' | 'sqlserver';
 type Schema = string | boolean | { [key: string]: unknown };
 
-const LEAVES: Record<string, string> = { string: 'string', number: 'number', integer: 'number', boolean: 'boolean', null: 'null' };
+// An integer takes a BigInt too, which `.run()` writes as its digits (src/render.ts, `schemaType`).
+const LEAVES: Record<string, string> = { string: 'string', number: 'number', integer: 'number | bigint', boolean: 'boolean', null: 'null' };
 
 /** A JSON Schema type name, other than `object` and `array`, as TypeScript. */
 function leaf(name: string, _dialect: Dialect, at: string): string {

@@ -10,7 +10,7 @@ import { Session } from "../src/analyze.ts";
 import { sqlModule } from "../src/loader.ts";
 import { renderType } from "../src/render.ts";
 import { defineQuery } from "../src/index.ts";
-import { DRIVERS, PG, MYSQL, INDEX, driver, sqliteWasmCopy } from "./helpers.ts";
+import { DRIVERS, PG, MYSQL, INDEX, MODULE, driver, sqliteWasmCopy } from "./helpers.ts";
 
 // Reylo's one representation per SQL type (src/values.ts), on the real drivers, each set up by the
 // app against it: the module a build step writes, run on each, must give the same rows, and each
@@ -38,7 +38,7 @@ async function built(root: string, url: string, name: string, sql: string) {
   try {
     const { code } = await sqlModule(file, sql);
     const out = join(root, `${name}.mjs`);
-    writeFileSync(out, code.replace(`from "reylo"`, `from ${JSON.stringify(INDEX)}`));
+    writeFileSync(out, code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
     return (await import(pathToFileURL(out).href)).default;
   } finally {
     for (const session of Session.opened()) await session.close();
@@ -152,7 +152,28 @@ test("Postgres: one row on every driver, however the app set its driver up; the 
     const [own] = await sql`select created_by from t where id = 1`;
     assert.deepEqual(own, { createdBy: 9007199254740993n }, "the control: the app's own query");
     await sql.end();
-    const rowTransform = postgres(url.href, { transform: { row: (r: unknown) => ({ wrapped: r }) }, onnotice: () => {} });
+    // Every option that changes what postgres.js gives its own queries, at once: from 4.2 none reaches Reylo's.
+    const everything = postgres(url.href, { types: { bigint: { ...postgres.BigInt, decode: () => "app's decode" }, text: { to: 25, from: [25], serialize: String, parse: (x: string) => `app:${x}` } }, transform: { ...postgres.camel, value: () => "app's value", row: (r: unknown) => ({ wrapped: r }) }, onnotice: () => {} });
+    assert.deepEqual(plain(await q.run(everything)), PG_ROWS, "postgres.js with types, decode and every transform");
+    assert.deepEqual(plain(await everything.begin((t: unknown) => q.run(t))), PG_ROWS, "its transaction");
+    await assert.rejects(byHand.run(everything), /transform\.row rewrites every row/, "a query defined by hand has no columns, so it keeps .raw(), and its names the app's");
+    const named = postgres(url.href, { transform: postgres.camel, onnotice: () => {} });
+    const [byHandRow] = (await byHand.run(named)) as Record<string, unknown>[];
+    assert.ok("createdBy" in byHandRow! && !("created_by" in byHandRow!), "a query defined by hand has the app's names");
+    await named.end();
+    const reserved = await everything.reserve();
+    assert.deepEqual(plain(await q.run(reserved)), PG_ROWS, "its reserved connection");
+    reserved.release();
+    const [app] = await everything`select created_by from t where id = 1`;
+    assert.ok("wrapped" in app, "the control: the app's own query");
+    await everything.end();
+    // Before 4.2, where a query takes no parsers past the app's transforms, the rows come through .raw(), which transform.row rewrites.
+    const postgres3 = driver("postgres-3");
+    const sql3 = postgres3(url.href, { types: { bigint: postgres3.BigInt }, transform: postgres3.camel, onnotice: () => {} });
+    assert.deepEqual(plain(await q.run(sql3)), PG_ROWS, "postgres.js 3 with transform camel and types bigint");
+    assert.deepEqual(plain(await sql3.begin((t: unknown) => q.run(t))), PG_ROWS, "postgres.js 3's transaction");
+    await sql3.end();
+    const rowTransform = postgres3(url.href, { transform: { row: (r: unknown) => ({ wrapped: r }) }, onnotice: () => {} });
     await assert.rejects(q.run(rowTransform), /transform\.row rewrites every row/);
     await rowTransform.end();
     // Drizzle's driver with int8 as its digits, dates and times as Postgres's text and an app decoder on
@@ -395,6 +416,81 @@ test("SQLite: one row on every driver, whatever its integer setting; an integer 
   wasm.close();
 });
 
+test("SQLite: an INTEGER past 2^53 that ceil or coalesce hands back, or a column with no type holds, is an error on every driver; a REAL from 2^53 to 2^63 there is refused only where the driver may round an INTEGER", { skip: drivers === true ? false : drivers, timeout: 60_000 }, async () => {
+  const Database = require("better-sqlite3");
+  const { createClient } = require("@libsql/client");
+  const sqlite3 = require("sqlite3");
+  const root = project();
+  const file = join(root, "app.db");
+  const setup = new DatabaseSync(file);
+  setup.exec(`create table w (id integer primary key, n integer not null, v);
+    insert into w values (1, 9007199254740993, 9007199254740993), (2, 5, 1e20), (3, 5, 1152921504606846976.0), (4, 5, 9223372036854775807), (5, 5, -9223372036854775808)`);
+  setup.close();
+  // SQLite hands back the INTEGER n from ceil, floor and trunc, and from coalesce beside a REAL.
+  const ceiled = await built(root, "file:./app.db", "ceiled", "select ceil(n) as n from w where id = 1");
+  const floored = await built(root, "file:./app.db", "floored", "select floor(n) as n from w where id = 1");
+  const coalesced = await built(root, "file:./app.db", "coalesced", "select coalesce(n, 1.5) as n from w where id = 1");
+  const untyped = await built(root, "file:./app.db", "untyped", "select v as n from w where id = 1");
+  // An INTEGER or a REAL, by the value: ceil of a column with no type, max of an INTEGER and a REAL.
+  const either = await built(root, "file:./app.db", "either", "select ceil(v) as n from w where id = 1");
+  const most = await built(root, "file:./app.db", "most", "select max(n, 1.5) as n from w where id = 1");
+  const real = await built(root, "file:./app.db", "untyped_real", "select v as n from w where id = 2");
+  const bigReal = await built(root, "file:./app.db", "big_real", "select max(n, 1e20) as n from w where id = 2");
+  // 2^60, a REAL no driver tells from an INTEGER rounded to it; 1e20 is past every INTEGER.
+  const midReal = await built(root, "file:./app.db", "mid_real", "select v as n from w where id = 3");
+  // The largest and least INTEGERs, which a driver that rounds hands over as ±2^63.
+  const largest = await built(root, "file:./app.db", "largest", "select v as n from w where id = 4");
+  const least = await built(root, "file:./app.db", "least", "select v as n from w where id = 5");
+  const integers = [ceiled, floored, coalesced, untyped, either, most];
+  const past = /Column "n" holds .*9007199254740992|Column "n" holds 9007199254740993/;
+  const wholeNumber = /Column "n" holds 9007199254740992, a whole number past .* may be an INTEGER the driver already rounded/;
+  const db = new Database(file);
+  for (const q of integers) assert.throws(() => q.runSync(db), past);
+  assert.deepEqual(plain(real.runSync(db)), { n: 1e20 }, "better-sqlite3: a REAL in a column with no type");
+  assert.deepEqual(plain(bigReal.runSync(db)), { n: 1e20 }, "better-sqlite3: a REAL max hands back");
+  assert.deepEqual(plain(midReal.runSync(db)), { n: 2 ** 60 }, "better-sqlite3: a REAL from 2^53 to 2^63 in a column with no type");
+  db.close();
+  const node = new DatabaseSync(file);
+  for (const q of integers) await assert.rejects(q.run(node), past);
+  assert.deepEqual(plain(await real.run(node)), { n: 1e20 }, "node:sqlite: a REAL in a column with no type");
+  assert.deepEqual(plain(await bigReal.run(node)), { n: 1e20 }, "node:sqlite: a REAL max hands back");
+  assert.deepEqual(plain(await midReal.run(node)), { n: 2 ** 60 }, "node:sqlite: a REAL from 2^53 to 2^63 in a column with no type");
+  node.close();
+  const turso = await import(pathToFileURL(require.resolve("@tursodatabase/database")).href);
+  const { Database: TursoCompat } = await import(pathToFileURL(require.resolve("@tursodatabase/database/compat")).href);
+  const tdb = await turso.connect(file);
+  for (const q of integers) await assert.rejects(q.run(tdb), past);
+  assert.deepEqual(plain(await real.run(tdb)), { n: 1e20 }, "Turso's engine: a REAL in a column with no type");
+  assert.deepEqual(plain(await bigReal.run(tdb)), { n: 1e20 }, "Turso's engine: a REAL max hands back");
+  assert.deepEqual(plain(await midReal.run(tdb)), { n: 2 ** 60 }, "Turso's engine: a REAL from 2^53 to 2^63 in a column with no type");
+  await tdb.close();
+  const compat = new TursoCompat(file);
+  for (const q of integers) assert.throws(() => q.runSync(compat), past);
+  compat.close();
+  // libSQL refuses an INTEGER past 2^53 itself under intMode "number".
+  for (const intMode of ["bigint", "string"]) {
+    const client = createClient({ url: `file:${file}`, intMode });
+    for (const q of [ceiled, floored, coalesced, either, most]) await assert.rejects(q.run(client), past);
+    client.close();
+  }
+  // sqlite3 rounds every INTEGER past 2^53, so a whole number past it may be one, and is refused, a REAL too.
+  const s3 = new sqlite3.Database(file);
+  for (const q of [ceiled, floored, coalesced]) await assert.rejects(q.run(s3), /Column "n" holds an integer past .* already rounded to 9007199254740992/);
+  for (const q of [untyped, either, most]) await assert.rejects(q.run(s3), wholeNumber);
+  assert.deepEqual(plain(await real.run(s3)), { n: 1e20 }, "sqlite3: a REAL past 2^63 in a column with no type");
+  assert.deepEqual(plain(await bigReal.run(s3)), { n: 1e20 }, "sqlite3: a REAL past 2^63 max hands back");
+  await assert.rejects(midReal.run(s3), /Column "n" holds 1152921504606847000, a whole number past .* or a REAL/);
+  await assert.rejects(largest.run(s3), /Column "n" holds 9223372036854776000, a whole number past .* or a REAL/);
+  await assert.rejects(least.run(s3), /Column "n" holds -9223372036854776000, a whole number past .* or a REAL/);
+  await new Promise((resolve) => s3.close(resolve));
+  const wasm = await sqliteWasmCopy(file);
+  for (const q of integers) assert.throws(() => q.runSync(wasm), past);
+  assert.deepEqual(plain(real.runSync(wasm)), { n: 1e20 }, "SQLite Wasm: a REAL in a column with no type");
+  assert.deepEqual(plain(bigReal.runSync(wasm)), { n: 1e20 }, "SQLite Wasm: a REAL max hands back");
+  assert.deepEqual(plain(midReal.runSync(wasm)), { n: 2 ** 60 }, "SQLite Wasm: a REAL from 2^53 to 2^63 in a column with no type");
+  wasm.close();
+});
+
 test("SQLite: libSQL's intMode \"string\" changes no value Reylo types a number or a NUMERIC's: an INTEGER is its number, exact up to 2^53 - 1 and refused past it; a column with no type keeps libSQL's digits", { skip: drivers === true ? false : drivers, timeout: 60_000 }, async () => {
   const { createClient } = require("@libsql/client");
   const root = project();
@@ -525,7 +621,7 @@ test("SQLite: JSON a statement builds is the object its type says on every drive
   const setup = new DatabaseSync(file);
   setup.exec(`create table users (id integer primary key, name text not null, github_id bigint, score real, active boolean not null default 1, doc text);
     create table posts (id integer primary key, user_id integer not null references users (id), title text not null, body text) strict;
-    insert into users values (1, 'ann', 9007199254740993, 1.5, 1, '[1]'), (2, 'bob', null, null, 0, null);
+    insert into users values (1, 'ann', 9007199254740991, 1.5, 1, '[1]'), (2, 'bob', null, null, 0, null);
     insert into posts values (10, 1, 'hello', null), (11, 1, 'world', 'b')`);
   setup.close();
   const sql = {
@@ -538,6 +634,7 @@ from users u where u.id = :id::int`,
     // a truth value is 1 or 0 there, and a BOOLEAN column what it holds.
     values: `select json_object('big', github_id, 'score', score, 'flag', active, 'more', id > 1, 'pair', json_array(name, score), 'doc', doc) as o,
   doc, json_object('n', name) || '' as glued from users order by id`,
+    rounded: "select json_object('big', github_id + 2) as o from users where id = 1",
   };
   // The types the module declares, as the type check renders them.
   writeFileSync(join(root, ".env"), "DATABASE_URL=file:./app.db\n");
@@ -552,22 +649,26 @@ from users u where u.id = :id::int`,
     assert.deepEqual(types, {
       profile: "profile: { user: { id: number; name: string }; posts: { id: number; title: string }[] }",
       values: "o: { big: number | null; score: number | null; flag: number | string; more: number; pair: [string, number | null]; doc: string | null }; doc: string | null; glued: string",
+      rounded: "o: { big: number | null }",
     });
   } finally {
     await session.close();
   }
   const profile = await built(root, "file:./app.db", "profile", sql.profile);
   const values = await built(root, "file:./app.db", "values", sql.values);
+  const rounded = await built(root, "file:./app.db", "rounded", sql.rounded);
   const ann = { profile: { user: { id: 1, name: "ann" }, posts: [{ id: 10, title: "hello" }, { id: 11, title: "world" }] } };
   const bob = { profile: { user: { id: 2, name: "bob" }, posts: [] } };
   const rows = [
-    { o: { big: 9007199254740992, score: 1.5, flag: 1, more: 0, pair: ["ann", 1.5], doc: "[1]" }, doc: "[1]", glued: '{"n":"ann"}' },
+    { o: { big: 9007199254740991, score: 1.5, flag: 1, more: 0, pair: ["ann", 1.5], doc: "[1]" }, doc: "[1]", glued: '{"n":"ann"}' },
     { o: { big: null, score: null, flag: 0, more: 1, pair: ["bob", null], doc: null }, doc: null, glued: '{"n":"bob"}' },
   ];
   const check = async (label: string, run: (q: any, params?: object) => unknown) => {
     assert.deepEqual(plain(await run(profile, { id: 1 })), ann, `${label}: the profile`);
     assert.deepEqual(plain(await run(profile, { id: 2 })), bob, `${label}: a user with no posts`);
     assert.deepEqual(plain(await run(values)), rows, `${label}: the values`);
+    // A 64-bit integer past 2^53 - 1 inside the document is refused, since JSON.parse rounds it.
+    await assert.rejects(async () => run(rounded), /Column "o" holds, inside its JSON at \/big, the integer 9007199254740992/, `${label}: an integer JSON.parse rounds`);
   };
   for (const safe of [false, true]) {
     const db = new Database(file);

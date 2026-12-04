@@ -8,26 +8,15 @@
 // reached `load`, and `.run` was undefined on the string it gave (examples/cloudflare-workers).
 //
 // Both hooks carry a filter, so a host that reads one (Vite from 6.3, Rollup from 4.38, Rolldown) calls them only for a `.sql` id, and Rolldown makes no call into JavaScript for any other module. Each handler checks the id again for an older host, which calls it for every module.
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { isPlaceholder } from "./placeholder.ts";
 import { releaseConnections, tooling } from "./tooling-loader.ts";
 
 /** What Vitest hands a plugin's `configureVitest`, as far as it is used here. */
 type VitestContext = {
   defineCacheKeyGenerator?(generate: (module: { id: string }) => false | undefined): void;
   experimental_defineCacheKeyGenerator?(generate: (module: { id: string }) => false | undefined): void;
-};
-
-// reylo's own placeholder for the migrations `migrate(ctx.storage)` runs, beside this file, which
-// `load` fills with the project's (src/embedded-module.ts). Matched by its real path, so that no file
-// of the project's by that name is touched.
-const extension = import.meta.url.slice(import.meta.url.lastIndexOf("."));
-const placeholderPath = fileURLToPath(new URL(`./embedded-migrations${extension}`, import.meta.url));
-const PLACEHOLDER = existsSync(placeholderPath) ? realpathSync(placeholderPath) : placeholderPath;
-const isPlaceholder = (id: string) => {
-  const path = id.replace(/[?#].*$/, "");
-  return path.endsWith(`embedded-migrations${extension}`) && existsSync(path) && realpathSync(path) === PLACEHOLDER;
 };
 
 export default function reylo() {
@@ -63,15 +52,17 @@ export default function reylo() {
     },
     load: {
       filter: { id: /\.sql$|embedded-migrations\.[jt]s(?:\?.*)?$/ },
-      async handler(this: { addWatchFile(id: string): void }, id: string) {
-        // reylo's placeholder takes the project's migrations, for `migrate(ctx.storage)`.
-        if (isPlaceholder(id)) {
-          const { code, watched } = await (await tooling(root)).embeddedModule(root);
+      async handler(this: { addWatchFile(id: string): void; warn(message: string): void }, id: string) {
+        // reylo's placeholder takes the project's migrations, for `migrate`.
+        // A Vite id may carry a query (`?v=…`), which no file's path holds.
+        if (isPlaceholder(id.replace(/\?.*$/, ""))) {
+          const { code, watched, warning } = await (await tooling(root)).embeddedModule(root);
+          if (warning) this.warn(warning);
           for (const file of watched) this.addWatchFile(file);
           return { code, map: null };
         }
         if (!id.endsWith(".sql")) return null;
-        const { code, entry, watched } = await (await tooling(dirname(id))).sqlModule(id, readFileSync(id, "utf8"));
+        const { code, entry, watched } = await (await tooling(dirname(id))).sqlModule(id, readFileSync(id, "utf8"), root);
         // A new analysis of the statement (the type check's, after a migration) rebuilds the module,
         // and so does a change to the project file or a `.env` file, which the module's text reads.
         for (const file of [entry, ...watched]) this.addWatchFile(file);

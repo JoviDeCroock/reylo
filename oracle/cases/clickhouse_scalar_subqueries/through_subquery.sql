@@ -1,0 +1,1 @@
+SELECT s.n FROM (SELECT (SELECT name FROM named ORDER BY id LIMIT 1) AS n) AS s

@@ -33,10 +33,15 @@ pub(crate) type Hash = [u8; 32];
 pub(crate) const CACHE_PREFIX: &str = "reylo_cache_";
 
 /// The database caches kept for each target: the newest by use. A check uses up to three (the
-/// prefix it starts from, the prefix it ends at, `schema.sql`'s).
-const KEEP: usize = 3;
-/// The database caches kept on one server, whatever their targets.
+/// prefix it starts from, the prefix it ends at, `schema.sql`'s), and a draft on Supabase two more
+/// (`schema.sql`'s and the migrations' on shadows that take no default privileges).
+const KEEP: usize = 5;
+/// The database caches kept on one server, whatever their targets, beside those [`BUSY_MS`] keeps.
 const KEEP_ON_SERVER: usize = 32;
+/// How recently a run used a cache that no other target's runs may drop for the server's limit: the
+/// run that made or used it may be about to use it again (a check reads the prefix it starts from
+/// more than once), and projects busy on one server at once would otherwise take each other's.
+const BUSY_MS: u128 = 10 * 60 * 1000;
 /// The lines kept in a project, and its SQLite databases.
 const KEEP_LINES: usize = 16;
 const KEEP_SQLITE: usize = 3;
@@ -79,7 +84,7 @@ pub(crate) fn hex(h: &[u8]) -> String {
 /// reader reads, or how it writes a line, changes, so that a release that leaves the reading alone
 /// leaves every stored fingerprint comparable. A test holds each edit to the reader's code to that
 /// choice.
-const READER: u32 = 6;
+const READER: u32 = 21;
 
 /// The catalog reader's part of a fingerprint.
 pub(crate) fn reader_id() -> String {
@@ -106,7 +111,8 @@ fn code_digest(source: &str) -> String {
 
 /// This build's code, as far as it decides what a replay ends in or what the catalog reads: the
 /// version, and the sources that make shadows, run their steps, connect to their servers and read
-/// their catalogs, the last two the native engine's (its `SOURCE_HASH`). Each is this crate's own,
+/// their catalogs, the last two the native engine's (its `SOURCE_HASH`), and core's, whose lexical
+/// rules split a migration into its statements (`reylo_engine_core::lexical`). Each is this crate's own,
 /// so that a build from its package keys its caches as one in the repository does. A development
 /// build edited between two runs keys its caches anew.
 #[cfg(feature = "cli")]
@@ -126,6 +132,7 @@ static CODE: LazyLock<Hash> = LazyLock::new(|| {
     ] {
         h.part(source.as_bytes());
     }
+    h.part(&reylo_engine_core::fingerprint::SOURCE_HASH.to_le_bytes());
     h.finish()
 });
 
@@ -213,9 +220,15 @@ impl Cache {
             return None;
         }
         let d = server.dialect();
-        let libsql = matches!(server, Server::Sqlite { libsql: true });
+        // Shadows on Turso's engine are files the project's runtime holds, which no snapshot copies.
+        if matches!(server, Server::Sqlite { turso: Some(_), .. }) {
+            return None;
+        }
+        let libsql = matches!(server, Server::Sqlite { libsql: true, .. });
         let mut h = Sha256::new();
         h.part(b"reylo replay cache 1").part(&*CODE).part(d.name().as_bytes());
+        // A replay read with another list of what the project leaves out reads another schema.
+        h.part(crate::exclude::digest(&crate::exclude::current()).as_bytes());
         let state = server_state(server).await.ok()?;
         h.part(state.as_bytes());
         let target = match d {
@@ -307,6 +320,11 @@ impl Cache {
                 }
                 let shadow = server.pg_shadow(Some(&name)).await;
                 if let Server::Postgres { admin, .. } = server {
+                    // Its use marked now, while no run may drop it, so that the server's limit keeps
+                    // it for the rest of this run ([`BUSY_MS`]), not only once the run finishes.
+                    if shadow.is_ok() {
+                        mark_used(admin, &name, &self.target).await;
+                    }
                     let _ = admin.batch_execute(&format!("select pg_advisory_unlock_shared(hashtextextended('{name}', 0))")).await;
                 }
                 let shadow = shadow.ok()?;
@@ -330,7 +348,7 @@ impl Cache {
                 touch(&file);
                 Some(Shadow { db: Db::Sqlite(to), name: ":memory:".into() })
             }
-            Dialect::Mysql => None,
+            Dialect::Mysql | Dialect::Sqlserver => None,
         }
     }
 
@@ -342,7 +360,7 @@ impl Cache {
             Dialect::Postgres => {
                 let name = Cache::pg_name(key);
                 let Shadow { db, name: shadow_name } = shadow;
-                let Server::Postgres { admin, url, settings, .. } = server else { return Err(Error("not a Postgres server".into())) };
+                let Server::Postgres { admin, url, settings, .. } = server else { return Err(Error::new("not a Postgres server".into())) };
                 if pg_rows(admin, &format!("select pg_try_advisory_lock(hashtextextended('{name}', 0)) as ok")).await?.first().is_some_and(|r| r.flag("ok")) {
                     pg_close(admin, db, &shadow_name).await;
                     let made = admin.batch_execute(&format!("create database \"{name}\" template \"{shadow_name}\"")).await;
@@ -352,7 +370,7 @@ impl Cache {
                         count(|s| s.saved += 1);
                     }
                     admin.batch_execute(&format!("select pg_advisory_unlock(hashtextextended('{name}', 0))")).await.map_err(pg_error)?;
-                    let mut db = Db::Postgres(crate::db::open_postgres(&with_database(url, &shadow_name)).await?);
+                    let mut db = Db::Postgres(crate::db::open_postgres(&with_database(url, &shadow_name)).await?, false);
                     crate::db::mark_platform_names(&mut db, settings).await;
                     return Ok(Shadow { db, name: shadow_name });
                 }
@@ -362,7 +380,7 @@ impl Cache {
                 self.save_sqlite(&shadow, key);
                 Ok(shadow)
             }
-            Dialect::Mysql => Ok(shadow),
+            Dialect::Mysql | Dialect::Sqlserver => Ok(shadow),
         }
     }
 
@@ -399,7 +417,7 @@ impl Cache {
                 self.save_sqlite(&shadow, key);
                 Some(shadow)
             }
-            Dialect::Mysql => Some(shadow),
+            Dialect::Mysql | Dialect::Sqlserver => Some(shadow),
         }
     }
 
@@ -442,7 +460,7 @@ impl Cache {
 #[cfg(feature = "cli")]
 async fn server_state(server: &mut Server) -> Result<String, Error> {
     match server {
-        Server::Postgres { admin, create, settings, privileges, copy_privileges, extensions, leave, environment, environment_role, owned, schema_grants, .. } => {
+        Server::Postgres { admin, create, settings, privileges, copy_privileges, extensions, leave, environment, environment_role, owned, schema_grants, copy_schema_grants, platform_privileges, platform_schema_grants, publication, began_extensions, .. } => {
             // The server and its settings as a session sees them, the roles a grant may name, the
             // extensions a migration may create, and template1, which a new shadow is a copy of: a
             // change to it moves its counters of rows written.
@@ -456,17 +474,18 @@ async fn server_state(server: &mut Server) -> Result<String, Error> {
                   (select concat_ws(':', tup_inserted, tup_updated, tup_deleted, stats_reset) from pg_stat_database where datname = 'template1') as template",
             )
             .await?;
-            let r = rows.first().ok_or_else(|| Error("no answer".into()))?;
+            let r = rows.first().ok_or_else(|| Error::new("no answer".into()))?;
             let mut out = ["version", "role", "settings", "roles", "members", "extensions", "template"].map(|k| r.text(k).to_string()).join("\n\x1f");
             out.push_str(&format!("\n\x1fcreate {create}\n\x1fsettings {}\n\x1fprivileges {copy_privileges} {}", settings.join("\n"), privileges.join("\n")));
             let copied: Vec<String> = extensions.iter().filter(|(e, _)| !leave.contains(&e.to_lowercase())).map(|(e, s)| format!("{e} {s}")).collect();
-            out.push_str(&format!("\n\x1fextensions {}\n\x1fschema grants {}\n\x1fenvironment {} {}", copied.join("\n"), schema_grants.join("\n"), environment_role.as_deref().unwrap_or_default(), environment.join("\n")));
+            out.push_str(&format!("\n\x1fextensions {}\n\x1fschema grants {copy_schema_grants} {}\n\x1fenvironment {} {}", copied.join("\n"), schema_grants.join("\n"), environment_role.as_deref().unwrap_or_default(), environment.join("\n")));
             out.push_str(&format!("\n\x1fowned {}\n{}", owned.key(), owned.statements.join("\n")));
+            out.push_str(&format!("\n\x1fplatform {publication} {began_extensions:?}\n{}\n{}", platform_privileges.join("\n"), platform_schema_grants.join("\n")));
             Ok(out)
         }
         Server::Mysql { admin, defaults, .. } => {
             use mysql_async::prelude::Queryable;
-            let map = |e: mysql_async::Error| Error(e.to_string());
+            let map = |e: mysql_async::Error| Error::new(e.to_string());
             let head: Option<(String, String, String)> = admin.query_first("select version(), @@server_uuid, current_user()").await.map_err(map)?;
             let globals: Vec<(String, String)> = admin.query("select variable_name, variable_value from performance_schema.global_variables order by variable_name").await.map_err(map)?;
             let users: Vec<(String, String)> = admin.query("select user, host from mysql.user order by user, host").await.map_err(map)?;
@@ -475,15 +494,22 @@ async fn server_state(server: &mut Server) -> Result<String, Error> {
             let users: Vec<String> = users.into_iter().map(|(u, h)| format!("{u}@{h}")).collect();
             Ok(format!("{v}\n\x1f{u}\n\x1f{who}\n\x1f{}\n\x1f{}\n\x1f{defaults:?}", globals.join("\n"), users.join("\n")))
         }
-        Server::Sqlite { libsql: true } => {
+        Server::Sqlserver { admin, collation, level, .. } => {
+            let rows = crate::db::sqlserver_state(admin).await?;
+            Ok(format!("{rows}\n\x1f{collation:?}\n\x1f{level:?}"))
+        }
+        Server::Sqlite { libsql: true, .. } => {
             let mut db = crate::libsql_local::Local::memory()?;
             let options: Vec<String> = db.rows("pragma compile_options")?.iter().map(|r| r.first().unwrap_or_default().to_string()).collect();
             Ok(format!("libsql {}\n\x1f{}", crate::libsql_local::version(), options.join("\n")))
         }
-        Server::Sqlite { libsql: false } => {
-            let conn = rusqlite::Connection::open_in_memory().map_err(|e| Error(e.to_string()))?;
-            let mut statement = conn.prepare("pragma compile_options").map_err(|e| Error(e.to_string()))?;
-            let options: Vec<String> = statement.query_map([], |r| r.get(0)).map_err(|e| Error(e.to_string()))?.filter_map(|r| r.ok()).collect();
+        // Each shadow is a new cluster, which no copy of another can start as, and whose catalog a
+        // cached one may not stand for.
+        Server::Dsql { .. } => Err(Error::new("an Aurora DSQL shadow is never cached".into())),
+        Server::Sqlite { libsql: false, .. } => {
+            let conn = rusqlite::Connection::open_in_memory().map_err(|e| Error::new(e.to_string()))?;
+            let mut statement = conn.prepare("pragma compile_options").map_err(|e| Error::new(e.to_string()))?;
+            let options: Vec<String> = statement.query_map([], |r| r.get(0)).map_err(|e| Error::new(e.to_string()))?.filter_map(|r| r.ok()).collect();
             Ok(format!("{}\n\x1f{}", rusqlite::version(), options.join("\n")))
         }
     }
@@ -533,6 +559,13 @@ pub(crate) async fn snapshot(db: &mut Db) -> Result<String, Error> {
             out.push(format!("{users} {} {}", r.text("who"), r.text("db")));
             Ok(out.join("\n"))
         }
+        Dialect::Sqlserver => {
+            // The session's SET options, its user and database, and the temporary tables it holds.
+            let rows = db
+                .rows("select concat_ws(' ', @@options, user_name(), db_name(), @@lock_timeout, @@textsize, (select count(*) from tempdb.sys.objects where name like N'#%' and object_id = object_id(N'tempdb..' + name))) as s")
+                .await?;
+            Ok(rows.first().map(|r| r.text("s").to_string()).unwrap_or_default())
+        }
         Dialect::Sqlite => {
             // `foreign_keys` is set by every migration's run itself, before it and after it.
             const PRAGMAS: &[&str] = &[
@@ -567,19 +600,19 @@ pub(crate) async fn snapshot(db: &mut Db) -> Result<String, Error> {
 
 /// Copies the main database of `from` over that of `to`, page by page, as SQLite's backup API does.
 #[cfg(feature = "cli")]
-fn sqlite_backup(from: &rusqlite::Connection, to: &rusqlite::Connection) -> Result<(), Error> {
+pub(crate) fn sqlite_backup(from: &rusqlite::Connection, to: &rusqlite::Connection) -> Result<(), Error> {
     use rusqlite::ffi;
     // SAFETY: both handles are open connections that outlive the backup, which is finished before
     // this returns; neither is used by another thread meanwhile.
     unsafe {
         let backup = ffi::sqlite3_backup_init(to.handle(), c"main".as_ptr(), from.handle(), c"main".as_ptr());
         if backup.is_null() {
-            return Err(Error("the SQLite backup did not start".into()));
+            return Err(Error::new("the SQLite backup did not start".into()));
         }
         let step = ffi::sqlite3_backup_step(backup, -1);
         let finished = ffi::sqlite3_backup_finish(backup);
         if step != ffi::SQLITE_DONE || finished != ffi::SQLITE_OK {
-            return Err(Error(format!("the SQLite backup failed ({step}, {finished})")));
+            return Err(Error::new(format!("the SQLite backup failed ({step}, {finished})")));
         }
     }
     Ok(())
@@ -677,6 +710,68 @@ async fn caches(admin: &tokio_postgres::Client) -> Result<Vec<(String, Option<BT
     Ok(rows.iter().map(|r| (r.text("datname").to_string(), parse_meta(r.get("meta")))).collect())
 }
 
+/// Marks the cache `name` as used by `target` now.
+#[cfg(feature = "cli")]
+async fn mark_used(admin: &tokio_postgres::Client, name: &str, target: &str) {
+    let now = now_ms();
+    update_marks(admin, name, Leave::Kept, |marks| {
+        marks.insert(target.to_string(), now);
+    })
+    .await;
+}
+
+/// What [`update_marks`] does with a cache whose marks, once changed, keep it for no target.
+#[cfg(feature = "cli")]
+#[derive(Clone, Copy, PartialEq)]
+enum Leave {
+    Kept,
+    Dropped,
+}
+
+/// Changes the marks of the cache `name` (each target's last use), read and written under the
+/// lock of its comment, so that two runs marking or unmarking it at once keep each other's change;
+/// with [`Leave::Dropped`], a cache its marks leave to no target is dropped under the same lock, so
+/// that no run marks it in between. The marks it leaves, or None where it has none to read (gone).
+#[cfg(feature = "cli")]
+async fn update_marks(admin: &tokio_postgres::Client, name: &str, leave: Leave, change: impl FnOnce(&mut BTreeMap<String, u128>)) -> Option<BTreeMap<String, u128>> {
+    admin.batch_execute(&format!("select pg_advisory_lock(hashtextextended('{name}', 1))")).await.ok()?;
+    let marks = async {
+        let rows = pg_rows(admin, &format!("select shobj_description(oid, 'pg_database') as meta from pg_database where datname = {}", literal(name))).await.ok()?;
+        let row = rows.first()?;
+        let mut marks = parse_meta(row.get("meta")).unwrap_or_default();
+        change(&mut marks);
+        if marks.is_empty() && leave == Leave::Dropped {
+            drop_cache(admin, name).await;
+        } else {
+            let list: Vec<(String, u128)> = marks.iter().map(|(k, v)| (k.clone(), *v)).collect();
+            let _ = admin.batch_execute(&format!("comment on database \"{name}\" is {}", literal(&meta(&list)))).await;
+        }
+        Some(marks)
+    }
+    .await;
+    unlock(admin, name, 1).await;
+    marks
+}
+
+/// Drops the cache `name` for the server's limit unless a run used it in the last [`BUSY_MS`], as
+/// its marks say now, read under their lock: a run may have marked it since the eviction read them.
+#[cfg(feature = "cli")]
+async fn drop_unless_busy(admin: &tokio_postgres::Client, name: &str, now: u128) {
+    if admin.batch_execute(&format!("select pg_advisory_lock(hashtextextended('{name}', 1))")).await.is_err() {
+        return;
+    }
+    let busy = pg_rows(admin, &format!("select shobj_description(oid, 'pg_database') as meta from pg_database where datname = {}", literal(name)))
+        .await
+        .ok()
+        .and_then(|rows| rows.first().and_then(|r| parse_meta(r.get("meta"))))
+        .and_then(|marks| marks.values().max().copied())
+        .is_some_and(|used| now.saturating_sub(used) <= BUSY_MS);
+    if !busy {
+        drop_cache(admin, name).await;
+    }
+    unlock(admin, name, 1).await;
+}
+
 #[cfg(feature = "cli")]
 async fn drop_cache(admin: &tokio_postgres::Client, name: &str) -> bool {
     if !try_lock(admin, name, 0).await {
@@ -687,46 +782,44 @@ async fn drop_cache(admin: &tokio_postgres::Client, name: &str) -> bool {
     dropped
 }
 
-#[cfg(feature = "cli")]
-async fn write_meta(admin: &tokio_postgres::Client, name: &str, targets: &BTreeMap<String, u128>) {
-    if try_lock(admin, name, 1).await {
-        let list: Vec<(String, u128)> = targets.iter().map(|(k, v)| (k.clone(), *v)).collect();
-        let _ = admin.batch_execute(&format!("comment on database \"{name}\" is {}", literal(&meta(&list)))).await;
-        unlock(admin, name, 1).await;
-    }
-}
 
 /// Marks `used` as used by `target` now, then keeps the target's newest `KEEP` and the server's
-/// newest `KEEP_ON_SERVER`; a cache no target keeps is dropped.
+/// newest `KEEP_ON_SERVER`, with every cache used in the last [`BUSY_MS`]; a cache no target keeps is
+/// dropped.
 #[cfg(feature = "cli")]
 async fn evict(admin: &tokio_postgres::Client, target: &str, used: &[String]) -> Result<(), Error> {
     let now = now_ms();
     let mut all = caches(admin).await?;
     for (name, targets) in all.iter_mut() {
         if used.contains(name) {
-            let mut map = targets.clone().unwrap_or_default();
-            map.insert(target.to_string(), now);
-            write_meta(admin, name, &map).await;
-            *targets = Some(map);
+            *targets = update_marks(admin, name, Leave::Kept, |marks| {
+                marks.insert(target.to_string(), now);
+            })
+            .await;
         }
     }
     let mut mine: Vec<(u128, String)> = all.iter().filter_map(|(n, t)| Some((*t.as_ref()?.get(target)?, n.clone()))).collect();
     mine.sort_by(|a, b| b.cmp(a));
     for (_, name) in mine.iter().skip(KEEP) {
-        let Some((_, Some(targets))) = all.iter_mut().find(|(n, _)| n == name) else { continue };
-        targets.remove(target);
-        if targets.is_empty() {
-            drop_cache(admin, name).await;
-        } else {
-            write_meta(admin, name, targets).await;
-        }
+        let Some((_, targets)) = all.iter_mut().find(|(n, _)| n == name) else { continue };
+        *targets = update_marks(admin, name, Leave::Dropped, |marks| {
+            marks.remove(target);
+        })
+        .await
+        .filter(|marks| !marks.is_empty());
     }
-    let mut kept: Vec<(u128, String)> = all.iter().filter_map(|(n, t)| Some((t.as_ref()?.values().max().copied()?, n.clone()))).collect();
-    kept.sort_by(|a, b| b.cmp(a));
-    for (_, name) in kept.iter().skip(KEEP_ON_SERVER) {
-        drop_cache(admin, name).await;
+    let kept: Vec<(u128, String)> = all.iter().filter_map(|(n, t)| Some((t.as_ref()?.values().max().copied()?, n.clone()))).collect();
+    for name in over_the_server_limit(kept, now) {
+        drop_unless_busy(admin, &name, now).await;
     }
     Ok(())
+}
+
+/// The caches the server's limit drops, of `kept`, each with when a run last used it: all but the
+/// `KEEP_ON_SERVER` used last, and none used in the last [`BUSY_MS`].
+fn over_the_server_limit(mut kept: Vec<(u128, String)>, now: u128) -> Vec<String> {
+    kept.sort_by(|a, b| b.cmp(a));
+    kept.into_iter().skip(KEEP_ON_SERVER).filter(|(used, _)| now.saturating_sub(*used) > BUSY_MS).map(|(_, name)| name).collect()
 }
 
 /// Drops the caches no run will use: one whose comment is missing (a run cut off between making it
@@ -757,14 +850,11 @@ pub async fn forget(url: &str) -> Result<(), Error> {
     let admin = crate::db::open_postgres(&with_database(url, "postgres")).await?;
     let target = hex(&Sha256::new().part(crate::redact(url).as_bytes()).finish()[..8]);
     for (name, targets) in caches(&admin).await? {
-        let Some(mut targets) = targets else { continue };
-        if targets.remove(&target).is_none() {
-            continue;
-        }
-        if targets.is_empty() {
-            drop_cache(&admin, &name).await;
-        } else {
-            write_meta(&admin, &name, &targets).await;
+        if targets.is_some_and(|t| t.contains_key(&target)) {
+            update_marks(&admin, &name, Leave::Dropped, |marks| {
+                marks.remove(&target);
+            })
+            .await;
         }
     }
     Ok(())
@@ -789,8 +879,18 @@ mod tests {
         assert_eq!(hex(&Sha256::new().update(&million).finish()), "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
     }
 
+    #[test]
+    fn the_server_limit_spares_a_cache_in_use() {
+        let now = 100 * BUSY_MS;
+        // The limit's worth used a moment ago, by other projects, and two older caches.
+        let mut kept: Vec<(u128, String)> = (0..KEEP_ON_SERVER).map(|k| (now - k as u128, format!("busy{k}"))).collect();
+        kept.push((now - BUSY_MS / 2, "mine".to_string()));
+        kept.push((now - 2 * BUSY_MS, "idle".to_string()));
+        assert_eq!(over_the_server_limit(kept, now), ["idle"]);
+    }
+
     /// The digest of the catalog reader's code when `READER` was last set.
-    const READER_CODE: &str = "b08a52094ba9";
+    const READER_CODE: &str = "d8521bcd49fc";
 
     #[test]
     fn the_catalog_reader_keeps_its_version() {

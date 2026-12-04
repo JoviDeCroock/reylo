@@ -1,11 +1,11 @@
 import { useEffect, useMemo, useState, type ComponentType } from 'react';
 import * as runtime from 'react/jsx-runtime';
-import { useSearchParams } from 'react-router';
+import { useSearchParams } from 'darjeeling/route';
 import { InferenceCard } from '@/components/inference-card';
 import { getMDXComponents } from '@/components/mdx';
 
 /*
- * The local playground, at /playground on the dev server only (app/routes.ts): an inference card for
+ * The local playground, at /playground on the dev server only (vite.config.ts): an inference card for
  * the statement in the address, drawn by the page's own components from the types Reylo infers for it
  * on the page's schema (lib/playground.ts, through lib/playground-plugin.ts).
  *

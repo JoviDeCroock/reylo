@@ -65,9 +65,11 @@ test("a value is checked as the JSON it is stored as: a key whose value is undef
   assert.equal(validate({ const: { a: 1 } }, { a: 1, b: undefined }), undefined);
 });
 
-test("multipleOf holds a value to a real multiple, within the division's rounding error alone", () => {
-  for (const [value, of] of [[4.35, 0.01], [0.3, 0.1], [19.99, 0.01], [12391239123, 1e-8], [0, 5], [-15, 5], [1e308, 0.5], [0.075, 0.025]] as const) assert.equal(validate({ multipleOf: of }, value), undefined, `${value} / ${of}`);
-  for (const [value, of] of [[4e-9, 5], [1.0000000001, 1], [0.0100000000001, 0.01], [7, 5], [0.0075, 0.01]] as const) assert.match(validate({ multipleOf: of }, value)?.message ?? "", /must be a multiple of/, `${value} / ${of}`);
+test("multipleOf holds a value to a whole multiple, each number read as the decimal JSON writes it", () => {
+  for (const [value, of] of [[4.35, 0.01], [0.3, 0.1], [19.99, 0.01], [12391239123, 1e-8], [0, 5], [-15, 5], [1e308, 0.5], [0.075, 0.025], [-0, 5], [1e308, 5e-324]] as const) assert.equal(validate({ multipleOf: of }, value), undefined, `${value} / ${of}`);
+  for (const [value, of] of [[4e-9, 5], [1.0000000001, 1], [0.0100000000001, 0.01], [7, 5], [0.0075, 0.01], [3000000000000001, 3], [9007199254740992, 3], [1e17, 7], [1.0000000000000002, 1], [0.30000000000000004, 0.1]] as const) assert.match(validate({ multipleOf: of }, value)?.message ?? "", /must be a multiple of/, `${value} / ${of}`);
+  // A divisor JSON Schema forbids divides nothing, and a number JSON cannot write is no multiple.
+  for (const [value, of] of [[5, 0], [0, 0], [5, Infinity], [Infinity, 5], [NaN, 5]] as const) assert.match(validate({ multipleOf: of }, value)?.message ?? "", /must be a multiple of/, `${value} / ${of}`);
 });
 
 test("a pattern Unicode mode refuses and the plain mode reads is read plainly, and one neither reads still throws", () => {
@@ -79,4 +81,41 @@ test("a pattern Unicode mode refuses and the plain mode reads is read plainly, a
   // Unicode mode where it reads the pattern: an astral character is one character.
   assert.equal(validate({ type: "string", pattern: "^.$" }, "😀"), undefined);
   assert.throws(() => validate({ type: "string", pattern: "(" }, "a"), SyntaxError);
+});
+
+test("an integer takes a BigInt, checked exactly, and refuses a number past 2^53 - 1, which may already be another one", () => {
+  // 2^62, a bound a double holds exactly.
+  const amount = { type: "integer", minimum: 0, maximum: 4611686018427387904 };
+  assert.equal(validate(amount, 9007199254740993n), undefined);
+  assert.equal(validate(amount, 4611686018427387904n), undefined);
+  assert.match(validate(amount, 4611686018427387905n)!.message, /must be at most 4611686018427387904/);
+  assert.match(validate(amount, -1n)!.message, /must be at least 0/);
+  assert.equal(validate(amount, 9007199254740991), undefined);
+  assert.match(validate({ type: "integer" }, 9007199254740996)!.message, /must be integer, and 9007199254740996 is past 2\^53 - 1, where a number stops being exact, so pass it as a BigInt/);
+  assert.match(validate({ type: ["integer", "null"] }, -9007199254740992)!.message, /-9007199254740992 is below -\(2\^53 - 1\)/);
+  // Inside `not` and `if` it is still the integer JSON Schema calls it.
+  assert.match(validate({ type: "number", not: { type: "integer" } }, 9007199254740996)!.message, /must not match its `not` schema/);
+  assert.equal(validate({ if: { type: "integer" }, then: { minimum: 0 }, else: { type: "string" } }, 9007199254740996), undefined);
+  // So it is in what `oneOf` and `maxContains` count: 1e20 is both an integer and a number.
+  assert.match(validate({ oneOf: [{ type: "integer" }, { type: "number" }] }, 1e20)!.message, /must match only one of its `oneOf` schemas/);
+  assert.match(validate({ oneOf: [{ type: "integer" }, { type: "string" }] }, 1e19)!.message, /is past 2\^53 - 1/);
+  assert.match(validate({ type: "array", contains: { type: "integer" }, maxContains: 1 }, [5, 1e20])!.message, /must contain at most 1 items/);
+  // One past what a 64-bit integer holds is a whole number no 64-bit column takes, which JSON Schema calls an integer.
+  assert.equal(validate({ type: "integer" }, 1.2e52), undefined);
+  // A number past 2^53 - 1 is still a number, and a BigInt is one too, as JSON writes it.
+  assert.equal(validate({ type: "number" }, 9007199254740996), undefined);
+  assert.equal(validate({ type: "number" }, 5n), undefined);
+  assert.match(validate({ type: "string" }, 5n)!.message, /must be string, got an integer, a BigInt/);
+  // Each keyword reads a BigInt by its value, as it reads the number it equals.
+  assert.equal(validate({ type: "integer", multipleOf: 3 }, 9007199254740993n), undefined);
+  assert.match(validate({ type: "integer", multipleOf: 2 }, 9007199254740995n)!.message, /must be a multiple of 2/);
+  assert.equal(validate({ type: "integer", multipleOf: 0.5 }, 3n), undefined);
+  assert.equal(validate({ enum: [1, 2] }, 2n), undefined);
+  assert.equal(validate({ const: 9007199254740992 }, 9007199254740992n), undefined);
+  assert.match(validate({ type: "array", uniqueItems: true }, [1, 1n])!.message, /must have no two equal items \(0 and 1\)/);
+  assert.equal(validate({ type: "integer", exclusiveMaximum: 10 }, 9n), undefined);
+  assert.match(validate({ type: "integer", exclusiveMinimum: 10 }, 10n)!.message, /must be more than 10/);
+  const rounds = { type: "array", items: { type: "object", properties: { lead: { type: "boolean" }, amount: { type: "integer" } }, required: ["amount"] } };
+  assert.equal(validate(rounds, [{ lead: true, amount: 9007199254740993n }, { amount: 1 }]), undefined);
+  assert.deepEqual(validate(rounds, [{ amount: 1 }, { amount: 9007199254740995 }]), { path: "/1/amount", message: "must be integer, and 9007199254740996 is past 2^53 - 1, where a number stops being exact, so pass it as a BigInt" });
 });

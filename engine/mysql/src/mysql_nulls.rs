@@ -15,11 +15,11 @@
 //!   writes the statement with that join inner ([`reduce`]) and prepares it, and the server's flags
 //!   for it hold for the statement as written.
 
-use sqlparser::ast::{self, BinaryOperator, Expr, GroupByExpr, GroupByWithModifier, JoinConstraint, JoinOperator, Query, SelectItem, SetExpr, TableFactor, TableWithJoins, UnaryOperator};
+use syntax::mysql::ast::{self, BinaryOperator, Expr, GroupByExpr, GroupByWithModifier, JoinConstraint, JoinOperator, Query, SelectItem, SetExpr, TableFactor, TableWithJoins, UnaryOperator};
 
 /// Which arguments of a call to a built-in function make it NULL where they are NULL.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Strict {
+pub enum Strict {
     /// Every argument.
     Every,
     /// These positions, from 0; NULL elsewhere may give a value.
@@ -46,7 +46,7 @@ use Strict::{At, Every, Last};
 /// `coalesce`, `ifnull`, `if`, `char`, `field`, `interval`, `json_array`, `json_object`, `quote`
 /// and `isnull` does. That a function is NULL for more than its NULL arguments (`str_to_date` for
 /// text that is no date) changes nothing here.
-const STRICT_FUNCTIONS: &[(&str, usize, usize, Strict)] = &[
+pub const STRICT_FUNCTIONS: &[(&str, usize, usize, Strict)] = &[
     // Strings.
     ("ascii", 1, 1, Every), ("bin", 1, 1, Every), ("bit_length", 1, 1, Every), ("char_length", 1, 1, Every), ("character_length", 1, 1, Every), ("compress", 1, 1, Every), ("concat", 1, 12, Every), ("concat_ws", 2, 12, At(&[0])), ("conv", 3, 3, Every), ("crc32", 1, 1, Every), ("elt", 2, 2, Every), ("elt", 3, 12, At(&[0])), ("export_set", 3, 5, Every), ("find_in_set", 2, 2, Every), ("format", 2, 3, At(&[0, 1])), ("from_base64", 1, 1, Every), ("greatest", 2, 12, Every), ("hex", 1, 1, Every), ("insert", 4, 4, Every), ("instr", 2, 2, Every), ("lcase", 1, 1, Every), ("least", 2, 12, Every), ("left", 2, 2, Every), ("length", 1, 1, Every), ("locate", 2, 3, Every), ("lower", 1, 1, Every), ("lpad", 3, 3, Every), ("ltrim", 1, 1, Every), ("make_set", 2, 12, At(&[0])), ("md5", 1, 1, Every), ("mid", 2, 3, Every), ("nullif", 2, 2, At(&[0])), ("oct", 1, 1, Every), ("octet_length", 1, 1, Every), ("ord", 1, 1, Every), ("regexp_instr", 2, 6, Every), ("regexp_like", 2, 3, Every), ("regexp_replace", 3, 6, Every), ("regexp_substr", 2, 5, Every), ("repeat", 2, 2, Every), ("replace", 3, 3, Every), ("reverse", 1, 1, Every), ("right", 2, 2, Every), ("rpad", 3, 3, Every), ("rtrim", 1, 1, Every), ("sha", 1, 1, Every), ("sha1", 1, 1, Every), ("sha2", 2, 2, Every), ("soundex", 1, 1, Every), ("space", 1, 1, Every), ("strcmp", 2, 2, Every), ("substr", 2, 3, Every), ("substring", 2, 3, Every), ("substring_index", 3, 3, Every), ("to_base64", 1, 1, Every), ("ucase", 1, 1, Every), ("uncompress", 1, 1, Every), ("uncompressed_length", 1, 1, Every), ("unhex", 1, 1, Every), ("upper", 1, 1, Every), ("weight_string", 1, 1, Every),
     // Numbers.
@@ -74,11 +74,12 @@ fn strict_args(name: &str, count: usize) -> Option<Strict> {
 /// when no join changes.
 pub fn reduce(q: &Query) -> Option<Query> {
     let SetExpr::Select(select) = q.body.as_ref() else { return None };
-    let quals = select.selection.as_ref().map(qualifiers).unwrap_or_default();
+    let scope = from_names(&select.from);
+    let quals = select.selection.as_ref().map(|e| qualifiers(e, &scope)).unwrap_or_default();
     let mut from = select.from.clone();
     let mut changed = false;
     for item in &mut from {
-        changed |= reduce_joins(item, &quals);
+        changed |= reduce_joins(item, &quals, &scope);
     }
     if !changed {
         return None;
@@ -90,12 +91,13 @@ pub fn reduce(q: &Query) -> Option<Query> {
     Some(reduced)
 }
 
-/// The FROM items a test is strict in a column of, by the name that qualifies it.
-fn qualifiers(e: &Expr) -> Vec<String> {
+/// The FROM items a test is strict in a column of, by the name that qualifies it, where that name
+/// is one item's alone in `scope` ([`names_one`]).
+fn qualifiers(e: &Expr, scope: &[String]) -> Vec<String> {
     strict_in(e)
         .into_iter()
         .filter_map(|c| match c.as_slice() {
-            [q, _] => Some(q.clone()),
+            [q, _] if names_one(scope, q) => Some(q.clone()),
             _ => None,
         })
         .collect()
@@ -105,7 +107,7 @@ fn qualifiers(e: &Expr) -> Vec<String> {
 /// `quals` or in the ON clause of an inner join after it, inside a nested join too; whether any
 /// changed. The joins are read from the last, so a join made inner lends its ON clause to the
 /// ones before it.
-fn reduce_joins(item: &mut TableWithJoins, quals: &[String]) -> bool {
+fn reduce_joins(item: &mut TableWithJoins, quals: &[String], scope: &[String]) -> bool {
     let mut quals = quals.to_vec();
     let mut changed = false;
     for i in (0..item.joins.len()).rev() {
@@ -127,18 +129,35 @@ fn reduce_joins(item: &mut TableWithJoins, quals: &[String]) -> bool {
             }
         }
         if let JoinOperator::Join(JoinConstraint::On(on)) | JoinOperator::Inner(JoinConstraint::On(on)) | JoinOperator::StraightJoin(JoinConstraint::On(on)) = &item.joins[i].join_operator {
-            quals.extend(qualifiers(on));
+            quals.extend(qualifiers(on, scope));
         }
-        changed |= nested(&mut item.joins[i].relation, &quals);
+        changed |= nested(&mut item.joins[i].relation, &quals, scope);
     }
-    changed | nested(&mut item.relation, &quals)
+    changed | nested(&mut item.relation, &quals, scope)
 }
 
-fn nested(factor: &mut TableFactor, qualifiers: &[String]) -> bool {
+fn nested(factor: &mut TableFactor, qualifiers: &[String], scope: &[String]) -> bool {
     match factor {
-        TableFactor::NestedJoin { table_with_joins, .. } => reduce_joins(table_with_joins, qualifiers),
+        TableFactor::NestedJoin { table_with_joins, .. } => reduce_joins(table_with_joins, qualifiers, scope),
         _ => false,
     }
+}
+
+/// The names a SELECT's FROM items' columns are qualified with, in lower case.
+fn from_names(from: &[TableWithJoins]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in from {
+        out.extend(names(&item.relation));
+        for join in &item.joins {
+            out.extend(names(&join.relation));
+        }
+    }
+    out
+}
+
+/// Whether `name`, in lower case, reaches one of the FROM items `scope` names ([`crate::mysql_names::item`]).
+fn names_one(scope: &[String], name: &str) -> bool {
+    crate::mysql_names::item(scope.iter().map(String::as_str), name).is_some()
 }
 
 /// The names a FROM item's columns are qualified with, in lower case, through its nested joins.
@@ -176,18 +195,14 @@ pub fn tested(q: &Query) -> Vec<usize> {
     if strict.is_empty() {
         return Vec::new();
     }
-    let mut from_names = Vec::new();
+    let from_names = from_names(&select.from);
     let (mut using, mut natural) = (Vec::new(), false);
     for item in &select.from {
-        from_names.extend(names(&item.relation));
-        for join in &item.joins {
-            from_names.extend(names(&join.relation));
-        }
         merged(item, &mut using, &mut natural);
     }
     let same = |tested: &[String], read: &[String]| -> bool {
         if tested == read {
-            return true;
+            return tested.len() == 1 || names_one(&from_names, &tested[0]);
         }
         // A bare name resolves to exactly one FROM item's column, so that is the one, except a
         // name a USING or NATURAL join merges: the merged column is one side's under a LEFT or
@@ -199,7 +214,7 @@ pub fn tested(q: &Query) -> Vec<usize> {
             (2, 1) => (read, tested),
             _ => return false,
         };
-        bare[0] == qualified[1] && from_names.contains(&qualified[0])
+        bare[0] == qualified[1] && names_one(&from_names, &qualified[0])
     };
     select
         .projection
@@ -304,7 +319,10 @@ fn strip(e: &Expr) -> &Expr {
 /// the forms the parser reads apart: `SUBSTRING`, `TRIM`, `POSITION`, `EXTRACT`, `CEIL` and
 /// `FLOOR`. `[NOT] IN` over a list and `[NOT] BETWEEN` are NULL for a NULL value tested, and not
 /// for a NULL in the list or a bound: `1 in (1, NULL)` is 1, and `5 between NULL and 1` is 0. AND
-/// and OR give a value for NULL (`NULL and 0` is 0), and so do `IS`, `<=>`, CASE and a subquery.
+/// and OR give a value for NULL (`NULL and 0` is 0), and so do `IS`, `<=>` and a subquery. A CASE
+/// is NULL for a column only where each result it can give is, a NULL or NULL for that column, a
+/// CASE with no ELSE giving NULL where no WHEN holds: `case when c is null then null else c end`
+/// is NULL for `c`, whichever WHEN holds.
 pub(crate) fn nulls_with(e: &Expr) -> Vec<Vec<String>> {
     let all = |exprs: &[&Expr]| -> Vec<Vec<String>> { exprs.iter().flat_map(|e| nulls_with(e)).collect() };
     match e {
@@ -352,6 +370,21 @@ pub(crate) fn nulls_with(e: &Expr) -> Vec<Vec<String>> {
             out
         }
         Expr::Position { expr, r#in } => all(&[&**expr, &**r#in]),
+        Expr::Case { conditions, else_result, .. } => {
+            fn null(e: &Expr) -> bool {
+                match strip(e) {
+                    Expr::Value(v) => v.value == ast::Value::Null,
+                    Expr::Cast { expr, .. } => null(expr),
+                    _ => false,
+                }
+            }
+            // Each result's columns, but a NULL's, which is NULL for every column.
+            let results: Vec<Vec<Vec<String>>> = conditions.iter().map(|c| &c.result).chain(else_result.as_deref()).filter(|r| !null(r)).map(|r| nulls_with(r)).collect();
+            match results.split_first() {
+                Some((first, rest)) => first.iter().filter(|c| rest.iter().all(|r| r.contains(c))).cloned().collect(),
+                None => Vec::new(),
+            }
+        }
         Expr::Function(f) if f.over.is_none() && f.filter.is_none() && f.within_group.is_empty() => match &f.args {
             ast::FunctionArguments::List(list) if list.duplicate_treatment.is_none() && list.clauses.is_empty() => {
                 let count = list.args.len();
@@ -604,10 +637,10 @@ pub(crate) fn grouped(group_by: &GroupByExpr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sqlparser::ast::Statement;
+    use syntax::mysql::ast::Statement;
 
     fn query(sql: &str) -> Query {
-        match sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::MySqlDialect {}, sql).unwrap().pop() {
+        match crate::mysql::parse_default(sql).unwrap().pop() {
             Some(Statement::Query(q)) => *q,
             other => panic!("{other:?}"),
         }
@@ -621,6 +654,15 @@ mod tests {
         let q = query(&format!("select 1 from t where {test}"));
         let SetExpr::Select(s) = q.body.as_ref() else { unreachable!() };
         strict_in(s.selection.as_ref().unwrap()).into_iter().map(|c| c.join(".")).collect()
+    }
+
+    #[test]
+    fn a_call_the_session_answers_with_a_function_of_its_own_is_strict_in_nothing() {
+        // MySQL 9.6 moved md5 out of the server, where a stored function of the name may answer.
+        let sql = "select u.name from posts p left join users u on u.id = p.user_id where md5(u.email) is not null";
+        assert!(reduced(sql).is_some());
+        assert_eq!(crate::mysql::with_not_builtin(&["md5"], || reduced(sql)), None);
+        assert_eq!(crate::mysql::with_not_builtin(&["md5"], || strict("md5(p.a) = 'x' and lower(p.b) = 'y'")), ["p.b"]);
     }
 
     #[test]
@@ -642,6 +684,12 @@ mod tests {
         assert_eq!(strict("trim(leading p.pad from p.title) = 'x'"), ["p.title", "p.pad"]);
         assert_eq!(strict("timestampdiff(day, p.at, now()) > 1"), ["p.at"]);
         assert_eq!(strict("(p.n div 2 = 1) xor (p.m & 1)"), ["p.n", "p.m"]);
+        // A CASE where each result it can give is NULL for a column, a NULL included, and a
+        // missing ELSE's; not where one result gives a value for it.
+        assert_eq!(strict("case when p.n is null then null else p.n end > 0"), ["p.n"]);
+        assert_eq!(strict("case p.k when 1 then p.n + 1 when 2 then p.n * p.m end = 3"), ["p.n"]);
+        assert_eq!(strict("case when p.k then p.n end = 3"), ["p.n"]);
+        assert!(strict("case when p.n is null then 0 else p.n end > 0").is_empty());
         assert_eq!(strict("p.n member of (p.doc)"), ["p.n", "p.doc"]);
         assert_eq!(strict("date_add(p.at, interval p.n day) < now()"), ["p.at", "p.n"]);
         assert_eq!(strict("p.id in (1, p.n)"), ["p.id"]);
@@ -729,6 +777,26 @@ mod tests {
     }
 
     #[test]
+    fn a_qualifier_two_from_items_answer_to_without_regard_to_case_proves_nothing() {
+        // Where the server keeps case, `A` and `a` are two items and a test of one says nothing of
+        // the other. Where it folds names, a table's alias stands beside a derived table's that
+        // differs from it in case alone, and `c.x` is the derived table's, which has the column.
+        for sql in [
+            "select a.c from t A left join t a on a.id = A.id + 100 where A.id > 0",
+            "select d.w from (select c as w from t) D left join (select c as w from t) d on d.w = D.w + 100 where D.w is not null",
+            "select c.id from (select 7 x) C left join t c on c.id = C.x + 100 where c.x > 0",
+            // A server that folds names folds `Ä` to `ä` too.
+            "select ä.id from (select 7 as x) Ä left join t ä on false where ä.x > 0",
+        ] {
+            assert_eq!(reduced(sql), None, "{sql}");
+        }
+        assert_eq!(tested(&query("select a.c as ac from t A left join t a on a.id = A.id + 100 where A.c is not null")), Vec::<usize>::new());
+        // One item alone in another case is that item, as on a server that folds names.
+        assert!(reduced("select p.title from users U left join posts P on P.user_id = U.id where p.title like 'h%'").is_some());
+        assert_eq!(tested(&query("select P.title from users u left join posts p on p.user_id = u.id where p.title is not null")), vec![0]);
+    }
+
+    #[test]
     fn an_aggregate_under_a_plain_group_by_follows_its_argument() {
         let probe = |sql: &str| grouped_probe(&query(sql)).map(|(q, follows, always)| (q.to_string(), follows, always));
         // The arguments, read from the rows before they are grouped, and the JSON aggregates.
@@ -742,6 +810,7 @@ mod tests {
         for sql in [
             "select sum(a) from t",
             "select user_id, sum(a) from t group by user_id with rollup",
+            "select user_id, sum(a) from t group by rollup(user_id)",
             "select user_id, sum(a) over () from t group by user_id, a",
             "select *, sum(a) from t group by user_id",
             "select user_id, sum(a) + 1 from t group by user_id",

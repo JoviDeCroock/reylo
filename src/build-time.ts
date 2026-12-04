@@ -6,6 +6,7 @@
 // path, which no bundler follows, where Turbopack fails and Rspack warns on an `import()` of one. A
 // `require` loads an ES module that has no top-level await.
 import type { StatementDescriptor } from "../spec/index.ts";
+import type { DeployFiles } from "./migrate-host.ts";
 
 /** What `analyze` reads: the statement, and the database where it is not the project's. */
 export interface AnalyzeInput {
@@ -34,6 +35,12 @@ export type BuildTime = {
   analyze(input: AnalyzeInput): Promise<StatementDescriptor>;
   /** `reylo migrate deploy`, run as the command line runs it (src/migrate-deploy.ts). */
   migrate(options: MigrateOptions): Promise<string[]>;
+  /** The project's migrations in the order a deploy runs them, or the deploy's refusal of them, for `migrate(db)` (src/embedded-module.ts). */
+  migrations(): Promise<{ list?: { name: string; sql: string }[]; error?: string }>;
+  /** The project's files a deploy reads, as they are: each entry of its migrations directory, its lock and its schema.sql, for `migrate(client)` (src/embedded-module.ts). */
+  migrationFiles(): Promise<{ files?: DeployFiles; error?: string }>;
+  /** The deploy's WebAssembly module a checkout built, for `migrate(client)` where the package holds none (src/migrate-module.ts). */
+  migrateModule(): Promise<Uint8Array>;
 };
 
 type NodeRequire = ((id: string) => unknown) & { resolve?(id: string): string };

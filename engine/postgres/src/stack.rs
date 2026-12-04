@@ -4,12 +4,8 @@
 pub use syntax::postgres::ParseResult as Parsed;
 pub use reylo_engine_core::stack::{host, nested, run, MAX_DEPTH, STACK_BYTES};
 
-/// Whether a parse error is the refusal of a tree deeper than [`MAX_DEPTH`].
-pub fn too_deep(error: &str) -> bool {
-    error.contains("nested too deeply")
-}
-
-/// Parse `sql`, on the engine's stack. Every parse of the engine and of a host
+/// Parse `sql`, on the engine's stack, with its row comparisons read as the scalar comparisons
+/// Postgres makes of them ([`crate::row_comparisons`]). Every parse of the engine and of a host
 /// that reads the tree itself comes through here: the reading of the tree is the deepest recursion
 /// of an analysis, and a caller that is not on the engine's stack (a helper on a tokio worker) gets the
 /// room for it all the same. The tree comes back to the caller, whose own walks over it take far
@@ -22,7 +18,7 @@ pub fn parse(sql: &str) -> syntax::postgres::Result<Parsed> {
     if let Some(tree) = PARSED.with(|kept| kept.borrow().iter().find(|(text, _)| text == sql).map(|(_, tree)| tree.clone())) {
         return Ok(tree);
     }
-    let tree = run(|| syntax::postgres::parse_at_most(sql, MAX_DEPTH as u32).map(|protobuf| Parsed { protobuf }))?;
+    let tree = run(|| syntax::postgres::parse_at_most_with(sql, MAX_DEPTH as u32, crate::row_comparisons::expand).map(|protobuf| Parsed { protobuf }))?;
     PARSED.with(|kept| {
         let mut kept = kept.borrow_mut();
         if kept.len() >= KEPT {
@@ -95,9 +91,11 @@ mod tests {
 
     #[test]
     fn a_statement_past_the_bound_is_refused_where_its_tree_is_read() {
-        let error = parse(&nested("sum", 497)).err().map(|e| e.to_string()).unwrap_or_default();
-        assert!(error.contains("parse tree is nested too deeply to read"), "{error}");
-        assert!(too_deep(&error));
-        assert!(!too_deep("syntax error at or near \"selec\""));
+        let error = parse(&nested("sum", 497)).err();
+        assert_eq!(error, Some(syntax::postgres::Error::TooDeep));
+        assert!(error.unwrap().to_string().contains("parse tree is nested too deeply to read"));
+        // A syntax error is one whatever it quotes.
+        let quoted = crate::analyze::analyze("SELECT * FROM t WHERE x = 1 \"nested too deeply\"");
+        assert!(matches!(quoted, Err(crate::analyze::AnalyzeError::Parse(_))), "{quoted:?}");
     }
 }

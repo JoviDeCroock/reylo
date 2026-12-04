@@ -2,67 +2,46 @@
 title: "Setup"
 ---
 
-Reylo imports each `.sql` file as a typed module.
-
-```ts twoslash title="main.ts" dialect="postgres"
-// @hover: getAuthor author
-import postgres from "postgres";
-import getAuthor from "./get_author.sql";
-
-const db = postgres(process.env.DATABASE_URL);
-
-// hover over author to see its type
-const author = await getAuthor.run(db, { id: 1 });
-```
-
-It works through a new TypeScript feature:
-
-<Callout title="Content mappers">
-
-Reylo is powered by TypeScript [content mappers](https://github.com/microsoft/typescript-go/pull/4712), introduced in [TypeScript 7.1](https://devblogs.microsoft.com/typescript/announcing-typescript-7-1-beta/) (currently in nightly builds), which let you dynamically define static types for external file types and integrate them directly into TypeScript compilation.
-
-</Callout>
-
-This is what happens on each import:
-
-<HowItWorksDiagram />
+Reylo imports each `.sql` file as a typed TypeScript module. It runs on TypeScript [content mappers](https://github.com/microsoft/typescript-go/pull/4712), introduced in [TypeScript 7.1](https://devblogs.microsoft.com/typescript/announcing-typescript-7-1-beta/), so types come straight from your [live database](/docs).
 
 ## Setup
 
 To install Reylo, you'll need:
 
-- **TypeScript 7.1 (currently in nightly builds).** The first release with content mappers. The `tsconfig.json` entry below needs a nightly from 2026-11-12 or later.
-- **Node 24 or later.**
-- **A running dev database.** Reylo reads your current schema from it ([Database](#database) points Reylo at it):
-  - **Postgres** 14 to 19, including Neon and PGlite
-  - **MySQL** 8.0.38 or later, including PlanetScale
-  - **SQLite**, including Cloudflare D1 and Durable Objects, Turso and libSQL
+- **TypeScript 7.1** — still in beta, install it with `npm i typescript@next`
+- **Node 24 or later**
+- **A running dev database** — Reylo reads your current schema from it ([Database](#database) points Reylo at it):
+  - **Postgres** — 14 to 19, including Neon and PGlite
+  - **MySQL** — 8.0.38 or later, including PlanetScale
+  - **SQLite** — including Cloudflare D1 and Durable Objects, Turso and libSQL
+  - **ClickHouse** — 25.11 or later, in preview
+  - **SQL Server** — 2019 or later, and Azure SQL, in preview
 
 A coding agent can set it up for you:
 
 <AgentPrompt>
 
 ```text
-Set up Reylo in this project. Reylo lets TypeScript import .sql files, with types inferred from the live database. Its docs are https://reylo.dev/docs, with a reference page for each database (https://reylo.dev/postgres, https://reylo.dev/mysql, https://reylo.dev/sqlite), all served as Markdown at https://reylo.dev/llms.txt. Each step below links its section.
+Set up Reylo in this project. Reylo lets TypeScript import .sql files, with types inferred from the live database. Its docs are https://reylo.dev/docs, with a reference page for each database (https://reylo.dev/docs/postgres, https://reylo.dev/docs/mysql, https://reylo.dev/docs/sqlite, https://reylo.dev/docs/clickhouse, https://reylo.dev/docs/sqlserver) — fetch any page as Markdown with Accept: text/markdown, or read the index at https://reylo.dev/llms.txt. Each step below links its section.
 
 Each setup has a complete, working example project to copy, whose README's "How Reylo is wired in" lists every line Reylo needs. Install from npm, since the examples link local builds: https://github.com/reylosql/reylo/tree/main/examples
 
-1. Check the requirements and install Reylo, which brings its engine for the machine, and TypeScript 7.1 (currently typescript@next, a nightly from 2026-11-12 or later): https://reylo.dev/typescript#setup
-2. Add { "package": "reylo" } to the contentMappers of tsconfig.json, and add a typecheck script that runs tsc --noEmit --runExternalCode (after next typegen on Next.js): https://reylo.dev/typescript#typescript
-3. Make .sql imports load wherever the project runs code, with Node's --import or the plugin for its runtime, bundler or framework: https://reylo.dev/typescript#plugins
-   The example for that setup shows it end to end (node, nub, bun, vite, nextjs, esbuild, webpack, rspack, jest or cloudflare-workers): https://github.com/reylosql/reylo/tree/main/examples/<name>
+1. Check the requirements and install Reylo, which brings its engine for the machine, and TypeScript 7.1, still in beta as typescript@next: https://reylo.dev/docs/typescript#setup
+2. Add { "package": "reylo" } to the contentMappers of tsconfig.json, and add a typecheck script that runs tsc --noEmit --runExternalCode (after next typegen on Next.js): https://reylo.dev/docs/typescript#typescript
+3. Make .sql imports load wherever the project runs code, with Node's --import or the plugin for its runtime, bundler or framework: https://reylo.dev/docs/typescript#plugins
+   The example for that setup shows it end to end (node, nub, bun, vite, nextjs, esbuild, rolldown, rollup, webpack, rspack, jest or cloudflare-workers): https://github.com/reylosql/reylo/tree/main/examples/<name>
    If the project runs on anything else, Reylo has no plugin for it yet: say so, and do not write one.
-4. Point Reylo at the development database with DATABASE_URL, or with direct_url in .reylo.yaml: https://reylo.dev/typescript#database
-5. Set up the editor the project uses, or VS Code's settings when nothing in the project names an editor: https://reylo.dev/typescript#editors
-6. Write a first query and run it with the project's own driver: https://reylo.dev/typescript#usage and https://reylo.dev/typescript#run
-   For more queries, from nested JSON to bulk inserts, see https://reylo.dev/inference
+4. Point Reylo at the development database with DATABASE_URL, or with direct_url in .reylo.yaml: https://reylo.dev/docs/typescript#database
+5. Set up the editor the project uses, or VS Code's settings when nothing in the project names an editor: https://reylo.dev/docs/typescript#editors
+6. Write a first query and run it with the project's own driver: https://reylo.dev/docs/typescript#usage and https://reylo.dev/docs/typescript#run
+   For more queries, from nested JSON to bulk inserts, see https://reylo.dev/docs/inference
 7. Run the typecheck script. The query's types come from the database; an error in a .sql file shows at its line and column.
 8. Install Reylo's agent skill, which gives later sessions its rules for writing queries: npx skills add reylosql/reylo --skill reylo
 ```
 
 </AgentPrompt>
 
-Then set Reylo up in six steps:
+Follow these steps to get started.
 
 <div className="dk-steps">
 
@@ -98,9 +77,9 @@ When type-checking with `tsc`, you must pass the `--runExternalCode` flag. Updat
 
 ### Runtime / framework [#plugins]
 
-Install the plugin for your runtime or framework of choice:
+While the Content Mapper API lets Reylo integrate with the TypeScript compiler, you also need to configure a corresponding plugin for your runtime or framework of choice. This plugin lets Reylo handle `.sql` imports in your application.
 
-<Tabs items={["Node", "Bun", "Nub", "Vite", "Next.js", "esbuild", "webpack", "Rspack", "Cloudflare", "Jest"]}>
+<Tabs items={["Node", "Bun", "Nub", "Vite / Rollup", "Next.js", "esbuild", "webpack", "Rspack", "Jest"]}>
 <Tab value="Node" id="setup-node">
 
 Load Reylo's preload with `--import`:
@@ -109,7 +88,7 @@ Load Reylo's preload with `--import`:
 node --env-file=.env --import reylo/register main.ts
 ```
 
-Complete example: [`examples/node`](https://github.com/reylosql/reylo/tree/main/examples/node)
+See the complete working project in [`examples/node`](https://github.com/reylosql/reylo/tree/main/examples/node).
 
 </Tab>
 <Tab value="Bun" id="setup-bun">
@@ -136,7 +115,7 @@ await Bun.build({
 });
 ```
 
-Complete example: [`examples/bun`](https://github.com/reylosql/reylo/tree/main/examples/bun)
+See the complete working project in [`examples/bun`](https://github.com/reylosql/reylo/tree/main/examples/bun).
 
 </Tab>
 <Tab value="Nub" id="setup-nub">
@@ -157,14 +136,14 @@ nub add --allow-similar-name reylo
 
 A `nub.jsonc` applies to every package below it, and the preload fails where Reylo isn't installed. Give a workspace package that installs on its own, without Reylo, a `nub.jsonc` of its own holding `{}`.
 
-Complete example: [`examples/nub`](https://github.com/reylosql/reylo/tree/main/examples/nub)
+See the complete working project in [`examples/nub`](https://github.com/reylosql/reylo/tree/main/examples/nub).
 
 </Tab>
-<Tab value="Vite" id="setup-vite">
+<Tab value="Vite / Rollup" id="setup-vite">
 
-Add Reylo's plugin to your Vite config:
+Add Reylo's plugin to your config:
 
-```ts title="vite.config.ts"
+```ts tab="vite.config.ts"
 import { defineConfig } from "vite";
 import reylo from "reylo/vite";
 
@@ -173,9 +152,29 @@ export default defineConfig({
 });
 ```
 
-Import `.sql` files from server code only, such as a `.server/` directory: Vite bundles a query wherever it is imported, the browser included. For Vitest, this plugin is all you need.
+```js tab="rollup.config.mjs"
+import reylo from "reylo/rollup";
 
-Complete example: [`examples/vite`](https://github.com/reylosql/reylo/tree/main/examples/vite)
+export default {
+  // ...
+  plugins: [reylo()],
+};
+```
+
+```ts tab="rolldown.config.ts"
+import { defineConfig } from "rolldown";
+import reylo from "reylo/rolldown";
+
+export default defineConfig({
+  input: "main.ts",
+  platform: "node",
+  plugins: [reylo()],
+});
+```
+
+Import `.sql` files from server code only, such as a `.server/` directory: Vite bundles a query wherever it is imported, the browser included. For Vitest, the Vite plugin is all you need. Rollup compiles TypeScript with `@rollup/plugin-sucrase`, since TypeScript 7 has no JavaScript API for `@rollup/plugin-typescript`.
+
+See the complete working project in [`examples/vite`](https://github.com/reylosql/reylo/tree/main/examples/vite), [`examples/rollup`](https://github.com/reylosql/reylo/tree/main/examples/rollup) and [`examples/rolldown`](https://github.com/reylosql/reylo/tree/main/examples/rolldown).
 
 </Tab>
 <Tab value="Next.js" id="setup-nextjs">
@@ -205,13 +204,15 @@ To type-check without building, run `next typegen` first, which writes the route
 }
 ```
 
+The Next.js wrapper runs the type check after compilation:
+
 <Details summary="How the build checks the types" id="nextjs-type-check">
 
 Next.js type-checks without `--runExternalCode`. So `withReylo` turns that check off and runs `tsc --noEmit --runExternalCode` itself, after the compile. Next.js still prints "Skipping validation of types" for its own check.
 
 </Details>
 
-Complete example: [`examples/nextjs`](https://github.com/reylosql/reylo/tree/main/examples/nextjs)
+See the complete working project in [`examples/nextjs`](https://github.com/reylosql/reylo/tree/main/examples/nextjs).
 
 </Tab>
 <Tab value="esbuild" id="setup-esbuild">
@@ -232,60 +233,49 @@ await esbuild.build({
 });
 ```
 
-Complete example: [`examples/esbuild`](https://github.com/reylosql/reylo/tree/main/examples/esbuild)
+See the complete working project in [`examples/esbuild`](https://github.com/reylosql/reylo/tree/main/examples/esbuild).
 
 </Tab>
 <Tab value="webpack" id="setup-webpack">
 
-Load `.sql` files with Reylo's loader in your webpack config:
+Add Reylo's rule to your webpack config to load `.sql` files and bundle migrations for `migrate(client)`:
 
 ```js title="webpack.config.mjs"
+import { rule } from "reylo/webpack";
+
 export default {
   // ...
   module: {
-    rules: [{ test: /\.sql$/, use: "reylo/webpack" }],
+    rules: [rule()],
   },
 };
 ```
 
+Replace `{ test: /\.sql$/, use: "reylo/webpack" }` with `rule()`, since keeping both runs the loader twice and fails the build. If your config keeps `reylo` external, migrations load from `reylo/` at run time instead, so ship that directory.
+
 Compile TypeScript with `swc-loader` or `babel-loader`, since TypeScript 7 has no JavaScript API for `ts-loader`.
 
-Complete example: [`examples/webpack`](https://github.com/reylosql/reylo/tree/main/examples/webpack)
+See the complete working project in [`examples/webpack`](https://github.com/reylosql/reylo/tree/main/examples/webpack).
 
 </Tab>
 <Tab value="Rspack" id="setup-rspack">
 
-Load `.sql` files with Reylo's webpack loader in your Rspack config:
+Add Reylo's webpack rule to your Rspack config to load `.sql` files and bundle migrations for `migrate(client)`:
 
 ```js title="rspack.config.mjs"
+import { rule } from "reylo/webpack";
+
 export default {
   // ...
   module: {
-    rules: [{ test: /\.sql$/, use: "reylo/webpack" }],
+    rules: [rule()],
   },
 };
 ```
 
-Complete example: [`examples/rspack`](https://github.com/reylosql/reylo/tree/main/examples/rspack)
+Replace `{ test: /\.sql$/, use: "reylo/webpack" }` with `rule()`, since keeping both runs the loader twice and fails the build. If your config keeps `reylo` external, migrations load from `reylo/` at run time instead, so ship that directory.
 
-</Tab>
-<Tab value="Cloudflare" id="setup-cloudflare-workers">
-
-Add Reylo's Vite plugin beside Cloudflare's:
-
-```ts title="vite.config.ts"
-import { cloudflare } from "@cloudflare/vite-plugin";
-import { defineConfig } from "vite";
-import reylo from "reylo/vite";
-
-export default defineConfig({
-  plugins: [reylo(), cloudflare()],
-});
-```
-
-Pass the D1 binding as the client, as in `getUser.run(env.DB, { id: 1 })`; you don't need `nodejs_compat`. For the type check, point [`direct_url`](/configuration#direct_url) at a [local SQLite file](/d1#local-database) your migrations create. Don't set it in `.env`, which Wrangler loads into the Worker as secrets.
-
-Complete example: [`examples/cloudflare-workers`](https://github.com/reylosql/reylo/tree/main/examples/cloudflare-workers)
+See the complete working project in [`examples/rspack`](https://github.com/reylosql/reylo/tree/main/examples/rspack).
 
 </Tab>
 <Tab value="Jest" id="setup-jest">
@@ -299,23 +289,17 @@ export default {
 };
 ```
 
+Run Jest with ES modules enabled:
+
 ```sh
 # Jest runs ES modules only behind this Node flag
 NODE_OPTIONS=--experimental-vm-modules npx jest
 ```
 
-Complete example: [`examples/jest`](https://github.com/reylosql/reylo/tree/main/examples/jest)
+See the complete working project in [`examples/jest`](https://github.com/reylosql/reylo/tree/main/examples/jest).
 
 </Tab>
 </Tabs>
-
-Every setup also has a full project to copy:
-
-<Callout title="Complete examples">
-
-Each tab links a complete, working project that you or your agents can use as a reference. Its README, under "How Reylo is wired in", names every line Reylo needs.
-
-</Callout>
 
 ### Database
 
@@ -332,24 +316,46 @@ DATABASE_URL=mysql://root@localhost:3306/app
 ```
 
 ```sh title=".env" tab="SQLite" tab-group="dialect"
-# or sqlite:; the path starts at package.json
-DATABASE_URL=file:./app.db
+# the path starts at package.json
+DATABASE_URL=sqlite:./app.db
 ```
 
-Reylo reads `.env.local` and `.env`. To read other files, list them in `.reylo.yaml`:
+```sh title=".env" tab="ClickHouse" tab-group="dialect"
+# or clickhouse+https://, the URL of the HTTP interface
+DATABASE_URL=clickhouse+http://default@localhost:8123/app
+```
+
+```sh title=".env" tab="SQL Server" tab-group="dialect"
+# or mssql://
+DATABASE_URL=sqlserver://sa:secret@localhost:1433/app?trustServerCertificate=true
+```
+
+Reylo reads `.env.local` and `.env`. To override this, list the files in `.reylo.yaml`:
 
 ```yaml title=".reylo.yaml"
 # the default is [.env.local, .env]
 env: [.env.development, .env]
 ```
 
-To override `DATABASE_URL`, set `direct_url` in `.reylo.yaml`. It reads other variables, with a fallback after `:-` as in a shell:
+To override `DATABASE_URL`, set `direct_url` in `.reylo.yaml`:
+
+```yaml title=".reylo.yaml"
+direct_url: postgres://localhost:5432/app
+```
+
+You can interpolate other environment variables:
+
+```yaml title=".reylo.yaml"
+direct_url: postgres://${DB_USER}@${DB_HOST}:5432/app
+```
+
+You can define fallbacks with `:-`, as in a shell:
 
 ```yaml title=".reylo.yaml"
 direct_url: postgres://${DB_USER:-postgres}@${DB_HOST:-localhost}:5432/app
 ```
 
-It also runs commands in `$(…)`, such as a script that makes a database for your git branch:
+You can also run a command with `$(…)`. This one makes a database for each git branch:
 
 ```yaml tab=".reylo.yaml"
 direct_url: $(./scripts/branch-db.sh)
@@ -365,9 +371,9 @@ echo "postgres://localhost:5432/$db"
 
 ### Editor [#editors]
 
-Hover over a query to see its types and the associated SQL statement.
+Hover over a query to see its types and the associated SQL statement. If a filter or join has no [serving index](/docs/cli#reylo-lint), the hover notes it without failing the type check.
 
-```sql tab="get_user.sql" dialect="all" errors
+```sql tab="get_user.sql" dialect="postgres,mysql,sqlite,sqlserver" errors
 select id, nmae, email
 from users
 where id = :id::int
@@ -384,7 +390,7 @@ const posts = await listPosts.run(db);
 for (const post of posts) console.log(post.body);
 ```
 
-```sql tab="list_posts.sql" dialect="all"
+```sql tab="list_posts.sql" dialect="postgres,mysql,sqlite,sqlserver"
 select id, title
 from posts
 order by id

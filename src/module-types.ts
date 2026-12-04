@@ -3,6 +3,7 @@
 // writes these into the module it hands TypeScript; the docs site's playground shows them as they
 // are. It imports nothing from Node, so a browser can run it beside the engine.
 import type { Analysis, Dialect, Lexed } from "./engine.ts";
+import { MYSQL_CODES } from "./error-codes-mysql.ts";
 import { DIAGNOSTIC } from "./engine-core.ts";
 import { docComment } from "./doc-comment.ts";
 import type { Codecs } from "./codecs.ts";
@@ -38,29 +39,30 @@ export type ModuleTypes = {
  */
 export function queryErrorType(dialect: Dialect, errors: Analysis["errors"]): string {
   if (!errors) return `import("reylo").QueryError<${JSON.stringify(dialect)}>`;
-  const name = { postgres: "PostgresQueryError", mysql: "MysqlQueryError", sqlite: "SqliteQueryError" }[dialect];
+  const name = { postgres: "PostgresQueryError", mysql: "MysqlQueryError", sqlite: "SqliteQueryError", clickhouse: "ClickhouseQueryError", sqlserver: "SqlserverQueryError" }[dialect];
   const names = (field: string, list: string[]) => list.map((n) => (field === "columns" ? `readonly [${n.split(", ").map((c) => JSON.stringify(c)).join(", ")}]` : JSON.stringify(n))).join(" | ");
-  const codes = Object.entries(errors).map(([code, fields]) => `  ${JSON.stringify(code)}: { ${Object.entries(fields).map(([field, list]) => `${field}: ${names(field, list)}`).join("; ")} };`);
+  // MySQL's error is keyed by its number, which the engine names by its name.
+  const key = (code: string) => (dialect === "mysql" ? String(mysqlErrno(code) ?? unknownMysqlName(code)) : JSON.stringify(code));
+  const codes = Object.entries(errors).map(([code, fields]) => `  ${key(code)}: { ${Object.entries(fields).map(([field, list]) => `${field}: ${names(field, list)}`).join("; ")} };`);
   return codes.length ? `import("reylo").${name}<{\n${codes.join("\n")}\n}>` : `import("reylo").${name}<{}>`;
+}
+
+/** A name the engine narrows a MySQL error by that MySQL's list lacks, whose narrowing would key nothing: the engine and the list disagree. */
+function unknownMysqlName(name: string): never {
+  throw new Error(`The engine narrows a MySQL error named ${name}, which src/error-codes-mysql.ts doesn't list: write the list again (scripts/error-codes.ts) from the MySQL the engine is checked against.`);
+}
+
+let mysqlNumbers: Map<string, number> | undefined;
+/** The number of the MySQL error of the name, from MySQL's own list. */
+function mysqlErrno(name: string): number | undefined {
+  mysqlNumbers ??= new Map(MYSQL_CODES.flatMap(([first, names]) => names.map((n, i) => [n, first + i] as const)));
+  return mysqlNumbers.get(name);
 }
 
 /** A parameter's TypeScript type: `unknown` when nothing in the statement types it (a CAST does), with `| null` where the statement lets the caller pass null. */
 function paramType(q: Analysis["params"][number], rendered: string): string {
   if (q.type.kind === "unknown") return "unknown";
   return q.nullable ? orNull(rendered) : rendered;
-}
-
-/**
- * The module's import from `reylo`: `Query`, and `Json` and `JsonInput` where one of `types` names
- * it. Comments, string literal types and a key of either name are left out of the search, so that the module never
- * imports a name it does not use. Strings and comments are read in one pass, from the left, so a
- * comment's delimiter inside a quoted name (`"/*"`) starts no comment, nor a quote inside a comment
- * a string.
- */
-export function reyloImport(...types: string[]): string {
-  const text = types.join("\n").replace(/"(?:[^"\\]|\\.)*"|\/\*[\s\S]*?\*\//g, (m) => (m.startsWith('"') ? '""' : ""));
-  const names = ["Json", "JsonInput", "NestedArray"].filter((name) => new RegExp(`(?<![\\w$])${name}(?![\\w$]|\\s*\\??:)`).test(text));
-  return `import type { ${names.map((name) => `${name}, `).join("")}Query } from "reylo";`;
 }
 
 /**
@@ -163,6 +165,7 @@ export function moduleTypes(sql: string, written: Analysis, dialect: Dialect, le
   // caller may leave out, a typed JSON parameter whose schema has a `default`.
   const optional = new Set(analysis.params.filter((q) => q.nullable || q.optional).map((q) => q.name));
   const paramTypes = typed.map(([name, type, comment]) => [`${ident(name)}${optional.has(name) ? "?" : ""}: ${type}`, comment] as const);
+  const standard = standardColumnsType(analysis.columns, dialect, codecs);
   return {
     diagnostics,
     params: paramTypes.length ? objectType(paramTypes) : "Record<never, never>",
@@ -171,15 +174,18 @@ export function moduleTypes(sql: string, written: Analysis, dialect: Dialect, le
     cardinality,
     names,
     queryError: queryErrorType(dialect, analysis.errors),
-    columns: standardColumnsType(analysis.columns, dialect, codecs),
+    ...(standard === undefined ? {} : { columns: standard }),
   };
 }
 
 /**
  * The type of a module's Standard Query `columns`: one entry per output column, in order, whose
  * decoder takes the column's raw value, never NULL, and gives the column's type without null.
+ * None on ClickHouse, whose query has no `columns`: a result's value has no raw form there
+ * (src/standard-query.ts).
  */
-export function standardColumnsType(columns: Analysis["columns"], dialect: Dialect, codecs: Codecs = {}): string {
+export function standardColumnsType(columns: Analysis["columns"], dialect: Dialect, codecs: Codecs = {}): string | undefined {
+  if (dialect === "clickhouse") return undefined;
   const raw = dialect === "postgres" ? "string" : "string | number | bigint | Uint8Array";
   return `readonly [${columns.map((c) => `{ readonly name: ${JSON.stringify(c.name)}; decode(value: ${raw}): ${renderType(c.type, false, dialect, codecs)} }`).join(", ")}]`;
 }

@@ -2,40 +2,96 @@ import { createContext, useContext, useRef, useState, type CSSProperties, type R
 import { createPortal } from 'react-dom';
 import data from 'virtual:home-examples';
 import { DATABASES, HOSTS } from './host-logos';
-import { StarPill } from './star-pill';
-import { FileIcon, Mark, VariadicMark } from './migrate-landing';
+import { Check, Chevron, DatabaseLogo, useDatabaseMenu } from './database-menu';
+import { Foot, Install, Nav } from './home-chrome';
+import { CompareTable } from './compare-table';
+import { HowItWorksDiagram } from './how-it-works-diagram';
+import { FileIcon, MigrateRows, Row } from './migrate-landing';
+import { DIALECT_BADGES, type DialectName } from '@/lib/dialects';
 import type { HomeExample, HomeVariant, Line } from '@/lib/home-examples';
-import { githubUrl, introUrl } from '@/lib/layout.shared';
 import './home-landing.css';
 
 /*
- * Reylo's homepage, at / (app/routes/home.tsx), in the Migrate landing's language
- * (components/migrate-landing.tsx, the `.ml` styles): a nav whose GitHub pill carries a handwritten
- * "Leave a star!"; a hero split in half, the words on the left and on the right a query and, under
- * it, the main.ts that imports it; the databases and hosts it works with; the Inference section's examples, each in the docs' inference card
- * (components/inference-card.tsx), each table's name showing its declaration on hover, named in a list
- * in the left gutter; the features; and a closing call to action. Every statement and type is the docs' own,
- * captured (lib/home-examples.ts). Nothing moves by itself, and nothing reads the scroll position.
+ * The homepage, at / (app/routes/home.tsx), for Reylo and Reylo Migrate together, in the Migrate
+ * landing's language (components/migrate-landing.tsx, the `.ml` styles): a nav whose GitHub pill
+ * carries a handwritten "Leave a star!"; a hero split in half, the words on the left and on the right
+ * a query over the main.ts that imports it; the databases and hosts both work with; then one part per
+ * tool, each opening on a centred head with wide room around it, a chip naming what the tool is over
+ * its own headline, and going on in rows whose sides alternate. Reylo's head holds the Inference
+ * section's examples, each in the docs' inference card (components/inference-card.tsx), each table's
+ * name showing its declaration on hover; its rows are its features, each beside what it does. Reylo
+ * Migrate's rows are its landing's, then its comparison. Every statement, type and error is the
+ * docs' own, captured (lib/home-examples.ts), but for the agent row's edit (see there). Nothing reads
+ * the scroll position.
  */
 
-type Dialect = 'postgres' | 'mysql' | 'sqlite';
+type Dialect = 'postgres' | 'mysql' | 'sqlite' | 'sqlserver';
 
-/** The examples the homepage shows, by the Inference section's anchors, in its order; each card no taller than the list of their names. */
-const SHOWN = ['naming', 'left-joins', 'computed-columns', 'nullable-parameters', 'unique-keys', 'aggregates', 'window-functions', 'subqueries:2', 'returning-inserts', 'unions', 'json', 'json-schema', 'oneof'];
-const EXAMPLES = SHOWN.map((id) => data.examples.find((e) => e.id === id)).filter((e): e is HomeExample => !!e);
+/** The examples the homepage shows, by the Inference section's anchors, in its order. Named parameters are left out: `:name` is Reylo's addition to SQL, not what Reylo infers. */
+const SHOWN = [
+  'left-joins',
+  'left-joins:2',
+  'computed-columns',
+  'nullable-parameters',
+  'filtering-by-a-list',
+  'unique-keys',
+  'aggregates',
+  'aggregates:2',
+  'window-functions',
+  'subqueries',
+  'returning-inserts',
+  'returning-inserts:2',
+  'returning-inserts:4',
+  'unions',
+  'json',
+  'json-schema',
+  // The longest queries last, so that clicking through in order meets the short ones first.
+  'oneof',
+  'bulk-inserts',
+  'nested-fetching',
+  'typed-json:2',
+];
+/** A tab's own name and caption where the card is a later one in its section, whose heading and lede lean on the card before it. */
+const OWN: Record<string, { title?: string; lede?: string }> = {
+  'left-joins:2': { title: 'Narrowing in where' },
+  'aggregates:2': { title: 'Rollups' },
+  'returning-inserts:2': { title: 'Upserts', lede: 'An upsert returns one row, whether it inserts the row or updates it.' },
+  'returning-inserts:4': { title: 'Old and new' },
+};
+const EXAMPLES = SHOWN.map((id) => data.examples.find((e) => e.id === id))
+  .filter((e): e is HomeExample => !!e)
+  .map((e) => ({ ...e, ...OWN[e.id] }));
 
 
-const DIALECT_NAMES: Record<Dialect, string> = { postgres: 'Postgres', mysql: 'MySQL', sqlite: 'SQLite' };
+const DIALECT_NAMES: Record<Dialect, DialectName> = { postgres: 'Postgres', mysql: 'MySQL', sqlite: 'SQLite', sqlserver: 'SQL Server' };
 
-export function HomeLanding({ stars }: { stars?: number }) {
+export function HomeLanding({ stars, agentPrompt }: { stars?: number; agentPrompt?: string }) {
   return (
     <TableHover>
-      <div className="ml rh">
+      <div className="ml rh rh-home">
         <Nav stars={stars} />
-        <Hero />
+        <Hero agentPrompt={agentPrompt} />
         <Logos />
-        <Examples />
-        <Features />
+        <Pillars />
+        <section id="reylo" className="rh-part">
+          <PartHead chip="Inference engine" title="Import SQL into TypeScript, fully typed">
+            Reylo infers type information from SQL queries, against a live database.
+          </PartHead>
+          <Examples />
+          <ReyloRows />
+        </section>
+        <section id="migrate" className="rh-part">
+          <PartHead chip="Migration engine" title="SQL-first schema and migrations">
+            Model your schema in <code>schema.sql</code>. Generate migrations, or write your own. Works on Postgres, MySQL, SQLite, and SQL Server (preview).
+          </PartHead>
+          <MigrateRows hosts={false} />
+          <section className="ml-table">
+            <h2>Compared with other migration tools</h2>
+            <p>Hover a cross to see why.</p>
+            <CompareTable set="migrate" />
+          </section>
+        </section>
+        <span className="rh-blade" aria-hidden="true" />
         <End />
         <Foot />
       </div>
@@ -45,104 +101,7 @@ export function HomeLanding({ stars }: { stars?: number }) {
 
 /* ── The nav ─────────────────────────────────────────────────────────────── */
 
-function Nav({ stars }: { stars?: number }) {
-  return (
-    <nav className="ml-nav rh-nav">
-      <a className="ml-brand" href="/">
-        <Mark />
-        Reylo
-      </a>
-      <div className="ml-links rh-links">
-        <a href={introUrl}>Docs</a>
-        <a href="/play">Playground</a>
-        <a href="/migrate">Migrate</a>
-        <span className="rh-star-wrap">
-          <StarPill stars={stars} />
-          <StarNote />
-        </span>
-      </div>
-    </nav>
-  );
-}
-
-/**
- * "Leave a star!" in a hand, under the pill, and an arrow drawn from the end of it, sweeping right and
- * then up into the middle of the pill's underside; on a wide window, mirrored onto the pill's right. Drawn from the pill's own box (`.rh-star-note`), so
- * it lands on the pill at every width; the nav scrolls away with the page, and the note with it.
- */
-function StarNote() {
-  return (
-    <>
-      <svg className="rh-star-note rh-star-note-left" viewBox="0 0 170 84" fill="none" aria-hidden="true">
-        <text x="62" y="62" textAnchor="end" transform="rotate(-4 62 62)">
-          Leave a star!
-        </text>
-        <path d="M 72 57 C 110 63, 144 36, 150 3" />
-        <path d="M 142 15 L 150 3 L 158 14" />
-      </svg>
-      <svg className="rh-star-note rh-star-note-right" viewBox="0 0 170 84" fill="none" aria-hidden="true">
-        <text x="66" y="62" transform="rotate(-4 66 62)">
-          Leave a star!
-        </text>
-        <path d="M 58 57 C 34 60, 20 36, 20 3" />
-        <path d="M 12 14 L 20 3 L 28 15" />
-      </svg>
-    </>
-  );
-}
-
 /* ── The install ────────────────────────────────────────────────────────── */
-
-const INSTALL = 'npm add reylo';
-
-function CopyIcon({ done }: { done: boolean }) {
-  return done ? (
-    <svg viewBox="0 0 16 16" aria-hidden="true">
-      <path d="M3 8.5l3.2 3.2L13 4.8" />
-    </svg>
-  ) : (
-    <svg viewBox="0 0 16 16" aria-hidden="true">
-      <rect x="5.25" y="5.25" width="8.5" height="8.5" rx="1.75" />
-      <path d="M10.75 5.25v-1.5a1.5 1.5 0 0 0-1.5-1.5h-5.5a1.5 1.5 0 0 0-1.5 1.5v5.5a1.5 1.5 0 0 0 1.5 1.5h1.5" />
-    </svg>
-  );
-}
-
-/** The install command, with "Read the docs", which opens the docs at their top: side by side where the width allows. `centered` centres the two. */
-function Install({ centered }: { centered?: boolean }) {
-  const [copied, setCopied] = useState(false);
-  const command = INSTALL;
-  return (
-    <div className={`ml-install rh-install${centered ? ' ml-centered' : ''}`}>
-      <div className="ml-big">
-        <div className="ml-box">
-          <div className="ml-cmd">
-            <span className="ml-dollar">$</span>
-            <span>{command}</span>
-            <button
-              type="button"
-              className="ml-copybtn"
-              aria-label="Copy the command"
-              onClick={() => {
-                void navigator.clipboard.writeText(command);
-                setCopied(true);
-                setTimeout(() => setCopied(false), 1400);
-              }}
-            >
-              <CopyIcon done={copied} />
-            </button>
-          </div>
-        </div>
-        <a className="ml-docs ml-docs-primary" href={introUrl}>
-          Read the docs
-          <svg viewBox="0 0 16 16" aria-hidden="true">
-            <path d="M2.5 8h11M9 3.5 13.5 8 9 12.5" />
-          </svg>
-        </a>
-      </div>
-    </div>
-  );
-}
 
 /* ── Code ───────────────────────────────────────────────────────────────── */
 
@@ -234,20 +193,13 @@ function TableHover({ children }: { children: ReactNode }) {
  * right of its label's line where the example has more than one database, then Params and Returns in
  * a band under it.
  */
-function Card({ variant, dialects, dialect, onDialect }: { variant: HomeVariant; dialects: Dialect[]; dialect: Dialect; onDialect: (d: Dialect) => void }) {
+function Card({ variant, dialects, dialect, onDialect, tabs }: { variant: HomeVariant; dialects: Dialect[]; dialect: Dialect; onDialect: (d: Dialect) => void; tabs?: ReactNode }) {
   return (
     <div className="rh-card">
+      {tabs}
       <div className="rh-card-row">
         <div className="rh-card-label">Query</div>
-        {dialects.length > 1 && (
-          <div className="rh-switch" role="tablist" aria-label="Database">
-            {dialects.map((d) => (
-              <button key={d} type="button" role="tab" aria-selected={d === dialect} data-state={d === dialect ? 'active' : undefined} onClick={() => onDialect(d)}>
-                {DIALECT_NAMES[d]}
-              </button>
-            ))}
-          </div>
-        )}
+        {dialects.length > 1 && <Switch dialects={dialects} dialect={dialect} onDialect={onDialect} />}
         <pre className="rh-code">
           <Code lines={variant.sql} tables={variant.tables} />
         </pre>
@@ -270,41 +222,76 @@ function Card({ variant, dialects, dialect, onDialect }: { variant: HomeVariant;
   );
 }
 
+/** The docs' database switch (components/database-menu.tsx), over the card's own choice of dialect. */
+function Switch({ dialects, dialect, onDialect }: { dialects: Dialect[]; dialect: Dialect; onDialect: (d: Dialect) => void }) {
+  const { open, shut, trigger, menu } = useDatabaseMenu();
+  return (
+    <div className="reylo-db-switch rh-switch" data-open={open ? '' : undefined}>
+      <span className="reylo-db-value">
+        <DatabaseLogo name={DIALECT_NAMES[dialect]} />
+        {DIALECT_NAMES[dialect]}
+      </span>
+      <Chevron />
+      <button type="button" className="reylo-db-hit" aria-label={`Database: ${DIALECT_NAMES[dialect]}`} {...trigger} />
+      {menu(
+        <div role="listbox" aria-label="Database" className="reylo-db-list">
+          {dialects.map((d) => (
+            <button
+              key={d}
+              type="button"
+              role="option"
+              aria-selected={d === dialect}
+              data-state={d === dialect ? 'active' : undefined}
+              onClick={(e) => {
+                onDialect(d);
+                shut(e);
+              }}
+            >
+              <DatabaseLogo name={DIALECT_NAMES[d]} />
+              <span>{DIALECT_NAMES[d]}</span>
+              {DIALECT_BADGES[DIALECT_NAMES[d]] ? <span className="reylo-db-badge">{DIALECT_BADGES[DIALECT_NAMES[d]]}</span> : null}
+              <Check />
+            </button>
+          ))}
+        </div>,
+      )}
+    </div>
+  );
+}
+
 /* ── The examples ───────────────────────────────────────────────────────── */
 
+/** A line of prose with its inline code, as the docs write it in backticks. */
+function Prose({ text }: { text: string }) {
+  return text.split(/(`[^`]+`)/).map((part, i) => (part.startsWith('`') ? <code key={i}>{part.slice(1, -1)}</code> : part));
+}
+
 /**
- * The Inference section's examples, one inference card at a time, centred between the names in the
- * left gutter and a right gutter as wide. The reader picks one; none turns by itself.
+ * The Inference section's examples, under Reylo's part's head, in one inference card: their names as tabs across its top, the
+ * rows balanced so no name sits alone on one, and the picked example's lede as a caption under it.
+ * The card is as tall as its example needs. The reader picks one; none turns by itself.
  */
 function Examples() {
   const [at, setAt] = useState(0);
   const [dialect, setDialect] = useState<Dialect>('postgres');
-  const shownDialect = (e: HomeExample): Dialect => (e.variants[dialect] ? dialect : (Object.keys(e.variants)[0] as Dialect));
+  const example = EXAMPLES[at]!;
+  const shown: Dialect = example.variants[dialect] ? dialect : (Object.keys(example.variants)[0] as Dialect);
+  const tabs = (
+    <div className="rh-tabs" role="tablist" aria-label="Examples">
+      {EXAMPLES.map((e, i) => (
+        <button key={e.id} type="button" role="tab" aria-selected={i === at} className={i === at ? 'on' : undefined} onClick={() => setAt(i)}>
+          {e.title}
+        </button>
+      ))}
+    </div>
+  );
   return (
     <section className="rh-examples">
-      <header className="rh-section-head">
-        <h2>What Reylo infers</h2>
-        <p>Parameters, columns, nullability, cardinality and nested JSON shapes, from your database's own analysis of each query.</p>
-      </header>
       <div className="rh-ex">
-        <div className="rh-ex-list" role="tablist" aria-label="Examples">
-          {EXAMPLES.map((e, i) => (
-            <button key={e.id} type="button" role="tab" aria-selected={i === at} className={i === at ? 'on' : undefined} onClick={() => setAt(i)}>
-              {e.title}
-            </button>
-          ))}
-        </div>
-        <div className="rh-ex-cards">
-          {EXAMPLES.map((e, i) => {
-            const d = shownDialect(e);
-            const variant = e.variants[d]!;
-            return (
-              <div key={e.id} className="rh-ex-card" data-on={i === at || undefined}>
-                <Card variant={variant} dialects={Object.keys(e.variants) as Dialect[]} dialect={d} onDialect={setDialect} />
-              </div>
-            );
-          })}
-        </div>
+        <Card variant={example.variants[shown]!} dialects={Object.keys(example.variants) as Dialect[]} dialect={shown} onDialect={setDialect} tabs={tabs} />
+        <p className="rh-ex-caption">
+          <Prose text={example.lede} />
+        </p>
       </div>
     </section>
   );
@@ -312,20 +299,37 @@ function Examples() {
 
 /* ── The hero ───────────────────────────────────────────────────────────── */
 
+/** The blog post (content/blog) the pill above the headline links: the latest launch, which a patch release never replaces. */
+const NEWS = { href: '/blog/reylo-0-10-0', title: 'Reylo v0.10 — ClickHouse, Turso, DSQL, and Postgres 19' };
+
+/** Above the headline, a pill to the latest launch's post: a "New" badge, its title, which a narrow window ellipsizes, and an arrow. */
+function NewsPill() {
+  return (
+    <a className="rh-news" href={NEWS.href}>
+      <span className="rh-news-badge">New</span>
+      <span className="rh-news-title">{NEWS.title}</span>
+      <span className="rh-news-arrow" aria-hidden="true">
+        →
+      </span>
+    </a>
+  );
+}
+
 /**
- * The words on the left; on the right the intro's statement, and under it, indented, the main.ts that
- * imports it, with the type of `author` in a hover, as the Migrate landing lays its editor over its
- * terminal.
+ * The words on the left; on the right the intro's statement and, under it, indented, the main.ts
+ * that imports it, with the type of `author` in a hover, as the Migrate landing lays its editor over
+ * its terminal.
  */
-function Hero() {
+function Hero({ agentPrompt }: { agentPrompt?: string }) {
   return (
     <header className="ml-hero rh-hero-split">
       <div className="ml-hero-words">
-        <h1 className="ml-h1 rh-h1">
-          <span>Import SQL</span> <span>into TypeScript,</span> <em>fully typed</em>
+        <NewsPill />
+        <h1 className="ml-h1 rh-h1 rh-h1-both">
+          <span>Type-safe SQL tooling</span> <em>for the modern era</em>
         </h1>
-        <p className="ml-lede">Reylo infers type information from SQL queries, against a live database.</p>
-        <Install />
+        <p className="ml-lede">Typed queries, schema modeling and migrations, all in plain SQL.</p>
+        <Install agentPrompt={agentPrompt} />
       </div>
       <div className="ml-hero-visual rh-import">
         <div className="ml-pair">
@@ -358,87 +362,314 @@ function Hero() {
   );
 }
 
-/* ── Features, the call to action and the foot ──────────────────────────── */
-
-const FEATURES: { title: string; body: ReactNode; icon: ReactNode }[] = [
-  {
-    title: 'The full power of SQL',
-    body: (
-      <>
-        Any syntax, function or operator your database supports, from window functions to JSON aggregation and <code>returning</code> clauses.
-      </>
-    ),
-    icon: <path d="M4 7h16M4 12h10M4 17h13" />,
-  },
-  {
-    title: 'No hand-written types',
-    body: "Parameters, columns, nullability and cardinality come from the database's own analysis of each query.",
-    icon: <path d="M8 4H6a2 2 0 0 0-2 2v4l-2 2 2 2v4a2 2 0 0 0 2 2h2M16 4h2a2 2 0 0 1 2 2v4l2 2-2 2v4a2 2 0 0 1-2 2h-2" />,
-  },
-  {
-    title: 'Checked against your database',
-    body: (
-      <>
-        A misspelled column is a type error at its line and column, and so is a wrong argument to <code>.run()</code>.
-      </>
-    ),
-    icon: <path d="M5 12.5l4.5 4.5L19 7.5" />,
-  },
-  {
-    title: 'Agent-friendly',
-    body: 'A query and its types are one file. An agent edits the SQL, and the types follow, with nothing else to update.',
-    icon: (
-      <>
-        <rect x="4" y="7" width="16" height="12" rx="3" />
-        <path d="M12 3v4M9 12h.01M15 12h.01M9.5 15.5h5" />
-      </>
-    ),
-  },
-  {
-    title: 'Postgres, MySQL and SQLite',
-    body: 'Each in its own dialect, on Neon, Supabase, PlanetScale, Cloudflare D1, Turso and more.',
-    icon: (
-      <>
-        <ellipse cx="12" cy="6" rx="7" ry="2.75" />
-        <path d="M5 6v12c0 1.5 3.1 2.75 7 2.75s7-1.25 7-2.75V6M5 12c0 1.5 3.1 2.75 7 2.75s7-1.25 7-2.75" />
-      </>
-    ),
-  },
-  {
-    title: 'Your own driver',
-    body: (
-      <>
-        Runs on <code>pg</code>, postgres.js, Bun.sql, Neon, <code>mysql2</code>, <code>mariadb</code>, PlanetScale, <code>better-sqlite3</code>, <code>node:sqlite</code>, libSQL, Cloudflare D1 and more, or through Drizzle and Knex.
-      </>
-    ),
-    icon: <path d="M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0V8ZM12 17v4" />,
-  },
-];
-
-/** The databases and hosts in two rows, as even as their count allows, each centred. */
-const LOGOS = [...DATABASES, ...HOSTS];
-const LOGO_ROWS = [LOGOS.slice(0, Math.ceil(LOGOS.length / 2)), LOGOS.slice(Math.ceil(LOGOS.length / 2))];
-
-function Features() {
+/**
+ * Two half-width pillar cards directly under the hero so visitors see both parts of the toolkit
+ * immediately: Reylo (scrolls down to `#reylo`) and Reylo Migrate (opens `/migrate`).
+ */
+function Pillars() {
   return (
-    <section className="rh-features">
-      <header className="rh-section-head">
-        <h2>Why Reylo</h2>
-      </header>
-      <div className="rh-grid">
-        {FEATURES.map((f) => (
-          <div key={f.title} className="rh-feature">
-            <svg viewBox="0 0 24 24" aria-hidden="true">
-              {f.icon}
-            </svg>
-            <h3>{f.title}</h3>
-            <p>{f.body}</p>
-          </div>
-        ))}
-      </div>
+    <section className="rh-pillars" aria-label="Reylo tools">
+      <a className="rh-pillar" href="#reylo">
+        <span className="rh-pillar-chip">Inference engine</span>
+        <h2 className="rh-pillar-title">Reylo</h2>
+        <p className="rh-pillar-body">
+          Import <code>.sql</code> files into TypeScript with types inferred from your live database. Postgres, MySQL, SQLite, ClickHouse (preview), and SQL Server (preview).
+        </p>
+        <pre className="rh-pillar-code" aria-hidden="true">
+          <span className="rh-pillar-line">
+            <span className="rh-pk-kw">import</span> getAuthor <span className="rh-pk-kw">from</span> <span className="rh-pk-str">&quot;./get_author.sql&quot;</span>;
+          </span>
+          <span className="rh-pillar-line">
+            <span className="rh-pk-kw">const</span> author = <span className="rh-pk-kw">await</span> getAuthor.<span className="rh-pk-fn">run</span>(db, {'{'} id: 1 {'}'});
+          </span>
+          <span className="rh-pillar-line rh-pk-mu">
+            {'// ^? { id: number; name: string; post_count: number } | null'}
+          </span>
+        </pre>
+        <span className="rh-pillar-cta">
+          Explore query typing
+          <svg className="rh-pillar-arrow rh-pillar-arrow-down" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M8 2.5v11M3.5 9 8 13.5 12.5 9" />
+          </svg>
+        </span>
+      </a>
+
+      <a className="rh-pillar" href="/migrate">
+        <span className="rh-pillar-chip">Migration engine</span>
+        <h2 className="rh-pillar-title">Reylo Migrate</h2>
+        <p className="rh-pillar-body">
+          Model your schema in <code>schema.sql</code> and generate editable SQL migrations checked on shadow databases. Postgres, MySQL, SQLite, and SQL Server (preview).
+        </p>
+        <pre className="rh-pillar-code" aria-hidden="true">
+          <span className="rh-pillar-line">
+            <span className="rh-pk-mu">$</span> reylo migrate new add_bio
+          </span>
+          <span className="rh-pillar-line">
+            <span className="rh-pk-ok">✓</span> Wrote reylo/migrations/20261104_add_bio.sql
+          </span>
+          <span className="rh-pillar-line">
+            <span className="rh-pk-ok">✓</span> Applied 1 migration · reylo.lock updated
+          </span>
+        </pre>
+        <span className="rh-pillar-cta">
+          Explore Reylo Migrate
+          <svg className="rh-pillar-arrow" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M2.5 8h11M9 3.5 13.5 8 9 12.5" />
+          </svg>
+        </span>
+      </a>
     </section>
   );
 }
+
+/**
+ * The head of a tool's part of the page, centred, with room above and below it to mark a new part:
+ * a chip naming what the tool is, its headline and a sentence.
+ */
+function PartHead({ chip, title, children }: { chip: string; title: string; children: ReactNode }) {
+  return (
+    <header className="rh-part-head">
+      <div className="rh-section-head">
+        <span className="rh-chip">{chip}</span>
+        <h2>{title}</h2>
+        <p>{children}</p>
+      </div>
+    </header>
+  );
+}
+
+/* ── Reylo's rows ───────────────────────────────────────────────────────── */
+
+/** One run of tokens, as `Code` draws a line, without the line's break. */
+function Tokens({ line }: { line: Line }) {
+  return line.map(([text, light, dark], j) => (
+    <span key={j} className="rh-tok" style={{ '--l': light, '--d': dark } as CSSProperties}>
+      {text}
+    </span>
+  ));
+}
+
+/** Reylo's features, each a row beside what it does, the sides alternating as Reylo Migrate's do. */
+function ReyloRows() {
+  const rows: { title: string; visual: ReactNode; body: ReactNode }[] = [
+    {
+      title: 'SQL-first',
+      visual: <SqlFirst />,
+      body: <p>No lossy DSL and no CRUD-limited ORM. Reylo gives you (and your agents) back the freedom to write complex queries without sacrificing DRY.</p>,
+    },
+    {
+      title: 'No hand-written types',
+      visual: <HowItWorksDiagram stacked />,
+      body: (
+        <p>
+          Parameters (including <a href="/docs/typescript#nullable-parameters">nullable and optional parameters</a>), columns, nullability and cardinality come from the database's own analysis of each query.
+        </p>
+      ),
+    },
+    {
+      title: 'Checked against your database',
+      visual: <ErrorWindow />,
+      body: (
+        <p>
+          A misspelled column is a type error at its line and column, and so is a wrong argument to <code>.run()</code>.
+        </p>
+      ),
+    },
+    {
+      title: 'Agent-friendly',
+      visual: <AgentEdit />,
+      body: <p>A query and its types are one file. An agent edits the SQL, and the types follow, with nothing else to update.</p>,
+    },
+    {
+      title: 'Postgres, MySQL, SQLite, and more',
+      visual: <Dialects />,
+      body: <p>Each in its own dialect, plus ClickHouse and SQL Server in preview, on Neon, Supabase, PlanetScale, Cloudflare D1, Turso, and more.</p>,
+    },
+    {
+      title: 'Your own driver',
+      visual: <Drivers />,
+      body: (
+        <p>
+          Runs on <code>pg</code>, postgres.js, Bun.sql, Neon, <code>mysql2</code>, <code>mariadb</code>, PlanetScale, <code>better-sqlite3</code>, <code>node:sqlite</code>, libSQL, Cloudflare D1, <code>@clickhouse/client</code>, <code>mssql</code>, and more, or through Drizzle and Knex.
+        </p>
+      ),
+    },
+  ];
+  return rows.map((r, i) => (
+    <Row key={r.title} n={i + 1} title={r.title} visual={r.visual} flip={i % 2 === 1}>
+      {r.body}
+    </Row>
+  ));
+}
+
+/** The Subqueries section's first query, a column computed from related rows, over the type it returns. */
+function SqlFirst() {
+  const variant = EXAMPLES.find((e) => e.id === 'subqueries')?.variants.postgres;
+  if (!variant) return null;
+  return (
+    <div className="ml-pair rh-import rh-sqlfirst" aria-hidden="true">
+      <div className="ml-win ml-editor">
+        <div className="ml-bar">
+          <FileIcon />
+          {variant.file}
+        </div>
+        <pre className="rh-code">
+          <Code lines={variant.sql} tables={variant.tables} />
+        </pre>
+      </div>
+      <div className="ml-win ml-under rh-returns">
+        <div className="ml-bar">Returns</div>
+        <pre className="rh-code">
+          <Code lines={variant.returns} />
+        </pre>
+      </div>
+    </div>
+  );
+}
+
+/** The editor section's misspelled statement, the misspelling underlined, and the error an editor shows under it. */
+function ErrorWindow() {
+  const { file, sql, line, start, end, message, source } = data.error;
+  return (
+    <div className="ml-win rh-error" aria-hidden="true">
+      <div className="ml-bar">
+        <FileIcon />
+        {file}
+      </div>
+      <pre className="rh-code">
+        {sql.map((tokens, i) => {
+          if (i !== line) {
+            return (
+              <span key={i} className="rh-line">
+                <Tokens line={tokens} />
+                {'\n'}
+              </span>
+            );
+          }
+          // The line split at the error's columns (1-based, the end exclusive), the middle underlined.
+          const text = tokens.map((t) => t[0]).join('');
+          const cut = (from: number, to: number) => {
+            const out: Line = [];
+            let at = 0;
+            for (const t of tokens) {
+              const s = Math.max(from, at);
+              const e = Math.min(to, at + t[0].length);
+              if (s < e) out.push([t[0].slice(s - at, e - at), t[1], t[2]]);
+              at += t[0].length;
+            }
+            return out;
+          };
+          return (
+            <span key={i} className="rh-line">
+              <Tokens line={cut(0, start - 1)} />
+              <span className="rh-squiggle">
+                <Tokens line={cut(start - 1, end - 1)} />
+              </span>
+              <Tokens line={cut(end - 1, text.length)} />
+              {'\n'}
+            </span>
+          );
+        })}
+      </pre>
+      <div className="rh-diag" style={{ '--rh-at': line, '--rh-col': start - 1 } as CSSProperties}>
+        <span>{message}</span> <span className="rh-diag-src">{source}</span>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * An agent's edit: `u.email` added to get_author.sql's select list, and under it the main.ts that
+ * imports it, the type of `author` now holding `email`. The type is the intro's captured one with
+ * `email` written in from the schema's note on its column (lib/home-examples.ts).
+ */
+function AgentEdit() {
+  const { before, after, rest, type, added } = data.edit;
+  return (
+    <div className="ml-pair rh-import rh-agent">
+      <div className="ml-win ml-editor">
+        <div className="ml-bar">
+          <FileIcon />
+          get_author.sql
+        </div>
+        <pre className="ml-code">
+          <span className="ml-l ml-del" data-g="-">
+            <Tokens line={before} />
+          </span>
+          <span className="ml-l ml-add" data-g="+">
+            <Tokens line={after} />
+          </span>
+          {rest.map((l, i) => (
+            <span key={i} className="ml-l" data-g=" ">
+              <Tokens line={l} />
+            </span>
+          ))}
+        </pre>
+      </div>
+      <div className="ml-win ml-under rh-import-ts" aria-hidden="true">
+        <div className="ml-bar">
+          <FileIcon />
+          main.ts
+        </div>
+        <pre className="rh-code">
+          <Code lines={data.intro.ts} />
+        </pre>
+        <div className="rh-hover">
+          <pre className="rh-code">
+            {type.map((l, i) => (
+              <span key={i} className={i === added ? 'rh-tline rh-added' : 'rh-tline'}>
+                <Tokens line={l} />
+              </span>
+            ))}
+          </pre>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** One example across dialects, behind the docs' database switch: JSON aggregation, which each writes its own way. */
+function Dialects() {
+  const example = EXAMPLES.find((e) => e.id === 'json' && Object.keys(e.variants).length >= 3) ?? EXAMPLES.find((e) => Object.keys(e.variants).length >= 3)!;
+  const [dialect, setDialect] = useState<Dialect>('postgres');
+  return <Card variant={example.variants[dialect]!} dialects={Object.keys(example.variants) as Dialect[]} dialect={dialect} onDialect={setDialect} />;
+}
+
+/** The Usage section's main.ts for each driver, as tabs over an editor; none turns by itself. */
+function Drivers() {
+  const [at, setAt] = useState(0);
+  return (
+    <div className="ml-win ml-kinds rh-drivers">
+      <div className="ml-bar">
+        <FileIcon />
+        main.ts
+      </div>
+      <div className="ml-tabs" role="tablist">
+        {data.drivers.map((d, i) => (
+          <button key={`${d.name}:${d.dialect}`} type="button" role="tab" aria-selected={i === at} className={i === at ? 'on' : undefined} onClick={() => setAt(i)}>
+            {d.name}
+          </button>
+        ))}
+      </div>
+      <div className="ml-stack">
+        {data.drivers.map((d, i) => (
+          <pre key={`${d.name}:${d.dialect}`} className="ml-sql rh-code" data-on={i === at || undefined}>
+            <Code lines={d.ts} />
+          </pre>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/* ── The parts between sections, the call to action and the foot ────────── */
+
+/** The databases and hosts in two even desktop rows (6 + 5); on phones, CSS collapses them into a 3-up database row over a 2×4 host grid. */
+const LOGOS = [
+  ...DATABASES.map((logo) => ({ logo, kind: 'db' as const })),
+  ...HOSTS.map((logo) => ({ logo, kind: 'host' as const })),
+];
+const LOGO_ROWS = [LOGOS.slice(0, Math.ceil(LOGOS.length / 2)), LOGOS.slice(Math.ceil(LOGOS.length / 2))];
 
 /** Under the hero, the databases and hosts Reylo works with, under a small title that says so. */
 function Logos() {
@@ -447,20 +678,22 @@ function Logos() {
       <h2 id="rh-works-with" className="rh-logos-title">
         Works with
       </h2>
-      {LOGO_ROWS.map((row, i) => (
-        <div key={i} className="rh-logos-row">
-          {row.map((t) => (
-            <span key={t.name} title={t.name}>
-              <svg viewBox={t.viewBox} fill="currentColor" aria-hidden="true">
-                {t.paths.map((d) => (
-                  <path key={d} d={d} />
-                ))}
-              </svg>
-              {t.name.replace(/ and Aurora$/, '')}
-            </span>
-          ))}
-        </div>
-      ))}
+      <div className="rh-logos-rows">
+        {LOGO_ROWS.map((row, i) => (
+          <div key={i} className="rh-logos-row">
+            {row.map(({ logo: t, kind }) => (
+              <span key={t.name} className={kind === 'db' ? 'rh-logo-db' : 'rh-logo-host'} title={t.name}>
+                <svg viewBox={t.viewBox} fill="currentColor" aria-hidden="true">
+                  {t.paths.map((d) => (
+                    <path key={d} d={d} />
+                  ))}
+                </svg>
+                {t.name.replace(/ and Aurora$/, '')}
+              </span>
+            ))}
+          </div>
+        ))}
+      </div>
     </section>
   );
 }
@@ -474,21 +707,3 @@ function End() {
   );
 }
 
-function Foot() {
-  return (
-    <footer className="ml-foot">
-      <a className="ml-variadic" href="https://variadic.sh">
-        <VariadicMark />A Variadic project
-      </a>
-      <div className="ml-foot-links">
-        <a href={introUrl}>Docs</a>
-        <a href="/inference">Inference</a>
-        <a href="/play">Playground</a>
-        <a href="/migrate">Migrate</a>
-        <a href={githubUrl}>GitHub</a>
-        <a href="https://www.npmjs.com/package/reylo">npm</a>
-      </div>
-      <span className="ml-license">Released under the MIT License.</span>
-    </footer>
-  );
-}

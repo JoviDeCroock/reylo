@@ -12,15 +12,15 @@ import { pathToFileURL } from "node:url";
 import { Decimal } from "decimal.js";
 import { BigNumber } from "bignumber.js";
 import { Big } from "big.js";
-import { DRIVERS, INDEX, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT, transform } from "./helpers.ts";
+import { DRIVERS, INDEX, MODULE, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT, transform } from "./helpers.ts";
 import { array, field, lite, my, pg, record } from "./descriptors.ts";
 import { decodeCodec, decodeCodecs, decodePlan, encodeCodec, encodePlan, leafCodec, planLibraries, planOf, type Codecs, type DecimalClass } from "../src/codecs.ts";
 import { execute, executeSync, type QueryModule } from "./run.ts";
 import { postgresJsSql } from "./stand-ins.ts";
-import { defineQuery } from "../src/index.ts";
+import { codecRuntime, definePostgresQuery, defineQuery } from "../src/index.ts";
+import { readTimestamptz } from "../src/values.ts";
 import { moduleTypes, standardColumnsType } from "../src/module-types.ts";
 import { renderParamType, renderType } from "../src/render.ts";
-import { querySchemas, typeSchema } from "../src/schema.ts";
 import { DecodeError, ParameterError } from "../src/values.ts";
 import type { EngineType } from "../src/engine-type.ts";
 
@@ -53,9 +53,10 @@ test("each family reaches the values that hold its kind, on every database, and 
   // which runs past 24 hours and below zero; its BOOLEAN is a tinyint(1); its SET is a Set.
   const onMy = (t: EngineType) => leafCodec(t, "mysql", every);
   assert.deepEqual(["bigint", "decimal", "datetime", "timestamp", "date", "blob", "time", "set", "tinyint(1)", "int"].map((n) => onMy(my(n))), [undefined, "decimal:number", "datetime", "datetime", "date", "bytes:string", "duration", "set:array", undefined, undefined]);
-  // SQLite has no date type: a column's declaration says what its text is.
+  // SQLite has no date type, and enforces no declaration that names one: a column declared
+  // DATETIME may hold Unix time, so it takes no date's codec.
   const onLite = (t: EngineType) => leafCodec(t, "sqlite", every);
-  assert.deepEqual(["DATE", "datetime", "TIMESTAMP", "TIME", "DATETIME(6)"].map((n) => onLite(declared(n))), ["date", "datetime", "datetime", "time", "datetime"]);
+  assert.deepEqual(["DATE", "datetime", "TIMESTAMP", "TIME", "DATETIME(6)"].map((n) => onLite(declared(n))), [undefined, undefined, undefined, undefined, undefined]);
   assert.deepEqual([onLite(lite("numeric")), onLite(lite("bool")), onLite(lite("int8")), onLite(lite("blob")), onLite(lite("integer"))], [undefined, undefined, undefined, "bytes:string", undefined]);
   // A family left out, or set to its default, gives no codec.
   assert.equal(leafCodec(pg("bytea"), "postgres", {}), undefined);
@@ -87,7 +88,7 @@ test("a codec position is declared its codec's type, through every part Reylo de
   assert.equal(renderType(array(pg("numeric"), false), false, "postgres", every), "number[]");
   // A SET's array is of its members' type.
   assert.equal(renderType(my("set"), false, "mysql", every), "string[]");
-  assert.equal(renderType({ ...my("set"), element: { type: { kind: "enum", type: { kind: "text" }, values: ["a", "b"] } } } as EngineType, false, "mysql", every), '("a" | "b")[]');
+  assert.equal(renderType({ ...my("set"), element: { type: { kind: "enum", type: { kind: "text" }, values: [{ value: "a" }, { value: "b" }] } } } as EngineType, false, "mysql", every), '("a" | "b")[]');
   // Inside JSON the database writes the value, which keeps JSON's type.
   assert.equal(renderType({ kind: "json", content: { type: pg("timestamptz") } }, false, "postgres", every), "string");
   assert.equal(renderParamType(my("set"), "mysql", false, undefined, every), "string[]");
@@ -114,10 +115,6 @@ test("a codec position is declared its codec's type, through every part Reylo de
   assert.match(types.params, /since: Temporal\.Instant/);
   const plain = moduleTypes("select …", analysis, "postgres", { params: ["since"], placeholders: [] }, true);
   assert.match(plain.row, /id: bigint;[\s\S]*price: string;[\s\S]*at: string/);
-  // The JSON Schema names the JSON form the codec's value writes.
-  const schemas = querySchemas(analysis, "postgres", every);
-  const row = (schemas.output as any).items.properties;
-  assert.deepEqual([row.id, row.price, row.total, row.took], [{ type: "integer", format: "int64" }, { type: "number" }, { type: ["number", "null"] }, { type: "string", description: "an ISO 8601 duration with its sign in front (P1Y2M3DT4H5M6.789S, -P1D)" }]);
 });
 
 test("a codec gives each value its type exactly, or refuses it naming the column and the value", () => {
@@ -145,7 +142,7 @@ test("a codec gives each value its type exactly, or refuses it naming the column
   assert.equal(String(decodeCodec("duration", "-12:00:00.500000", "took")), "-PT12H0.5S");
   assert.equal(decodeCodec("date", ["2026-10-20", null], "days")!.toString(), "2026-10-20,");
   // What no Temporal value is: Postgres's infinities, 24:00:00 and an interval whose parts differ
-  // in sign, MySQL's zero date, a SQLite date column holding a number.
+  // in sign, MySQL's zero date, a number.
   const refused = (codec: Parameters<typeof decodeCodec>[0], v: unknown, shown: string, cls: string) =>
     assert.throws(() => decodeCodec(codec, v, "c"), (e: Error) => e instanceof DecodeError && e.message.startsWith(`Column "c" holds ${shown}, which no Temporal.${cls} holds`), shown);
   refused("instant", "infinity", `"infinity"`, "Instant");
@@ -155,7 +152,7 @@ test("a codec gives each value its type exactly, or refuses it naming the column
   refused("duration", "P1M-1D", `"P1M-1D"`, "Duration");
   refused("date", 1729425600, "1729425600", "PlainDate");
   // Temporal's own parsers take more than each codec's text and change it without an error (a leap
-  // second as :59, an offset dropped, a date and time as its date), which a SQLite column can hold.
+  // second as :59, an offset dropped, a date and time as its date).
   for (const [codec, v, cls] of [["time", "23:59:60", "PlainTime"], ["time", "08:00:00+02:00", "PlainTime"], ["datetime", "2016-12-31T23:59:60", "PlainDateTime"], ["datetime", "2016-12-31", "PlainDateTime"], ["datetime", "2016-12-31T10:00[Europe/Paris]", "PlainDateTime"], ["date", "2016-12-31T10:00", "PlainDate"], ["date", "20161231", "PlainDate"], ["instant", "2016-12-31T23:59:60Z", "Instant"]] as const) refused(codec, v, JSON.stringify(v), cls);
   assert.equal(String(decodeCodec("datetime", "2016-12-31 10:00", "c")), "2016-12-31T10:00:00");
   assert.equal(String(decodeCodec("instant", "12345-01-01T00:00:00Z", "c")), "+012345-01-01T00:00:00Z");
@@ -195,9 +192,13 @@ test("a codec parameter takes its codec's type alone, bound as the text or bytes
   // A SET's array binds as the Set the run time writes as MySQL's text.
   assert.deepEqual(encodeCodec("set:array", ["a", "c"], "tags", "mysql"), new Set(["a", "c"]));
   assert.equal(encodeCodec("decimal:number", 19.5, "price", "postgres"), "19.5");
+  // A Postgres numeric holds NaN and the infinities; a MySQL DECIMAL none, and MySQL reads the text NaN as 0.
+  assert.equal(encodeCodec("decimal:number", NaN, "price", "postgres"), "NaN");
+  for (const v of [NaN, Infinity, -Infinity]) assert.throws(() => encodeCodec("decimal:number", v, "price", "mysql"), new RegExp(`^TypeError: Parameter "price" is ${v}, which MySQL holds no value for\\.$`));
   assert.equal(encodeCodec("instant", Temporal.Instant.from("2026-10-20T08:00:00.123456Z"), "at", "postgres"), "2026-10-20T08:00:00.123456Z");
   assert.equal(encodeCodec("datetime", Temporal.PlainDateTime.from("2026-10-20T10:00:00"), "at", "postgres"), "2026-10-20T10:00:00");
-  // SQLite's date and time functions write a space before the time, and its text compares as text.
+  // A query defined by hand may name the codec on SQLite, whose date and time functions write a
+  // space before the time, and whose text compares as text.
   assert.equal(encodeCodec("datetime", Temporal.PlainDateTime.from("2026-10-20T10:00:00"), "at", "sqlite"), "2026-10-20 10:00:00");
   assert.deepEqual(encodeCodec("date", [Temporal.PlainDate.from("2026-10-20")], "days", "postgres"), ["2026-10-20"]);
   assert.deepEqual(encodeCodec("bytes:string", "AQL/", "data", "postgres"), Uint8Array.of(1, 2, 255));
@@ -233,39 +234,40 @@ test("run gives a codec's columns their type and binds its parameters, on a real
   const db = new DatabaseSync(":memory:");
   db.exec("create table events (id bigint primary key, at datetime not null, data blob)");
   db.exec("insert into events values (9007199254740993, '2026-10-20 10:00:00', x'0102ff')");
+  // The module a build writes: a column declared DATETIME takes no codec, since SQLite enforces no
+  // date in it.
   const get: QueryModule<"sqlite"> = {
     dialect: "sqlite",
     sql: "select id, at, data from events where id = :id",
     params: ["id"],
     inputs: { id: { type: lite("int8"), nullable: false } },
     columns: [["id", "int8"], ["at", "int|float|text"], ["data", "bytes"]],
-    codecs: { at: "datetime", data: "bytes:string" },
+    codecs: { data: "bytes:string" },
   };
   const rows = executeSync(db, get, { id: 9007199254740993n }) as any[];
   assert.equal(rows.length, 1);
   assert.equal(rows[0].id, 9007199254740993n);
-  assert.ok(rows[0].at instanceof Temporal.PlainDateTime);
-  assert.equal(String(rows[0].at), "2026-10-20T10:00:00");
+  assert.equal(rows[0].at, "2026-10-20 10:00:00");
   assert.equal(rows[0].data, "AQL/");
   // A row goes back in as it came out.
   const put: QueryModule<"sqlite"> = {
     dialect: "sqlite",
     sql: "insert into events (id, at, data) values (:id, :at, :data)",
     params: ["id", "at", "data"],
-    inputs: { id: { type: lite("int8") }, at: { type: declared("DATETIME"), codec: "datetime" }, data: { type: lite("blob"), codec: "bytes:string" } },
+    inputs: { id: { type: lite("int8") }, at: { type: declared("DATETIME") }, data: { type: lite("blob"), codec: "bytes:string" } },
     columns: [],
   };
   executeSync(db, put, { id: 1n, at: rows[0].at, data: rows[0].data });
   assert.deepEqual({ ...(db.prepare("select at, hex(data) as h from events where id = 1").get() as object) }, { at: "2026-10-20 10:00:00", h: "0102FF" });
-  // A column declared as a date that holds anything but its text is refused.
+  // The same column holding Unix time is read as the number it holds.
   db.exec("insert into events values (2, 1729425600, null)");
-  assert.throws(() => executeSync(db, get, { id: 2n }), (e: Error) => e instanceof DecodeError && /^Column "at" holds 1729425600, which no Temporal.PlainDateTime holds/.test(e.message));
+  assert.deepEqual(executeSync(db, get, { id: 2n }), [{ id: 2n, at: 1729425600, data: null }]);
   // run's path, which answers with a promise on any other client, gives the same values.
-  assert.equal(String((execute(db, get, { id: 9007199254740993n }) as any[])[0].at), "2026-10-20T10:00:00");
+  assert.equal((execute(db, get, { id: 9007199254740993n }) as any[])[0].data, "AQL/");
 });
 
 test("a Standard Query gives a codec's columns the same type as run, by decode and by each column's decoder", () => {
-  const q = defineQuery<{}, { at: unknown; n: unknown }, "many", "postgres">({ dialect: "postgres", sql: "select at, n from t", params: [], cardinality: "many", columns: [["at", "timestamptz"], ["n", "decimal"]], codecs: { at: "instant", n: "decimal:number" } })["~standard"].query;
+  const q = defineQuery<{}, { at: unknown; n: unknown }, "many", "postgres">({ dialect: "postgres", sql: "select at, n from t", params: [], cardinality: "many", columns: [["at", "timestamptz"], ["n", "decimal"]], codecs: { at: "instant", n: "decimal:number" }, codecRuntime })["~standard"].query;
   const [row] = q.decode([["2026-10-20 10:00:00+02", "19.50"]]) as { at: unknown; n: unknown }[];
   assert.ok(row!.at instanceof Temporal.Instant);
   assert.equal(String(row!.at), "2026-10-20T08:00:00Z");
@@ -273,6 +275,15 @@ test("a Standard Query gives a codec's columns the same type as run, by decode a
   assert.ok(q.columns![0]!.decode("2026-10-20 10:00:00+02") instanceof Temporal.Instant);
   assert.equal(q.columns![1]!.decode("19.50"), 19.5);
   assert.equal(standardColumnsType([{ name: "at", type: pg("timestamptz"), nullable: false }] as any, "postgres", every), `readonly [{ readonly name: "at"; decode(value: string): Temporal.Instant }]`);
+});
+
+test("a query defined by its dialect's define function whose columns name a codec is refused without the codecs' run time, which defineQuery passes itself", async () => {
+  const q = definePostgresQuery<{}, { at: unknown }, "many">({ sql: "select at from t", params: [], cardinality: "many", columns: [["at", "timestamptz"]], codecs: { at: "instant" }, readers: { timestamptz: readTimestamptz }, source: "at.sql" });
+  assert.throws(() => q["~standard"].query.decode([["2026-10-20 10:00:00+02"]]), { name: "TypeError", message: /^at\.sql: This query needs codecRuntime, which converts the values js\.codecs gives another type, which its module doesn't pass: build it again with this version of reylo \(reylo generate typescript writes the files it wrote\), or define it by hand with defineQuery\.$/ });
+  // `.run()` refuses it before the statement runs, so a write that returns such a column never commits.
+  const calls: unknown[] = [];
+  await assert.rejects(q.run({ query: async (...args: unknown[]) => (calls.push(args), { rows: [] }) } as never), { name: "TypeError", message: /^at\.sql: This query needs codecRuntime, which converts the values js\.codecs gives another type/ });
+  assert.deepEqual(calls, []);
 });
 
 test("decodeCodecs leaves the columns it names no plan for as they are", () => {
@@ -296,15 +307,17 @@ test("a project's js.codecs reach the module a build writes and the types it dec
     assert.deepEqual(session.project.codecs, { datetime: "Temporal.PlainDateTime", bytes: "string" });
     const outcome = await session.analyze(sql);
     assert.ok(outcome.ok);
-    // A column declared as a date is one by its declaration, which the engine writes as its name.
-    assert.deepEqual(outcome.analysis.columns.map((c) => planOf(c.type, "sqlite", session.project.codecs) ?? null), [null, "datetime", null, "bytes:string"]);
+    // A column declared DATETIME holds whatever was written, which SQLite does not check, so it
+    // takes no date's codec and keeps the type of what it may hold.
+    assert.deepEqual(outcome.analysis.columns.map((c) => planOf(c.type, "sqlite", session.project.codecs) ?? null), [null, null, null, "bytes:string"]);
     const types = moduleTypes(sql, outcome.analysis, "sqlite", await session.lex(sql), true, ".reylo.yaml", session.project.codecs);
-    assert.match(types.row, /id: bigint;[\s\S]*at: Temporal\.PlainDateTime;[\s\S]*note: string \| null;[\s\S]*data: string \| null/);
+    assert.match(types.row, /id: bigint;[\s\S]*at: number \| string;[\s\S]*note: string \| null;[\s\S]*data: string \| null/);
     assert.match(types.params, /id: number \| bigint/);
     const { code } = await sqlModule(file, sql);
-    assert.match(code, /, codecs: \{"at":"datetime","data":"bytes:string"\}/);
-    // The JSON Schema names the JSON form a codec's value writes.
-    assert.match(code, /"at":\{"type":"string","description":"a date and time without a time zone/);
+    assert.match(code, /, codecs: \{"data":"bytes:string"\}/);
+    // The module passes the codecs' run time, which it alone imports.
+    assert.match(code, /^import \{ defineSqliteQuery, codecRuntime, [\w, ]+ \} from "reylo\/module";$/m);
+    assert.match(code, /, codecRuntime,/);
   } finally {
     for (const session of Session.opened()) await session.close();
   }
@@ -353,8 +366,6 @@ test("a decimal library's class is a decimal's type at every position outside JS
     assert.notEqual(renderType(pg("numeric"), true, "postgres", codecs), `import("${library}").${type}`);
     assert.deepEqual([...planLibraries({ array: { fields: { n: `decimal:${library}`, at: "instant" } } })], [library]);
   }
-  // The JSON form is the text a library's toJSON() writes.
-  assert.deepEqual(typeSchema(pg("numeric"), "postgres", false, false, false, undefined, { decimal: "decimal.js" }), { type: "string", format: "decimal", description: "a decimal as its library's toJSON() writes it, in exponent form for a large or small value (1e+40, 1e-7)" });
 });
 
 test("a decimal library's value holds a decimal's exact text, and a parameter of it binds every digit", () => {
@@ -466,7 +477,7 @@ test("a project whose js.codecs.decimal names a library types each decimal as it
     assert.doesNotMatch((await sqlModule(join(dir, "names.sql"), "select name from items")).code, /ReyloDecimal/);
     // Run, the module gives the class's values and binds one back.
     const out = join(dir, "get.mjs");
-    writeFileSync(out, code.replace(`from "reylo"`, `from ${JSON.stringify(INDEX)}`));
+    writeFileSync(out, code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
     const query = (await import(pathToFileURL(out).href)).default as { run(client: unknown, params: unknown): Promise<{ price: InstanceType<typeof Decimal>; prices: unknown[] }[]> };
     const [row] = await query.run(own.sql, { min: new Decimal("1") });
     assert.ok(row!.price instanceof Decimal);
@@ -478,7 +489,7 @@ test("a project whose js.codecs.decimal names a library types each decimal as it
     const fees = join(dir, "fees.sql");
     const feesSql = "select fee from items where fee = :fee";
     writeFileSync(fees, feesSql);
-    writeFileSync(join(dir, "fees.mjs"), (await sqlModule(fees, feesSql)).code.replace(`from "reylo"`, `from ${JSON.stringify(INDEX)}`));
+    writeFileSync(join(dir, "fees.mjs"), (await sqlModule(fees, feesSql)).code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
     const byFee = (await import(pathToFileURL(join(dir, "fees.mjs")).href)).default as { run(client: unknown, params: unknown): Promise<{ fee: InstanceType<typeof Decimal> }[]> };
     const [fee] = await byFee.run(own.sql, { fee: new Decimal("1234.50") });
     assert.ok(fee!.fee instanceof Decimal);
@@ -523,6 +534,40 @@ test("a vector is its typed array at every position outside JSON, and nothing bu
   assert.deepEqual(planOf(array(pg("vector")), "postgres", codecs), { array: "vector:float32" });
 });
 
+test("ClickHouse: a codec reaches a tuple's elements, by name and by place, an array's and a map's pairs", () => {
+  const codecs: Codecs = { decimal: "number" };
+  const decimal = { kind: "decimal", precision: 19, min_scale: 2, max_scale: 2, label: "Decimal" } as EngineType;
+  const text = { kind: "text", encoding: "UTF-8", ill_formed: true, label: "String" } as EngineType;
+  const named = { kind: "struct", fields: [{ name: "price", type: decimal }, { name: "label", type: text }] } as EngineType;
+  const unnamed = { kind: "tuple", elements: [{ type: text }, { type: decimal, nullable: true }] } as EngineType;
+  const pairs = { kind: "array", element: { type: unnamed } } as EngineType;
+  const map = { kind: "array", label: "Map", element: { type: { kind: "struct", fields: [{ name: "key", type: text }, { name: "value", type: decimal }] } } } as EngineType;
+  // One plan for a result's column and for a parameter: where in the value the decimals stand.
+  for (const param of [false, true]) {
+    assert.deepEqual(planOf(named, "clickhouse", codecs, param), { fields: { price: "decimal:number" } });
+    assert.deepEqual(planOf(unnamed, "clickhouse", codecs, param), { elements: [null, "decimal:number"] });
+    assert.deepEqual(planOf(pairs, "clickhouse", codecs, param), { array: { elements: [null, "decimal:number"] } });
+    assert.deepEqual(planOf(map, "clickhouse", codecs, param), { array: { fields: { value: "decimal:number" } } });
+  }
+  assert.equal(planOf({ kind: "tuple", elements: [{ type: text }] } as EngineType, "clickhouse", codecs), undefined);
+  // The declared types say the same.
+  assert.equal(renderType(named, false, "clickhouse", codecs), "{ price: number; label: string }");
+  assert.equal(renderType(unnamed, false, "clickhouse", codecs), "[string, number | null]");
+  assert.equal(renderType(pairs, false, "clickhouse", codecs), "([string, number | null])[]");
+  assert.equal(renderType(map, false, "clickhouse", codecs), "{ key: string; value: number }[]");
+  assert.equal(renderParamType(unnamed, "clickhouse", false, undefined, codecs), "[string, number | null]");
+  assert.equal(renderParamType(named, "clickhouse", false, undefined, codecs), "{ price: number; label: string }");
+  // A result's values, each where the plan says, and a tuple without names still the array it is.
+  assert.deepEqual(decodePlan(planOf(named, "clickhouse", codecs)!, { price: "12.34", label: "a" }, "c"), { price: 12.34, label: "a" });
+  assert.deepEqual(decodePlan(planOf(unnamed, "clickhouse", codecs)!, ["a", "1.5"], "c"), ["a", 1.5]);
+  assert.deepEqual(decodePlan(planOf(pairs, "clickhouse", codecs)!, [["a", "1.5"], ["b", null]], "c"), [["a", 1.5], ["b", null]]);
+  assert.deepEqual(decodePlan(planOf(map, "clickhouse", codecs)!, [{ key: "k", value: "3.5" }], "c"), [{ key: "k", value: 3.5 }]);
+  // A parameter's, back to the text its type reads.
+  assert.deepEqual(encodePlan(planOf(named, "clickhouse", codecs, true)!, { price: 0.25, label: "a" }, "p", "clickhouse"), { price: "0.25", label: "a" });
+  assert.deepEqual(encodePlan(planOf(pairs, "clickhouse", codecs, true)!, [["a", 1.5], ["b", null]], "p", "clickhouse"), [["a", "1.5"], ["b", null]]);
+  assert.throws(() => encodePlan(planOf(unnamed, "clickhouse", codecs, true)!, ["a", "1.5"], "p", "clickhouse"), /^TypeError: Parameter "p" takes a number, as js.codecs.decimal in the project file says; got "1.5"\.$/);
+});
+
 test("a vector's typed array holds the floats the server stores, and a parameter takes that typed array alone", () => {
   // pgvector prints each float32 as its shortest text, which reads back as the stored float.
   const read = decodeCodec("vector:float32", [0.1, 1.5, -2], "embedding") as Float32Array;
@@ -538,6 +583,13 @@ test("a vector's typed array holds the floats the server stores, and a parameter
   const many = decodePlan({ array: "vector:float32" }, [[1, 2], null, [3, 4]], "embeddings") as (Float32Array | null)[];
   assert.ok(many[0] instanceof Float32Array && many[1] === null && many[2] instanceof Float32Array);
   assert.deepEqual(encodePlan({ array: "vector:float32" }, many, "embeddings", "postgres"), [[1, 2], null, [3, 4]]);
+  // A level of a deeper array may hold only nulls, which stay null rather than read as a vector of zeros.
+  const deep = decodePlan({ array: "vector:float32" }, [[null, null], [[1, 2], null]], "embeddings") as [[null, null], [Float32Array, null]];
+  assert.deepEqual(deep[0], [null, null]);
+  assert.ok(deep[1][0] instanceof Float32Array && deep[1][1] === null);
+  // And goes back in at its depth, as a parameter of the type it came from.
+  assert.deepEqual(encodePlan({ array: "vector:float32" }, deep, "embeddings", "postgres"), [[null, null], [[1, 2], null]]);
+  assert.deepEqual(encodePlan({ array: "vector:float32" }, [[Float32Array.of(1)], [Float32Array.of(2)]], "embeddings", "postgres"), [[[1]], [[2]]]);
   // A number[] or another typed array is refused, as TypeScript refuses it.
   for (const [codec, v, expected] of [["vector:float32", [1, 2], "Float32Array"], ["vector:float32", new Float64Array([1]), "Float32Array"], ["vector:float16", new Float32Array([1]), "Float16Array"]] as const) {
     assert.throws(() => encodeCodec(codec, v, "embedding", "postgres"), (e: Error) => e instanceof ParameterError && e.message.startsWith(`Parameter "embedding" takes a ${expected}, as js.codecs.vector in the project file says`), expected);
@@ -561,11 +613,6 @@ test("a geometry is GeoJSON with its SRID at every position outside JSON, typed 
   assert.equal(planOf(pg("geometry"), "postgres", {}), undefined);
   assert.equal(renderType(point4326, false, "postgres", codecs), `import("geojson").Point & { srid: number }`);
   assert.equal(renderParamType(point4326, "postgres", false, undefined, codecs), `import("geojson").Point & { srid?: number }`);
-  // The JSON Schema requires srid of a column, and of a parameter, which takes the column's without one, only type.
-  const required = (input: boolean, t: EngineType = point4326) => (typeSchema(t, "postgres", input, false, false, undefined, codecs) as { required?: string[]; items?: { required?: string[] } });
-  assert.deepEqual(required(false).required, ["type", "srid"]);
-  assert.deepEqual(required(true).required, ["type"]);
-  assert.deepEqual(required(true, array(point4326)).items?.required, ["type"]);
   assert.equal(renderType(pg("geometry"), false, "postgres", codecs), `import("geojson").Geometry & { srid: number }`);
   // Inside JSON a geometry is PostGIS's GeoJSON, as without the codec.
   assert.equal(renderType(pg("geometry"), true, "postgres", codecs), renderType(pg("geometry"), true, "postgres"));
@@ -657,7 +704,7 @@ async function codecModule(dir: string, name: string, sql: string) {
   const file = join(dir, `${name}.sql`);
   writeFileSync(file, sql);
   const out = join(dir, `${name}.mjs`);
-  writeFileSync(out, (await sqlModule(file, sql)).code.replace(`from "reylo"`, `from ${JSON.stringify(INDEX)}`));
+  writeFileSync(out, (await sqlModule(file, sql)).code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
   return { code: (await import("node:fs")).readFileSync(out, "utf8"), query: (await import(pathToFileURL(out).href)).default as { run(client: unknown, params?: unknown): Promise<any[]> } };
 }
 

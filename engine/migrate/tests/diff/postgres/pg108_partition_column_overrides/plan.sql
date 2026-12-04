@@ -1,4 +1,11 @@
 -- file 1 of 2
+do $$
+begin
+  if exists (select 1 from orders_eu where notes is null) then
+    raise exception 'existing rows in orders_eu have null values in column "notes"'
+      using errcode = 'not_null_violation', schema = 'public', table = 'orders_eu', column = 'notes';
+  end if;
+end $$;
 create table orders_us partition of orders (
   priority default 10,
   notes not null

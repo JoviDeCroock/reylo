@@ -112,7 +112,7 @@ impl Project {
         names.sort();
         let files: Vec<(&'static str, &'static str)> = names.into_iter().map(|name| (leak(name.clone()), leak(std::fs::read_to_string(self.dir.join("reylo/migrations").join(&name)).unwrap()))).collect();
         let lock = std::fs::read_to_string(self.dir.join("reylo").join(reylo_migrate::lock::LOCK)).ok().map(leak);
-        Migrator::__new("reylo", Box::leak(files.into_boxed_slice()), lock, None)
+        Migrator::__new("reylo", Box::leak(files.into_boxed_slice()), lock, None, "{}")
     }
 
     fn options(&self) -> reylo_migrate::Options {
@@ -122,10 +122,13 @@ impl Project {
             shadow_url: None,
             dir: home.join("migrations"),
             schema: home.join("schema.sql"),
+            declared: None,
             lock: home.join(reylo_migrate::lock::LOCK),
             cache: home.join(".cache"),
             root: self.dir.clone(),
             embedded: None,
+            exclude: Default::default(),
+            strict_checks: true,
         }
     }
 
@@ -195,7 +198,17 @@ async fn scenario<DB: reylo::migrate::Database>(p: &Project, pool: impl AsyncFn(
     broken.lock();
     let failed = broken.migrator().run(&pool(&broken).await).await.unwrap_err();
     assert_eq!(failed.applied(), NAMES, "{failed}");
-    assert!(failed.to_string().starts_with("reylo migrate deploy failed") && failed.to_string().contains("nowhere"), "{failed}");
+    assert!(failed.to_string().lines().next().is_some_and(|lead| lead.starts_with("reylo migrate deploy failed: 20260104000000_broken.sql: ") && lead.contains("nowhere")), "{failed}");
+
+    // A migration that fails on rows the table holds says which constraint they break, as the
+    // command line does: `ada`, the seed's, is three characters long.
+    if p.kind != Kind::Sqlite {
+        let rows = p.beside().await;
+        rows.write("20260104000000_short.sql", "alter table users add constraint name_short check (char_length(name) < 3);\n");
+        rows.lock();
+        let broke = rows.migrator().run(&pool(&rows).await).await.unwrap_err();
+        assert!(broke.problems().iter().any(|problem| problem.code == "rows-break-constraint"), "{broke}");
+    }
 
     // With no lock, a migration that sorts before one the database ran is replayed in a shadow
     // database, which the app has none of: refused, for the command line to deploy, even where
@@ -275,11 +288,14 @@ async fn mysql() {
     let server: String = sqlx::query_scalar(text("select @@global.sql_mode")).fetch_one(&app).await.unwrap();
     let name: String = sqlx::query_scalar(text("select name from users where id = 2")).fetch_one(&app).await.unwrap();
     assert_eq!(name, if server.contains("PIPES_AS_CONCAT") { "10" } else { "1" });
-    // Status hands its connection back with sqlx's settings as they were.
-    let before: String = sqlx::query_scalar(text("select @@session.sql_mode")).fetch_one(&app).await.unwrap();
-    assert!(before.contains("PIPES_AS_CONCAT"), "{before}");
+    // Status hands its connection back to the pool with the app's settings as they were: sqlx's
+    // sql_mode, and a time zone and quoting the app set itself, which the run changes.
+    sqlx::query(text("set session time_zone = '+02:00', sql_quote_show_create = 0")).execute(&app).await.unwrap();
+    let settings = "select concat_ws(' ', connection_id(), @@session.sql_mode, @@session.time_zone, @@session.sql_quote_show_create)";
+    let before: String = sqlx::query_scalar(text(settings)).fetch_one(&app).await.unwrap();
+    assert!(before.contains("PIPES_AS_CONCAT") && before.ends_with(" +02:00 0"), "{before}");
     p.migrator().status(&app).await.unwrap();
-    let after: String = sqlx::query_scalar(text("select @@session.sql_mode")).fetch_one(&app).await.unwrap();
+    let after: String = sqlx::query_scalar(text(settings)).fetch_one(&app).await.unwrap();
     assert_eq!(after, before);
 }
 
@@ -298,6 +314,12 @@ async fn sqlite() {
     p2.migrator().run(&app).await.unwrap();
     let on: i64 = sqlx::query_scalar(text("pragma foreign_keys")).fetch_one(&app).await.unwrap();
     assert_eq!(on, 1);
+    // A database changed by hand is refused, and the error names the change, as the command line does.
+    sqlx::raw_sql(text("alter table users add column hotfix integer")).execute(&app).await.unwrap();
+    let refused = p2.migrator().run(&app).await.unwrap_err();
+    let changed = refused.problems().iter().find(|problem| problem.code == "database-changed").unwrap_or_else(|| panic!("{refused}"));
+    assert!(changed.detail.iter().any(|line| line == "+ column users.hotfix integer"), "{changed:?}");
+    assert!(refused.to_string().contains("\n  + column users.hotfix integer\n"), "{refused}");
 }
 
 /// The two calls' futures are `Send`, so a run can be spawned onto the runtime or awaited in a

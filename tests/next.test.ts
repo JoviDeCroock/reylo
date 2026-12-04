@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { withReylo } from "../src/next.ts";
+import { rule } from "../src/webpack.ts";
 
 // `next build` type-checks with the project's own tsc and no --runExternalCode, so withReylo turns
 // that check off and runs it with the flag in compiler.runAfterProductionCompile (src/next.ts).
@@ -17,7 +18,7 @@ type Built = {
 /** The hook withReylo leaves in the config it returns, which next build runs after the compile. */
 const afterCompile = (config: Built) => (withReylo(config) as Built).compiler!.runAfterProductionCompile!;
 
-test("withReylo adds the loader on the server for Turbopack and webpack, and keeps the project's config", () => {
+test("withReylo adds the loader on the server for Turbopack and webpack, for .sql files and reylo's migrations, and keeps the project's config", () => {
   const seen: string[] = [];
   const config = withReylo({
     reactStrictMode: true,
@@ -31,16 +32,27 @@ test("withReylo adds the loader on the server for Turbopack and webpack, and kee
   assert.equal(config.turbopack.root, "/app");
   assert.deepEqual(config.turbopack.rules, {
     "*.sql": { condition: { not: "browser" }, loaders: ["reylo/turbopack"], as: "*.js" },
+    // reylo's placeholder, which takes the project's migrations.
+    "embedded-migrations.js": { condition: { not: "browser" }, loaders: ["reylo/turbopack"] },
+    "embedded-migrations.ts": { condition: { not: "browser" }, loaders: ["reylo/turbopack"] },
     "*.md": { loaders: ["md-loader"], as: "*.js" },
   });
   const server = config.webpack({ module: { rules: [] } }, { isServer: true });
-  assert.deepEqual(server.module.rules, [{ test: /\.sql$/, use: "reylo/webpack" }]);
+  assert.deepEqual(server.module.rules, [rule()]);
   const client = config.webpack({ module: { rules: [] } }, { isServer: false });
   assert.deepEqual(client.module.rules, []);
   assert.deepEqual(seen, ["server", "client"]);
   // A rule of the project's own for *.sql wins.
   const own = withReylo({ turbopack: { rules: { "*.sql": { loaders: ["own"] } } } });
   assert.deepEqual(own.turbopack.rules["*.sql"], { loaders: ["own"] });
+});
+
+test("withReylo transpiles reylo, so that Pages Router code bundles the migrations too, unless the project keeps it external", () => {
+  const transpiled = (config: { transpilePackages?: string[]; serverExternalPackages?: string[] }) => withReylo(config).transpilePackages;
+  assert.deepEqual(transpiled({}), ["reylo"]);
+  assert.deepEqual(transpiled({ transpilePackages: ["ui"] }), ["ui", "reylo"]);
+  assert.deepEqual(transpiled({ transpilePackages: ["reylo"] }), ["reylo"]);
+  assert.equal(transpiled({ serverExternalPackages: ["reylo"] }), undefined);
 });
 
 test("withReylo takes a config of Next's own keys written in place, beside the ones it reads", () => {

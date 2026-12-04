@@ -10,6 +10,7 @@
 pub mod mysql;
 pub mod postgres;
 pub mod sqlite;
+pub mod sqlserver;
 
 use crate::db::Db;
 use crate::{Dialect, Error};
@@ -21,6 +22,7 @@ pub async fn read(db: &mut Db) -> Result<Schema, Error> {
         Dialect::Postgres => postgres::read(db).await,
         Dialect::Mysql => mysql::read(db).await,
         Dialect::Sqlite => sqlite::read(db).await,
+        Dialect::Sqlserver => sqlserver::read(db).await,
     }
 }
 
@@ -31,11 +33,9 @@ pub async fn alterer(db: &mut Db) -> Result<Box<dyn Alterer>, Error> {
             let version = db.rows("select current_setting('server_version_num') as v").await?.first().and_then(|r| r.first()?.parse().ok()).unwrap_or(0);
             Box::new(postgres::PostgresAlterer::read(db, version).await?)
         }
-        Dialect::Mysql => {
-            let mode = db.rows("select @@session.sql_mode as m").await?.first().map(|r| r.text("m").to_string()).unwrap_or_default();
-            Box::new(mysql::MysqlAlterer::for_mode(&mode))
-        }
+        Dialect::Mysql => Box::new(mysql::MysqlAlterer::default()),
         Dialect::Sqlite => Box::new(sqlite::SqliteAlterer::default()),
+        Dialect::Sqlserver => Box::new(sqlserver::SqlserverAlterer),
     })
 }
 
@@ -74,6 +74,27 @@ pub enum Kind {
 /// it leaves where the target doesn't name it.
 pub const ENVIRONMENTS: &str = "may be the environment's";
 
+/// An `extra` line of a revoke of what an object is given as it is made (by its owner's default
+/// privileges), which stands for nothing on an object already there: made and dropped only with
+/// its owner. Its `after` names what gives the privilege.
+pub const AS_MADE: &str = "revoked as it is made";
+
+/// An `extra` line of a function, a view or a column whose stored expressions hold a value of a
+/// relation's row type (a constant of a composite type or a parameter of a table's row in a SQL
+/// function's body or an argument's default, a cast to it in a view's query or a column's default),
+/// followed by the relation's id. Its database refuses to rewrite the relation under it (a change of
+/// a column's type, a column added with a default): the function or the view goes and comes back
+/// around the rewrite, and the column's default is taken off.
+pub const HOLDS_ROW: &str = "holds a value of the row of ";
+
+/// The ops a plan has written so far, in the order it chose, by their objects' ids.
+#[derive(Default)]
+pub struct Written {
+    pub dropped: BTreeSet<String>,
+    pub altered: BTreeSet<String>,
+    pub created: BTreeSet<String>,
+}
+
 /// One object of a schema.
 #[derive(Clone, Debug, Default)]
 pub struct Object {
@@ -102,6 +123,23 @@ pub struct Object {
     /// Objects it is made after that it doesn't depend on: a partitioned table's index, made after
     /// the partitions' indexes it attaches as it is made.
     pub after: BTreeSet<String>,
+    /// The casts of a user's its stored expressions may convert by, which it is made or changed
+    /// after where the plan makes them: the server reads an expression's `::` by the cast, while it
+    /// records only the cast's function, or nothing for a cast with inout or with no function.
+    /// Ordering alone: no change of a cast makes it again, as a dependency would.
+    pub casts: BTreeSet<String>,
+    /// Why no statement makes it again where a plan would make it, as an index made by a cast that
+    /// has since been replaced, whose `::` would now convert by the new one.
+    pub unmakeable: Option<String>,
+}
+
+/// Whether a grant an object is given as it is made, by what its `after` names (its owner's default
+/// privileges), is given by those alone where the plan makes them: they are there only after the
+/// objects it makes, since grants come after the objects they are on. A grant with grant option is
+/// given only by those that carry it, whose definition says so as the grant's does.
+fn given_by_new(o: &Object, to: &Schema, creates: &BTreeSet<String>) -> bool {
+    let by: Vec<&String> = o.after.iter().filter(|a| to.objects.get(*a).is_some_and(|d| o.def != "true" || d.def == "true")).collect();
+    o.kind == Some(Kind::Grant) && !by.is_empty() && by.iter().all(|a| creates.contains(*a))
 }
 
 /// How an object's definition changes when it differs.
@@ -111,8 +149,9 @@ pub enum Change {
     #[default]
     Replace,
     /// Changed in place by statements its database decides from both definitions; `blocks` says
-    /// whether the change is refused while a view, rule, policy or trigger depends on it (a
-    /// column's type), so those are dropped before it and created again after.
+    /// whether every change of it is refused while a view, rule, policy or trigger depends on it, so
+    /// those are dropped before it and created again after. A change refused only for what it
+    /// changes (a column's type, an enum's labels removed) is the alterer's `remakes`.
     Alter { blocks: bool },
 }
 
@@ -140,10 +179,46 @@ impl Schema {
 /// cannot be and is replaced.
 pub trait Alterer: Send {
     fn alter(&self, from: &Object, to: &Object) -> Option<Vec<String>>;
+    /// Whether changing `from` to `to` in place has the server read its stored expressions again
+    /// from their text, as a default set again does, where a cast may now read them another way.
+    fn reads_again(&self, from: &Object, to: &Object) -> bool {
+        let _ = (from, to);
+        true
+    }
     /// Statements that rename a column in place, keeping its rows.
     fn rename(&self, from: &Object, to: &Object) -> Option<Vec<String>> {
         let _ = (from, to);
         None
+    }
+    /// The definition `from` has once the server renames the columns `renamed` names under it (each
+    /// an old column's id, to the new one's), as a key's column list follows its columns; None where
+    /// it can't tell. An object whose definition then is the target's is left as it is.
+    fn renamed_under(&self, from: &Object, renamed: &BTreeMap<String, String>) -> Option<String> {
+        let _ = (from, renamed);
+        None
+    }
+    /// Whether an object whose definition differs from `from` to `to` stays as the server holds
+    /// it, the difference being a change it carries through (a foreign key's column losing its
+    /// stored expression, which keeps its values).
+    fn keeps(&self, from: &Object, to: &Object) -> bool {
+        let _ = (from, to);
+        false
+    }
+    /// Whether a column changed from `from` to `to` keeps every value it holds (a new default), so
+    /// that a key on it can stay as it is.
+    fn keeps_values(&self, from: &Object, to: &Object) -> bool {
+        from.def == to.def
+    }
+    /// Whether adding the column (of `schema`) writes a value into each row of its table (a default,
+    /// an identity, a generated expression, its type's own), which rewrites the table.
+    fn fills(&self, column: &Object, schema: &Schema) -> bool {
+        let _ = (column, schema);
+        false
+    }
+    /// Whether a type's change checks each value of it the tables hold (a domain's new check).
+    fn validates(&self, from: &Object, to: &Object) -> bool {
+        let _ = (from, to);
+        false
     }
     /// Both schemas, given before it asks for any statement: an alterer whose statements for one
     /// table reach others (SQLite's rebuild, the tables that reference it) reads them.
@@ -163,9 +238,54 @@ pub trait Alterer: Send {
         let _ = (from, to);
         None
     }
-    /// Whether a blocking change of `from` to `to` changes the object under the functions that
-    /// depend on it (an enum made again, a column's type), so that each is made again around the
-    /// change rather than left on what it was, or refusing the change.
+    /// Whether a blocking change of an object refuses `dependent`, which depends on it without being
+    /// its own, so that it is dropped before the change and created again after. Postgres and MySQL
+    /// rebuild an index or a constraint themselves; SQL Server refuses those too.
+    fn refused_by(&self, dependent: &Object) -> bool {
+        matches!(dependent.kind, Some(Kind::View | Kind::Rule | Kind::Policy | Kind::Trigger))
+    }
+    /// Whether this change of an object whose changes block (`Change::Alter { blocks: true }`)
+    /// blocks: SQL Server changes a column's default without `alter column`, which nothing refuses.
+    fn blocks(&self, from: &Object, to: &Object) -> bool {
+        let _ = (from, to);
+        true
+    }
+    /// Where a column's change of type can fail on a value it holds, the change as "from
+    /// character varying(10) to character varying(5)"; None where the type stays, or the new one
+    /// holds every value of the old as it is (a wider integer, a longer string). The plan's
+    /// statements on a shadow meet none of a database's rows, so this is what they can't try.
+    fn refuses(&self, from: &Object, to: &Object) -> Option<String> {
+        let _ = (from, to);
+        None
+    }
+    /// The columns, of other objects, whose values a change of `from` to `to` converts so that one
+    /// can fail (an enum made again without a label, a domain's new base type or check, a composite
+    /// type's attribute), each the column's id, as `refuses` answers for a column of its own.
+    fn refuses_columns(&self, from: &Object, to: &Object) -> Vec<String> {
+        let _ = (from, to);
+        Vec::new()
+    }
+    /// The columns whose values a change of another object converts so that they can be lost (a
+    /// domain whose base type changes), each the column's id and what it loses, as `narrows` says it.
+    fn narrows_columns(&self, from: &Object, to: &Object) -> Vec<(String, String)> {
+        let _ = (from, to);
+        Vec::new()
+    }
+    /// The schemas a plan goes between, given before it asks anything else: the types a column's
+    /// values convert by (an enum, a domain's base type) are theirs.
+    fn know(&self, from: &Schema, to: &Schema) {
+        let _ = (from, to);
+    }
+    /// What a change of `from` to `to` in place drops with its rows, beside the objects the plan
+    /// drops: a MySQL partition taken out of its table, `partition measurements.p2026`.
+    fn loses(&self, from: &Object, to: &Object) -> Vec<String> {
+        let _ = (from, to);
+        Vec::new()
+    }
+    /// Whether a change of `from` to `to` changes the object under what depends on it (an enum
+    /// made again, a column's type), which the server refuses while a view, rule, policy or trigger
+    /// is on it: those go before the change and come back after, and so do the functions that
+    /// depend on it, rather than being left on what it was, or refusing the change.
     fn remakes(&self, from: &Object, to: &Object) -> bool {
         let _ = (from, to);
         false
@@ -216,12 +336,46 @@ pub trait Alterer: Send {
         let _ = (from, to);
         Vec::new()
     }
+    /// The objects the plan drops that a change of `from` to `to` needs dropped first (a table whose
+    /// rows a cascade from a SQLite rebuild's drop would reach).
+    fn waits_for_drops(&self, from: &Object, to: &Object) -> Vec<String> {
+        let _ = (from, to);
+        Vec::new()
+    }
+    /// Whether the change or the making of `to` may run before the change of an object it depends
+    /// on (`dep_from`, as the target has it `dep_to`), where its database needs nothing of that
+    /// change first (a SQLite table beside one it references that changes in place).
+    fn runs_before(&self, to: &Object, dep_from: &Object, dep_to: &Object) -> bool {
+        let _ = (to, dep_from, dep_to);
+        false
+    }
+    /// What the copies of another object's that a change of `from` to `to` drops itself depend on (a
+    /// table that leaves a parent drops its copies of the parent's checks, and what those call): each
+    /// dropped after the change, since a copy the table also had of its own outlives the other's.
+    fn copies_read(&self, from: &Object, to: &Object) -> Vec<String> {
+        let _ = (from, to);
+        Vec::new()
+    }
+    /// Whether a change of `from` to `to` binds the object's columns to another that then holds them
+    /// (a table made a table of a type), after which the server converts none of them: the changes
+    /// that convert them go first.
+    fn binds(&self, from: &Object, to: &Object) -> bool {
+        let _ = (from, to);
+        false
+    }
     /// Whether a change of `from` to `to` lets go of the objects of it that something else holds (a
     /// partition detached from its table, whose indexes are then its own to drop), so that their
     /// drops wait for the change rather than go before it.
     fn releases(&self, from: &Object, to: &Object) -> bool {
         let _ = (from, to);
         false
+    }
+    /// The statements of a change of `from` to `to` written where the plan's order puts it, after
+    /// the ops `written` holds: None keeps those `alter` wrote before the order was chosen (a SQLite
+    /// rebuild that makes other tables again writes each as it is then).
+    fn alter_after(&self, from: &Object, to: &Object, written: &Written) -> Option<Vec<String>> {
+        let _ = (from, to, written);
+        None
     }
     /// The plan's statements once ordered, for the settings that let them run in that order: a
     /// Postgres function's body calls others the server keeps no record of, so no order is safe.
@@ -241,7 +395,7 @@ pub enum TypeClass {
     Numeric(Option<u32>),
     Date,
     Timestamp { zone: bool, precision: u32 },
-    Time { precision: u32 },
+    Time { zone: bool, precision: u32 },
     /// An interval, with the fields it keeps (`day`, `hour to minute`), or all of them.
     Interval(Option<String>),
     /// Text: a string type, or SQLite's text or no affinity, for which numbers are kept as written.
@@ -256,6 +410,21 @@ pub enum TypeClass {
 /// What a generated column's object carries, whose values are its expression's.
 pub const GENERATED: &str = "generated";
 
+/// What a table's object carries whose rows are another table's: SQLite's external-content
+/// full-text index, which holds only an index of its content table's rows, made again from them.
+pub const ROWS_ELSEWHERE: &str = "its rows are another table's";
+
+/// Why a change of a column's type through its values' text is refused: the database has no cast
+/// between the types, so what the text means to the new type need not be what it meant (an integer
+/// of milliseconds read as seconds of an interval). A conversion the migration writes itself is
+/// its own, so a check of a written migration leaves this out.
+pub const NO_CAST: &str = "which Postgres has no cast for";
+
+/// Why a change that moves a column through its text is refused where a cast the database has
+/// would convert its values differently: a composite type's column, around a change of its
+/// attribute's type, goes through the composite's text.
+pub const THROUGH_TEXT: &str = "which converts each value through its text";
+
 /// What a change of a column's values from one type to another loses without failing, written
 /// after "which": None where every value is kept or the change fails on one it can't hold.
 pub fn narrowing(from: &TypeClass, to: &TypeClass) -> Option<String> {
@@ -266,7 +435,8 @@ pub fn narrowing(from: &TypeClass, to: &TypeClass) -> Option<String> {
         (Timestamp { .. }, Date) => Some("keeps only the date".into()),
         (Timestamp { .. }, Time { .. }) => Some("keeps only the time of day".into()),
         (Timestamp { zone: true, .. }, Timestamp { zone: false, .. }) => Some("keeps the local time, not the moment".into()),
-        (Timestamp { precision: a, .. }, Timestamp { precision: b, .. }) | (Time { precision: a }, Time { precision: b }) if b < a => Some(places(*b)),
+        (Timestamp { precision: a, .. }, Timestamp { precision: b, .. }) | (Time { precision: a, .. }, Time { precision: b, .. }) if b < a => Some(places(*b)),
+        (Time { zone: true, .. }, Time { zone: false, .. }) => Some("keeps the local time, not its offset".into()),
         (Numeric(a), Numeric(Some(b))) if a.is_none_or(|a| *b < a) => Some(if *b == 0 { "rounds to whole numbers".into() } else { format!("rounds to {b} decimal places") }),
         (Float(_), Numeric(Some(b))) => Some(if *b == 0 { "rounds to whole numbers".into() } else { format!("rounds to {b} decimal places") }),
         (Numeric(s), Int(_)) if *s != Some(0) => Some("rounds to whole numbers".into()),
@@ -317,12 +487,23 @@ pub struct Plan {
     /// Data the plan loses, for the file's comments: a table or column dropped.
     pub losses: Vec<String>,
     /// Columns it assumes renamed rather than dropping one and adding the other, each the old
-    /// column's id, the new name, and what else changes (`text → citext`) where the definition does,
-    /// for the person running `create` to settle.
-    pub renames: Vec<(String, String, Option<String>)>,
+    /// column's id, the new name, and its old and new definitions where they differ, for the person
+    /// running `create` to settle.
+    pub renames: Vec<(String, String, Option<(String, String)>)>,
+    /// Every column it renames, stated or assumed, as the old column's id and the new one's: what
+    /// the summary of a migration shows as a rename.
+    pub renamed: Vec<(String, String)>,
     /// Columns kept whose change of type can lose what their values hold without failing, each the
     /// column's id and what it loses ("changes from … to …, which …"), for `--drop` to accept.
     pub narrowings: Vec<(String, String)>,
+    /// Columns it drops while adding one to the same table, alone there, of another family of types
+    /// (text to a date): never renamed unless `--rename` says so, but as much a question as a rename
+    /// it guesses. Each the old column's id, the new one's name, the old and new definitions, and
+    /// what a rename's change of type would lose, where it loses something.
+    pub pairs: Vec<(String, String, (String, String), Option<String>)>,
+    /// Objects it would make that no statement can make again, each the object's id and why: left
+    /// out of its statements, for a command to refuse.
+    pub unmakeable: Vec<(String, String)>,
 }
 
 /// A statement of a plan that commits the transaction and begins the next: what follows uses what
@@ -332,15 +513,18 @@ pub const COMMIT: &str = "commit;\nbegin";
 
 impl Plan {
     /// The plan as the plans each transaction runs: one, or several where it commits partway, the
-    /// first with what the whole loses.
+    /// last with what the whole loses, since those before it hold only an enum's new labels.
     pub fn transactions(&self) -> Vec<Plan> {
-        let mut out = vec![Plan { losses: self.losses.clone(), renames: self.renames.clone(), narrowings: self.narrowings.clone(), ..Plan::default() }];
+        let mut out = vec![Plan::default()];
         for s in &self.statements {
             if s == COMMIT {
                 out.push(Plan::default());
             } else if let Some(last) = out.last_mut() {
                 last.statements.push(s.clone());
             }
+        }
+        if let Some(last) = out.last_mut() {
+            (last.losses, last.renames, last.narrowings) = (self.losses.clone(), self.renames.clone(), self.narrowings.clone());
         }
         out
     }
@@ -349,14 +533,13 @@ impl Plan {
     pub fn sql(&self) -> String {
         let mut out = String::new();
         for loss in &self.losses {
-            out.push_str(&format!("-- loses data: {}\n", loss.trim_start_matches("column ").trim_start_matches("table ")));
+            out.push_str(&format!("-- loses data: {}\n", loss.split_once(' ').map_or(loss.as_str(), |(_, name)| name)));
         }
         for (column, why) in &self.narrowings {
             out.push_str(&format!("-- loses data: {} {why}\n", column.trim_start_matches("column ")));
         }
         for s in &self.statements {
-            out.push_str(s.trim_end());
-            out.push_str(if s.starts_with("--") { "\n" } else { ";\n" });
+            out.push_str(&if s.starts_with("--") { format!("{}\n", s.trim_end()) } else { format!("{}\n", ended(s)) });
         }
         out
     }
@@ -366,6 +549,8 @@ impl Plan {
         self.statements.iter().filter(|s| !s.starts_with("--"))
     }
 }
+
+pub use crate::sql::{ended, GO};
 
 /// The objects `id` is dropped with: its owners, and what the server drops it with, nearest first.
 fn owners<'a>(schema: &'a Schema, id: &str) -> Vec<&'a str> {
@@ -399,6 +584,61 @@ pub use crate::sql::last_written;
 
 /// `text` with the name `old` (a table's) written `new` wherever it stands as a name or as the start
 /// of one (`users` in `users_pkey`, `nextval('users_id_seq')`), ignoring case.
+/// `text` with each identifier that is `old` exactly (as written, quoted or not, an unquoted one in
+/// any case) made `new`: never part of a longer name, nor inside a string literal.
+fn renamed_identifier(text: &str, old: &str, new: &str) -> String {
+    let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        if c == '\'' {
+            // A literal, kept as written, a doubled quote inside it included.
+            let mut end = 1;
+            let bytes = rest.as_bytes();
+            while end < bytes.len() {
+                if bytes[end] == b'\'' {
+                    if bytes.get(end + 1) == Some(&b'\'') {
+                        end += 2;
+                        continue;
+                    }
+                    end += 1;
+                    break;
+                }
+                end += 1;
+            }
+            out.push_str(&rest[..end]);
+            rest = &rest[end..];
+        } else if c == '"' {
+            // A quoted name, a doubled quote inside it included.
+            let bytes = rest.as_bytes();
+            let mut end = 1;
+            while end < bytes.len() {
+                if bytes[end] == b'"' {
+                    if bytes.get(end + 1) == Some(&b'"') {
+                        end += 2;
+                        continue;
+                    }
+                    end += 1;
+                    break;
+                }
+                end += 1;
+            }
+            let word = &rest[..end];
+            out.push_str(if word == old { new } else { word });
+            rest = &rest[end..];
+        } else if ident(c) {
+            let end = rest.find(|c: char| !ident(c)).unwrap_or(rest.len());
+            let word = &rest[..end];
+            out.push_str(if !old.starts_with('"') && word.eq_ignore_ascii_case(old) { new } else { word });
+            rest = &rest[end..];
+        } else {
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    out
+}
+
 pub fn swap_name(text: &str, old: &str, new: &str) -> String {
     if old.is_empty() {
         return text.to_string();
@@ -495,6 +735,7 @@ fn table_parts(id: &str) -> Vec<String> {
             Some(q) if ch == q => quoted = None,
             Some(_) => out.last_mut().unwrap().push(ch),
             None if ch == '"' || ch == '`' => quoted = Some(ch),
+            None if ch == '[' => quoted = Some(']'),
             None if ch == '.' => out.push(String::new()),
             None => out.last_mut().unwrap().push(ch),
         }
@@ -576,30 +817,34 @@ pub fn table_renames(from: &Schema, to: &Schema, stated: &[(String, String)], dr
     out
 }
 
-/// How a column's definition changes, without the words at the end they share: `varchar(20) →
-/// varchar(40)`, whatever collation both have.
-fn definition_change(a: &str, b: &str) -> String {
-    let (x, y): (Vec<&str>, Vec<&str>) = (a.split_whitespace().collect(), b.split_whitespace().collect());
-    let same = x.iter().rev().zip(y.iter().rev()).take_while(|(p, q)| p == q).count().min(x.len().saturating_sub(1)).min(y.len().saturating_sub(1));
-    format!("{} → {}", x[..x.len() - same].join(" "), y[..y.len() - same].join(" "))
+/// How the columns of the table `old` of `from` differ from those of the table `new` of `to`: each
+/// column that does, as its id and definition in `old`, in `new`, or in both where it changes. None
+/// where they don't differ.
+pub fn column_changes(from: &Schema, to: &Schema, old: &str, new: &str) -> Option<Vec<ColumnChange>> {
+    fn bare(id: &str) -> String {
+        table_parts(id).pop().unwrap_or_default()
+    }
+    fn columns<'a>(schema: &'a Schema, id: &str) -> BTreeMap<String, &'a Object> {
+        schema.objects.values().filter(|o| o.kind == Some(Kind::Column) && o.owner.as_deref() == Some(id)).map(|o| (bare(&o.id), o)).collect()
+    }
+    let (old_name, new_name) = (bare(old), bare(new));
+    let (ours, theirs) = (columns(from, old), columns(to, new));
+    let side = |o: &Object| Some((o.id.clone(), o.def.clone()));
+    let mut changes: Vec<ColumnChange> = Vec::new();
+    for (n, a) in &ours {
+        match theirs.get(n) {
+            None => changes.push((side(a), None)),
+            Some(b) if b.def != swap_name(&a.def, &old_name, &new_name) => changes.push((side(a), side(b))),
+            Some(_) => {}
+        }
+    }
+    changes.extend(theirs.iter().filter(|(n, _)| !ours.contains_key(*n)).map(|(_, b)| (None, side(b))));
+    (!changes.is_empty()).then_some(changes)
 }
 
-/// How the columns of the table `old` of `from` differ from those of the table `new` of `to`, in words
-/// (`adds total, drops legacy`); None where they don't.
-pub fn column_changes(from: &Schema, to: &Schema, old: &str, new: &str) -> Option<String> {
-    let bare = |id: &str| table_parts(id).pop().unwrap_or_default();
-    let (old_name, new_name) = (bare(old), bare(new));
-    let columns = |schema: &Schema, id: &str, swap: bool| -> BTreeMap<String, String> {
-        schema.objects.values().filter(|o| o.kind == Some(Kind::Column) && o.owner.as_deref() == Some(id)).map(|o| (bare(&o.id), if swap { swap_name(&o.def, &old_name, &new_name) } else { o.def.clone() })).collect()
-    };
-    let (ours, theirs) = (columns(from, old, true), columns(to, new, false));
-    let list = |word: &str, names: Vec<&String>| (!names.is_empty()).then(|| format!("{word} {}", names.iter().map(|n| n.as_str()).collect::<Vec<_>>().join(", ")));
-    let adds = list("adds", theirs.keys().filter(|n| !ours.contains_key(*n)).collect());
-    let drops = list("drops", ours.keys().filter(|n| !theirs.contains_key(*n)).collect());
-    let changes = list("changes", ours.iter().filter(|(n, def)| theirs.get(*n).is_some_and(|d| d != *def)).map(|(n, _)| n).collect());
-    let words: Vec<String> = [adds, drops, changes].into_iter().flatten().collect();
-    (!words.is_empty()).then(|| words.join(", "))
-}
+/// A column that differs between two tables, as its id and definition in the one, in the other, or in
+/// both.
+pub type ColumnChange = (Option<(String, String)>, Option<(String, String)>);
 
 /// The objects `drops` names that a drop of their owner would take with it, but that are dropped on
 /// their own, before it, to break a circle: two tables whose foreign keys reference each other, or a
@@ -662,6 +907,89 @@ fn drops_apart(from: &Schema, drops: &BTreeSet<String>) -> BTreeSet<String> {
     }
 }
 
+/// Whether an object holds a value of the row type of the relation `rel` ([`HOLDS_ROW`]).
+fn holds_row(o: &Object, rel: &str) -> bool {
+    o.extra.iter().any(|l| l.strip_prefix(HOLDS_ROW) == Some(rel))
+}
+
+/// The relations the plan rewrites, each with the steps that do: a column whose values change (its
+/// type, its collation, a stored expression), in place, under its new name, through the change that
+/// converts it, or with the type made again under it; a column checked against its type's new
+/// check; and a column added, or made again, that writes a value into each row.
+#[allow(clippy::too_many_arguments)]
+fn rewrites(from: &Schema, to: &Schema, alterer: &dyn Alterer, alters: &BTreeMap<String, Vec<String>>, creates: &BTreeSet<String>, renames: &BTreeMap<String, (String, Vec<String>)>, converted: &BTreeMap<String, Vec<String>>, remade: &BTreeSet<String>, taken_by: &BTreeMap<String, String>) -> BTreeMap<String, BTreeSet<Op>> {
+    let mut out: BTreeMap<String, BTreeSet<Op>> = BTreeMap::new();
+    let mut add = |column: &Object, op: Op| {
+        if let Some(rel) = &column.owner {
+            out.entry(rel.clone()).or_default().insert(op);
+        }
+    };
+    let changed = |old: &str, new: &str| from.objects.get(old).zip(to.objects.get(new)).filter(|(a, b)| a.kind == Some(Kind::Column) && !alterer.keeps_values(a, b));
+    for id in alters.keys() {
+        if let Some((_, b)) = changed(id, id) {
+            add(b, Op::Alter(id.clone()));
+        }
+    }
+    for (new, (old, _)) in renames {
+        if let Some((_, b)) = changed(old, new) {
+            add(b, Op::Alter(new.clone()));
+        }
+    }
+    for (op, columns) in converted {
+        for c in columns.iter().filter_map(|c| from.objects.get(c)) {
+            add(c, Op::Alter(op.clone()));
+        }
+    }
+    // A column of a type made again (an enum that loses a label), or taken along by one (a domain
+    // over it), changes with the type's change.
+    for c in from.objects.values().filter(|c| c.kind == Some(Kind::Column) && remade.contains(&c.id) && !alters.contains_key(&c.id) && to.objects.contains_key(&c.id)) {
+        for d in c.deps.iter().filter(|d| remade.contains(*d) && from.objects.get(*d).is_some_and(|t| t.kind == Some(Kind::Type))) {
+            let step = if alters.contains_key(d) { Some(d) } else { taken_by.get(d) };
+            if let Some(step) = step.filter(|s| alters.contains_key(*s)) {
+                add(c, Op::Alter(step.clone()));
+            }
+        }
+    }
+    for id in alters.keys() {
+        if from.objects.get(id).zip(to.objects.get(id)).is_some_and(|(a, b)| alterer.validates(a, b)) {
+            for c in from.objects.values().filter(|c| c.kind == Some(Kind::Column) && c.deps.contains(id) && to.objects.contains_key(&c.id)) {
+                add(c, Op::Alter(id.clone()));
+            }
+        }
+    }
+    for c in creates.iter().map(|id| &to.objects[id]) {
+        if c.kind == Some(Kind::Column) && c.owner.as_ref().is_some_and(|w| from.objects.contains_key(w) && !creates.contains(w)) && alterer.fills(c, to) {
+            add(c, Op::Create(c.id.clone()));
+        }
+    }
+    out
+}
+
+/// Where a statement's ` set default ` is, read outside quoted names, which may hold the words.
+fn setter_at(statement: &str) -> Option<usize> {
+    const SET: &str = " set default ";
+    let mut quote: Option<char> = None;
+    statement.char_indices().find_map(|(k, c)| {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (None, '"' | '`') => quote = Some(c),
+            (None, _) if statement[k..].starts_with(SET) => return Some(k + SET.len()),
+            _ => {}
+        }
+        None
+    })
+}
+
+/// The statements of `statements` that set the column's default `set` sets, taken out of them, with
+/// what each opens with up to its default, on the table alone (`only`) or not alike.
+fn default_set_apart(statements: &mut Vec<String>, set: &str) -> Option<(String, Vec<String>)> {
+    let opening = |s: &str| setter_at(s).map(|k| s[..k].strip_prefix("alter table only ").map_or_else(|| s[..k].to_string(), |rest| format!("alter table {rest}")));
+    let at = opening(set)?;
+    let (later, now): (Vec<String>, Vec<String>) = statements.drain(..).partition(|s| opening(s).as_deref() == Some(at.as_str()));
+    *statements = now;
+    Some((set[..setter_at(set)?].to_string(), later))
+}
+
 /// The plan from `from` to `to`.
 pub fn plan(from: &Schema, to: &Schema, alterer: &dyn Alterer) -> Plan {
     plan_with(from, to, alterer, &[], &BTreeSet::new())
@@ -676,6 +1004,7 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
         let without = |s: &Schema| Schema { objects: s.objects.iter().filter(|(_, o)| o.kind != Some(Kind::Grant)).map(|(k, o)| (k.clone(), o.clone())).collect(), grants_unread: false, ..s.clone() };
         return plan_with(&without(from), &without(to), alterer, renames_stated, dropped);
     }
+    alterer.know(from, to);
     // The renames are decided first, once, for this planner and for the alterer, whose table
     // statements (MySQL's alter table, SQLite's rebuild) write them. A column that goes while one of
     // the same definition comes, alone in its table with that definition, is renamed, keeping its
@@ -748,12 +1077,18 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
     // times…): renamed, its type changed as the new one's (a change that loses values still needs
     // --drop). Across families (text to a date), they are two columns unless --rename says so.
     let tables: BTreeSet<&String> = gone.iter().map(|(_, (t, _))| t).filter(|t| to.objects.contains_key(*t)).collect();
+    // Across families, the one that goes and the one that comes, which the person settles.
+    let mut across: Vec<(String, String)> = Vec::new();
     for table in tables {
         let paired_old: BTreeSet<&String> = decided.values().map(|(old, _)| old).collect();
         let left: Vec<&String> = gone.iter().filter(|(id, (t, _))| t == table && !dropped.contains(id) && !stated.contains(id) && !paired_old.contains(id)).map(|(id, _)| id).collect();
         let came: Vec<&String> = come.iter().filter(|(id, (t, _))| t == table && !decided.contains_key(id)).map(|(id, _)| id).collect();
-        if left.len() == 1 && came.len() == 1 && family(&from.objects[left[0]].def) == family(&to.objects[came[0]].def) {
-            decided.insert(came[0].clone(), (left[0].clone(), false));
+        if left.len() == 1 && came.len() == 1 {
+            if family(&from.objects[left[0]].def) == family(&to.objects[came[0]].def) {
+                decided.insert(came[0].clone(), (left[0].clone(), false));
+            } else if parent_of(&from.objects[table.as_str()]).is_none() {
+                across.push((left[0].clone(), came[0].clone()));
+            }
         }
     }
     follow(&mut decided, &mut followers);
@@ -793,10 +1128,52 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
     let mut drops: BTreeSet<String> = BTreeSet::new();
     let mut creates: BTreeSet<String> = BTreeSet::new();
     let mut alters: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    // Altered in a way a view, rule, policy or trigger on it blocks, and of those, made again.
+    // Altered in a way that what depends on it can block (`Alterer::refused_by`), and of those, made again.
     let mut blocking: BTreeSet<String> = BTreeSet::new();
     let mut remade: BTreeSet<String> = BTreeSet::new();
+    // What the server renames with a renamed column (a key on it, a foreign key to it), whose
+    // definition then is the target's, stays as it is, with the renamed columns it needs.
+    let renamed_columns: BTreeMap<String, String> = decided.iter().map(|(new, (old, _))| (old.clone(), new.clone())).collect();
+    let mut kept_through: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (id, a) in &from.objects {
+        if let Some(b) = to.objects.get(id).filter(|b| a.def != b.def) {
+            let under: Vec<String> = a.deps.iter().filter(|d| renamed_columns.contains_key(*d)).cloned().collect();
+            // Not on a table with partitions or children, whose copies of it keep names made from
+            // the old column's, nor on a column renamed with its parent's.
+            let parented = a.owner.as_deref().is_some_and(|t| [from, to].iter().any(|s| s.objects.values().any(|o| o.kind == Some(Kind::Table) && parent_of(o).as_deref() == Some(t))));
+            let follows = under.iter().any(|old| followers.contains(&renamed_columns[old]));
+            // Nor where a column it holds changes its values (its type, its collation, a stored
+            // expression), which the server may refuse under it.
+            let changes = a.deps.iter().filter(|d| from.objects.get(*d).is_some_and(|c| c.kind == Some(Kind::Column))).any(|d| to.objects.get(renamed_columns.get(d).unwrap_or(d)).is_none_or(|c| !alterer.keeps_values(&from.objects[d], c)));
+            if !under.is_empty() && !parented && !follows && !changes && alterer.renamed_under(a, &renamed_columns).is_some_and(|d| d == b.def) {
+                kept_through.insert(id.clone(), under);
+                continue;
+            }
+            if alterer.keeps(a, b) {
+                continue;
+            }
+        }
+        // A partitioned table (Postgres's) whose definition changes only by its own columns' new names (its partition key's,
+        // which Postgres renames with the column, in the table and in each partition) is kept by
+        // the renames, where making it again would drop its rows: where each renamed column of the
+        // key keeps its values, as a key's column can't change type, and each partition stays
+        // attached to it.
+        if let Some(b) = to.objects.get(id).filter(|b| a.kind == Some(Kind::Table) && a.def != b.def && a.def.contains(" partition by ") && b.def.contains(" partition by ")) {
+            let prefix = format!("column {}.", id.strip_prefix("table ").unwrap_or(id));
+            let own: Vec<(&String, &String)> = renamed_columns.iter().filter(|(old, _)| old.starts_with(&prefix)).collect();
+            // Each name as the ids write it, which is as the definition does.
+            let swapped = own.iter().fold(a.def.clone(), |def, (old, new)| renamed_identifier(&def, &old[prefix.len()..], new.strip_prefix(&prefix).unwrap_or(new)));
+            // The key's columns can't change type; the others change as any column does.
+            let key = a.def.split_once(" partition by ").map_or("", |(_, k)| k);
+            let in_key = |old: &str| renamed_identifier(key, old, "\u{1}") != key;
+            let keeps = own.iter().filter(|(old, _)| in_key(&old[prefix.len()..])).all(|(old, new)| to.objects.get(*new).is_some_and(|n| alterer.keeps_values(&from.objects[*old], n)));
+            // A partition made at run time, which the target doesn't declare, stays attached too.
+            let attached = from.objects.iter().filter(|(_, o)| o.kind == Some(Kind::Table) && parent_of(o).as_deref() == Some(id.as_str())).all(|(p, _)| left.contains(p) || to.objects.get(p).is_some_and(|o| parent_of(o).as_deref() == Some(id.as_str())));
+            if !own.is_empty() && swapped == b.def && keeps && attached {
+                kept_through.insert(id.clone(), own.iter().map(|(old, _)| (*old).clone()).collect());
+                continue;
+            }
+        }
         match to.objects.get(id) {
             None if left.contains(id) => {}
             None => {
@@ -805,7 +1182,7 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
             Some(b) if a.def != b.def => match (&b.change, alterer.alter(a, b)) {
                 (Change::Alter { blocks }, Some(statements)) => {
                     let remakes = alterer.remakes(a, b);
-                    if *blocks || remakes {
+                    if (*blocks && alterer.blocks(a, b)) || remakes {
                         blocking.insert(id.clone());
                     }
                     if remakes {
@@ -875,8 +1252,16 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
         let Some(mut statements) = alterer.rename(&from.objects[old_id], &to.objects[new_id]) else { continue };
         let _ = was_stated;
         if from.objects[old_id].def != to.objects[new_id].def {
+            // What the rename already did, such as a Postgres not null renamed with its column, the
+            // change would do again, on a name no longer there.
             match alterer.alter(&from.objects[old_id], &to.objects[new_id]) {
-                Some(more) => statements.extend(more),
+                Some(more) => {
+                    for s in more {
+                        if !statements.contains(&s) {
+                            statements.push(s);
+                        }
+                    }
+                }
                 None => continue,
             }
         }
@@ -895,9 +1280,40 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
             renames.insert(new_id.clone(), (old_id.clone(), statements));
         }
     }
+    // An index of a table that goes while one alike but for its name comes is renamed, which builds
+    // nothing: where each is the other's only match, nothing hangs on either (a comment, a setting,
+    // a key that references it), and the new name is no relation's in the schema the plan starts from.
+    let held_by = |s: &Schema, id: &str| s.objects.values().any(|o| o.owner.as_deref() == Some(id) || o.deps.contains(id) || o.goes_with.as_deref() == Some(id));
+    let plain_index = |s: &Schema, id: &str| s.objects.get(id).is_some_and(|o| o.kind == Some(Kind::Index) && o.goes_with.is_none() && o.after.is_empty() && !o.def.contains('\n') && !held_by(s, id));
+    // A constraint's name is its index's too.
+    let names_in = |s: &Schema, but: &str| -> BTreeSet<String> { s.objects.values().filter(|o| o.id != but && matches!(o.kind, Some(Kind::Table | Kind::View | Kind::Sequence | Kind::Index | Kind::Constraint))).filter_map(|o| o.id.split_once(' ').map(|(_, n)| last_written(n))).collect() };
+    let named_relations = names_in(from, "");
+    let gone_indexes: Vec<String> = drops.iter().filter(|id| !to.objects.contains_key(id.as_str()) && plain_index(from, id.as_str()) && !renames.values().any(|(old, _)| old == *id)).cloned().collect();
+    let come_indexes: Vec<String> = creates.iter().filter(|id| !from.objects.contains_key(id.as_str()) && plain_index(to, id.as_str()) && !renames.contains_key(id.as_str())).cloned().collect();
+    let alike = |old: &str, new: &str| from.objects[old].owner == to.objects[new].owner && alterer.renames_as(&from.objects[old], &to.objects[new]);
+    let mut index_renames = Vec::new();
+    for old_id in &gone_indexes {
+        let [new_id] = come_indexes.iter().filter(|n| alike(old_id.as_str(), n.as_str())).collect::<Vec<&String>>()[..] else { continue };
+        // Nor where the target gives the old name to something else, which the plan may make first.
+        let old_name = last_written(old_id.strip_prefix("index ").unwrap_or(old_id));
+        if gone_indexes.iter().filter(|o| alike(o.as_str(), new_id.as_str())).count() != 1 || named_relations.contains(&last_written(new_id.strip_prefix("index ").unwrap_or(new_id))) || names_in(to, new_id).contains(&old_name) {
+            continue;
+        }
+        if let Some(statements) = alterer.rename(&from.objects[old_id], &to.objects[new_id]) {
+            index_renames.push((new_id.clone(), (old_id.clone(), statements)));
+        }
+    }
+    renames.extend(index_renames);
     for (new_id, (old_id, _)) in &renames {
         drops.remove(old_id);
         creates.remove(new_id);
+    }
+    // One whose column the plan doesn't rename after all (its table made again) is made again.
+    for (id, under) in &kept_through {
+        if !under.iter().all(|old| renames.values().any(|(o, _)| o == old)) {
+            drops.insert(id.clone());
+            creates.insert(id.clone());
+        }
     }
 
     // Whatever depends on an object dropped and created again goes and comes back with it, and so
@@ -1002,10 +1418,11 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
                         continue;
                     }
                 }
-                // A blocking change refuses only views, rules, policies and triggers on it; the server
-                // rebuilds an index or a constraint itself. A column of a type changed so changes
-                // type too, and so blocks what is on it.
-                if !replaced && d.kind == Some(Kind::Column) && !owned {
+                // A blocking change refuses what its alterer says (views, rules, policies and triggers
+                // on it, where the server rebuilds an index or a constraint itself). A column of a type
+                // changed so changes type too, and so blocks what is on it, but for one the alterer says
+                // the change refuses, as SQL Server's computed columns refuse a change to what they read.
+                if !replaced && d.kind == Some(Kind::Column) && !owned && !alterer.refused_by(d) {
                     // What the column takes off around the change (a child's own default under its
                     // parent's retype) and puts back.
                     if !drops.contains(*dependent) {
@@ -1055,7 +1472,7 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
                         continue;
                     }
                 }
-                if !replaced && !owned && !made_again && !matches!(d.kind, Some(Kind::View | Kind::Rule | Kind::Policy | Kind::Trigger)) {
+                if !replaced && !owned && !made_again && !alterer.refused_by(d) {
                     continue;
                 }
                 if !replaced && owned {
@@ -1075,6 +1492,48 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
                 }
             }
         }
+        // What holds a value of the row of a relation the plan rewrites, which the server refuses
+        // under the rewrite: a function or a view goes and comes back around it (and what is on it
+        // with it), and a column's default is taken off, but where the column is moved to another
+        // type and back, which takes it off itself.
+        let mut held: Vec<String> = Vec::new();
+        for rel in rewrites(from, to, alterer, &alters, &creates, &renames, &converted, &remade, &taken_by).keys() {
+            for h in from.objects.values().filter(|h| holds_row(h, rel)) {
+                if h.kind != Some(Kind::Column) {
+                    if to.objects.contains_key(&h.id) && !(drops.contains(&h.id) && creates.contains(&h.id)) {
+                        held.push(h.id.clone());
+                    }
+                    continue;
+                }
+                let moved = converted.values().flatten().any(|c| *c == h.id);
+                // A column renamed has it taken off under its old name and set under its new.
+                let now = renames.iter().find(|(_, (old, _))| *old == h.id).map_or(h.id.clone(), |(new, _)| new.clone());
+                if let Some(hook) = to.objects.get(&now).filter(|_| !moved && !drops.contains(&h.id)).and_then(|t| alterer.unhook(h, t)) {
+                    let on = hooks.entry(now).or_default();
+                    for s in hook.0 {
+                        if !on.0.contains(&s) {
+                            on.0.push(s);
+                        }
+                    }
+                    for s in hook.1 {
+                        if !on.1.contains(&s) {
+                            on.1.push(s);
+                        }
+                    }
+                }
+            }
+        }
+        if !held.is_empty() {
+            for h in held {
+                alters.remove(&h);
+                drops.insert(h.clone());
+                creates.insert(h.clone());
+                if seen.insert(h.clone()) {
+                    queue.push(h);
+                }
+            }
+            continue;
+        }
         // An index renamed under one the plan makes again goes with it, as the server drops a
         // partition's index with its table's: the target's is made then, under its name.
         let undone: Vec<String> = renames.iter().filter(|(_, (old, _))| from.objects[old].kind == Some(Kind::Index) && from.objects[old].goes_with.as_ref().is_some_and(|w| drops.contains(w))).map(|(new, _)| new.clone()).collect();
@@ -1089,6 +1548,25 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
                 queue.push(old_id);
             }
         }
+    }
+
+    // What the plan drops, itself or with its owner (an index's statistics, the index made again),
+    // is taken off and put back around no change: it is made as the target has it after.
+    hooks.retain(|id, _| !drops.contains(id) && !owners(from, id).iter().any(|w| drops.contains(*w)));
+
+    // A revoke of what an object is given as it is made is made only with its owner, or with the
+    // change of the column that makes it (an identity's sequence), and dropped only with its owner:
+    // an object already there was never given it. One made is kept even where what gives it is new,
+    // since the role the plan runs as makes the object, under its own default privileges.
+    let as_made = |o: &Object| o.extra.iter().any(|l| l == AS_MADE);
+    let made = |w: &String| creates.contains(w) || (alters.contains_key(w) && to.objects.get(w).is_some_and(|c| c.kind == Some(Kind::Column)));
+    let unmade: Vec<String> = creates.iter().filter(|id| to.objects.get(*id).is_some_and(|o| as_made(o) && o.owner.as_ref().is_none_or(|w| !made(w)))).cloned().collect();
+    let undropped: Vec<String> = drops.iter().filter(|id| from.objects.get(*id).is_some_and(|o| as_made(o) && o.owner.as_ref().is_none_or(|w| !drops.contains(w)))).cloned().collect();
+    for id in unmade {
+        creates.remove(&id);
+    }
+    for id in undropped {
+        drops.remove(&id);
     }
 
     // An object goes with its owner: a dropped table's columns need no statement of their own, and
@@ -1106,11 +1584,13 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
     // plan makes too is made by name, before that one attaches it.
     let created_with_owner = |id: &str| {
         let o = &to.objects[id];
-        o.inline && o.owner.as_deref().is_some_and(|w| creates.contains(w)) && o.goes_with.as_deref().is_none_or(|g| !creates.contains(g))
+        o.inline && o.owner.as_deref().is_some_and(|w| creates.contains(w)) && o.goes_with.as_deref().is_none_or(|g| !creates.contains(g)) && !given_by_new(o, to, &creates)
     };
 
     // A column whose new default calls a function the plan makes, which reads the column, changes
-    // first, the function is made, and then the default is set.
+    // first, the function is made, and then the default is set. So does one whose new default holds
+    // the row of a relation the plan rewrites, whose rewrite it would refuse while set.
+    let rewritten: BTreeSet<String> = rewrites(from, to, alterer, &alters, &creates, &renames, &converted, &remade, &taken_by).into_keys().collect();
     let mut deferred: BTreeSet<String> = BTreeSet::new();
     for (id, statements) in alters.iter_mut() {
         let (Some(a), Some(b)) = (from.objects.get(id), to.objects.get(id)) else { continue };
@@ -1119,16 +1599,36 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
         // name too while both stand: it goes before that one is dropped, and comes back after.
         let base = |f: &str| f.split('(').next().unwrap_or(f).to_string();
         let swapped = b.deps.iter().any(|g| creates.contains(g) && to.objects.get(g).is_some_and(|g| g.kind == Some(Kind::Function)) && a.deps.iter().any(|f| f != g && drops.contains(f) && !creates.contains(f) && base(f) == base(g)));
-        if b.kind != Some(Kind::Column) || !(calls_back || swapped) {
+        let holds = rewritten.iter().any(|rel| holds_row(b, rel));
+        if b.kind != Some(Kind::Column) || !(calls_back || swapped || holds) {
             continue;
         }
         let Some((unset, set)) = alterer.unhook(a, b) else { continue };
         let Some(set) = set.into_iter().next() else { continue };
-        let Some(at) = set.find(" set default ").map(|k| set[..k + 13].to_string()) else { continue };
-        let (later, now): (Vec<String>, Vec<String>) = statements.drain(..).partition(|s| s.starts_with(&at));
-        *statements = now;
-        hooks.insert(id.clone(), (if swapped { unset } else { vec![] }, if later.is_empty() { vec![set] } else { later }));
+        let Some((at, later)) = default_set_apart(statements, &set) else { continue };
+        // What takes the default off already (its old one holding a row) stays.
+        let on = hooks.entry(id.clone()).or_default();
+        for s in if swapped { unset } else { vec![] } {
+            if !on.0.contains(&s) {
+                on.0.push(s);
+            }
+        }
+        on.1.retain(|s| !s.starts_with(&at));
+        on.1.extend(if later.is_empty() { vec![set] } else { later });
         deferred.insert(id.clone());
+    }
+    // A column renamed whose new default holds such a row has it set apart under its new name too.
+    for (new_id, (old_id, statements)) in renames.iter_mut() {
+        let (Some(a), Some(b)) = (from.objects.get(old_id.as_str()), to.objects.get(new_id.as_str())) else { continue };
+        if b.kind != Some(Kind::Column) || !rewritten.iter().any(|rel| holds_row(b, rel)) {
+            continue;
+        }
+        let Some(set) = alterer.unhook(a, b).and_then(|(_, set)| set.into_iter().next()) else { continue };
+        let Some((at, later)) = default_set_apart(statements, &set) else { continue };
+        let on = hooks.entry(new_id.clone()).or_default();
+        on.1.retain(|s| !s.starts_with(&at));
+        on.1.extend(if later.is_empty() { vec![set] } else { later });
+        deferred.insert(new_id.clone());
     }
 
     let mut ops: Vec<Op> = Vec::new();
@@ -1168,6 +1668,8 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
     }
     // The objects whose change lets go of what of them something else holds.
     let releases = |id: &str| -> bool { alters.contains_key(id) && from.objects.get(id).zip(to.objects.get(id)).is_some_and(|(a, b)| alterer.releases(a, b)) };
+    // The objects whose change binds their columns to another (a table made a table of a type).
+    let binds = |id: &str| -> bool { alters.contains_key(id) && from.objects.get(id).zip(to.objects.get(id)).is_some_and(|(a, b)| alterer.binds(a, b)) };
     // What of a table its change may let go of: its indexes, and the columns it takes from another.
     let held_by_another = |d: &str| from.objects.get(d).is_some_and(|o| o.kind == Some(Kind::Index) || (o.kind == Some(Kind::Column) && o.deps.iter().any(|x| from.objects.get(x).is_some_and(|c| c.kind == Some(Kind::Column) && c.owner != o.owner))));
     // The edges: an op runs after every op in `after[op]`.
@@ -1196,6 +1698,15 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
         }
         None
     };
+    // The changes that drop copies of another object themselves, by what those copies depend on.
+    let mut copies_need: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (k, op) in ops.iter().enumerate() {
+        let Op::Alter(id) = op else { continue };
+        let (Some(f), Some(t)) = (from.objects.get(id), to.objects.get(id)) else { continue };
+        for d in alterer.copies_read(f, t) {
+            copies_need.entry(d).or_default().push(k);
+        }
+    }
     for (k, op) in ops.iter().enumerate() {
         match op {
             Op::Create(id) | Op::Alter(id) => {
@@ -1203,10 +1714,10 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
                 // After what it depends on, and its owner, exist as the target has them; a created
                 // table waits for its inline columns' dependencies too, and an object on a column
                 // waits for what the column's type is (an enum changed in place).
-                let mut needs: BTreeSet<&String> = o.deps.iter().collect();
+                let mut needs: BTreeSet<&String> = o.deps.iter().chain(&o.casts).collect();
                 for d in &o.deps {
                     if let Some(c) = to.objects.get(d).filter(|c| c.kind == Some(Kind::Column)) {
-                        needs.extend(c.deps.iter());
+                        needs.extend(c.deps.iter().chain(&c.casts));
                     }
                 }
                 // A column a table is to take from another (a parent's), on a table the plan
@@ -1298,6 +1809,11 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
                             after[k].insert(j);
                         }
                     }
+                    for d in alterer.waits_for_drops(f, o) {
+                        if let Some(j) = drop_of(&d).filter(|j| *j != k) {
+                            after[k].insert(j);
+                        }
+                    }
                 }
                 // A change that makes objects itself needs what they need, but for what is its own
                 // or what it makes too.
@@ -1343,11 +1859,25 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
                     }
                 }
                 // A change that converts columns after their tables leave what held them (a typed
-                // table's type), which refused the conversion.
+                // table's type), which refused the conversion: but for a table's own column, where the
+                // table's change binds it to a type, which converts nothing after.
                 if matches!(op, Op::Alter(_)) {
                     for c in converted.get(id.as_str()).into_iter().flatten() {
-                        if let Some(j) = from.objects.get(c).and_then(|c| c.owner.clone()).filter(|w| releases(w)).and_then(|w| find(Op::Alter(w))) {
+                        if let Some(j) = from.objects.get(c).and_then(|c| c.owner.clone()).filter(|w| releases(w) && !(binds(w) && !held_by_another(c))).and_then(|w| find(Op::Alter(w))) {
                             after[k].insert(j);
+                        }
+                    }
+                }
+                // And a table that comes to be held so (made a table of a type) after the changes
+                // that convert its own columns; one another held waits for the table to leave it.
+                if let (Op::Alter(_), Some(f)) = (op, from.objects.get(id.as_str())) {
+                    if alterer.binds(f, o) {
+                        for (x, columns) in &converted {
+                            if x != id && columns.iter().any(|c| from.objects.get(c).is_some_and(|c| c.owner.as_deref() == Some(id.as_str())) && !(releases(id) && held_by_another(c))) {
+                                if let Some(j) = find(Op::Alter(x.clone())) {
+                                    after[k].insert(j);
+                                }
+                            }
                         }
                     }
                 }
@@ -1361,7 +1891,7 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
                 }
                 for c in to.objects.values() {
                     if c.inline && c.owner.as_deref() == Some(id.as_str()) && matches!(op, Op::Create(_)) && created_with_owner(&c.id) {
-                        needs.extend(c.deps.iter().filter(|d| *d != id));
+                        needs.extend(c.deps.iter().chain(&c.casts).filter(|d| *d != id));
                     }
                 }
                 for d in needs {
@@ -1377,7 +1907,12 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
                     }
                     // Unless that change drops what this one is on, which this one changes before.
                     let before_it = matches!(op, Op::Alter(_)) && taken_by.iter().any(|(a, t)| t == d && !to.objects.contains_key(a) && from.objects.get(id.as_str()).is_some_and(|f| f.deps.contains(a)));
-                    if let Some(j) = create_of(d).filter(|_| !before_it) {
+                    // Or its database needs nothing of that change first.
+                    let needless = |j: usize| match (op, &ops[j]) {
+                        (Op::Alter(_) | Op::Create(_), Op::Alter(x)) => from.objects.get(x).zip(to.objects.get(x)).is_some_and(|(a, b)| alterer.runs_before(o, a, b)),
+                        _ => false,
+                    };
+                    if let Some(j) = create_of(d).filter(|j| !before_it && !needless(*j)) {
                         if j != k {
                             after[k].insert(j);
                         }
@@ -1415,11 +1950,13 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
                 }
                 // An alter after the changes of what stops depending on it (a column moved to
                 // another enum, before the one it leaves is made again), but for what moves to an
-                // object the change makes again.
+                // object the change makes again, and where its database needs nothing of that
+                // change first (a SQLite rebuild that makes the table again with it).
                 if matches!(op, Op::Alter(_)) {
                     for dependent in dependents.get(id.as_str()).into_iter().flatten() {
                         let leaves = from.objects[*dependent].deps.contains(id) && to.objects.get(*dependent).is_some_and(|d| !d.deps.contains(id) && !d.deps.iter().any(|x| taken_by.get(x) == Some(id)));
-                        if let Some(j) = find(Op::Alter(dependent.to_string())).filter(|_| leaves) {
+                        let needless = || to.objects.get(*dependent).is_some_and(|d| alterer.runs_before(o, &from.objects[*dependent], d));
+                        if let Some(j) = find(Op::Alter(dependent.to_string())).filter(|_| leaves && !needless()) {
                             after[k].insert(j);
                         }
                     }
@@ -1520,6 +2057,11 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
                         after[k].insert(j);
                     }
                 }
+                // After a change that drops copies depending on it (a table leaving a parent whose
+                // check calls it, the table's copy of which is its own too).
+                for j in copies_need.get(id.as_str()).into_iter().flatten().filter(|j| **j != k) {
+                    after[k].insert(*j);
+                }
                 // After the drops of what it owns that go on their own, before it.
                 for owned in with_owned(from, id).into_iter().filter(|o| *o != id.as_str()) {
                     if let Some(j) = find(Op::Drop(owned.to_string())) {
@@ -1605,6 +2147,34 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
         }
     }
 
+    // A rewrite of a relation after what holds a value of its row goes (or takes its default off),
+    // and before what holds one comes back (or sets its default again). Before the rule below,
+    // which then leaves a function made after such a rewrite alone.
+    for (rel, steps) in rewrites(from, to, alterer, &alters, &creates, &renames, &converted, &remade, &taken_by) {
+        for k in steps.into_iter().filter_map(|step| find(step)) {
+            for h in from.objects.values().filter(|h| holds_row(h, &rel)) {
+                // A column renamed takes its default off before its rename.
+                let now = renamed_as.get(h.id.as_str()).copied().unwrap_or(h.id.as_str());
+                let unhook = find(Op::Unhook(now.to_string()));
+                if let Some((u, r)) = unhook.zip(find(Op::Alter(now.to_string()))).filter(|_| now != h.id) {
+                    after[r].insert(u);
+                }
+                for j in [drop_of(&h.id), unhook].into_iter().flatten().filter(|j| *j != k) {
+                    after[k].insert(j);
+                }
+            }
+            for h in to.objects.values().filter(|h| holds_row(h, &rel)) {
+                // A column made with its table, by the table's create. A column's own change waits
+                // for nothing here where its default is set apart, which does.
+                let made = find(Op::Create(h.id.clone())).or_else(|| h.owner.clone().and_then(|w| find(Op::Create(w))));
+                let changed = find(Op::Alter(h.id.clone())).filter(|_| h.kind != Some(Kind::Column) || !deferred.contains(&h.id));
+                for j in [made, changed, find(Op::Rehook(h.id.clone()))].into_iter().flatten().filter(|j| *j != k) {
+                    after[j].insert(k);
+                }
+            }
+        }
+    }
+
     // What runs a function as it is made (a default or a generated column filling the rows, an
     // index, a check, a domain, a materialized view) waits for every function the plan makes: the
     // one it calls may call others, which no record names (a body the server keeps as text). Where
@@ -1639,6 +2209,18 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
         }
     }
 
+    // Where the plan commits partway (an enum's labels added before what uses them), the change that
+    // commits needs nothing but its type, which is there, and everything else runs after it: what
+    // commits first is the labels alone, so a deploy or a push that stops after it has dropped
+    // nothing, nor left an object to make again in a migration it never ran.
+    let commits: BTreeSet<usize> = (0..ops.len()).filter(|k| matches!(&ops[*k], Op::Alter(id) if alters[id].iter().any(|s| s == COMMIT))).collect();
+    for &k in &commits {
+        after[k].clear();
+        for other in (0..ops.len()).filter(|o| !commits.contains(o)) {
+            after[other].insert(k);
+        }
+    }
+
     // Kahn's order, taking the ready op of the earliest kind (drops first, then changes, then
     // creates), so the plan reads in the order a person would write it.
     let rank = |op: &Op| -> (u8, i32, String) {
@@ -1661,6 +2243,19 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
     }
 
     let mut plan = Plan::default();
+    // A pair across families, where a rename could change the column's type in place.
+    for (old_id, new_id) in &across {
+        let (a, b) = (&from.objects[old_id], &to.objects[new_id]);
+        if alterer.alter(a, b).is_some() {
+            plan.pairs.push((old_id.clone(), last_written(new_id), (a.def.clone(), b.def.clone()), alterer.narrows(a, b)));
+        }
+    }
+    // What a change in place drops with its rows.
+    for id in alters.keys() {
+        if let (Some(a), Some(b)) = (from.objects.get(id), to.objects.get(id)) {
+            plan.losses.extend(alterer.loses(a, b));
+        }
+    }
     // A column kept, or renamed, whose type changes so that values are lost without failing.
     for (id, a) in from.objects.iter().filter(|(_, o)| o.kind == Some(Kind::Column)) {
         let to_id = renames.iter().find(|(_, (old, _))| old == id).map(|(new, _)| new).unwrap_or(id);
@@ -1674,6 +2269,26 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
             }
         }
     }
+    // And one whose values another object's change converts, the column itself kept as it is.
+    for (id, a) in from.objects.iter().filter(|(id, o)| o.kind != Some(Kind::Column) && alters.contains_key(*id)) {
+        let Some(b) = to.objects.get(id) else { continue };
+        for (column, why) in alterer.narrows_columns(a, b) {
+            if !drops.contains(&column) && !plan.narrowings.iter().any(|(c, _)| *c == column) {
+                plan.narrowings.push((column, why));
+            }
+        }
+    }
+    // What can't be made again, and why, where the op would make it: the object itself, changed in
+    // place or set again, or made, with each object made inside its owner's statement.
+    let refused = |id: &str, made: bool| -> Option<(String, String)> {
+        let read_again = made || from.objects.get(id).zip(to.objects.get(id)).is_none_or(|(a, b)| alterer.reads_again(a, b));
+        let own = to.objects.get(id).and_then(|o| o.unmakeable.clone()).filter(|_| read_again).map(|why| (id.to_string(), why));
+        own.or_else(|| {
+            made.then(|| to.objects.values().find(|c| c.inline && c.owner.as_deref() == Some(id) && created_with_owner(&c.id) && c.unmakeable.is_some())).flatten().map(|c| (c.id.clone(), c.unmakeable.clone().unwrap_or_default()))
+        })
+    };
+    // What the order has written before each op, which a change written where it runs reads.
+    let mut written = Written::default();
     for k in order {
         match &ops[k] {
             Op::Drop(id) => {
@@ -1681,18 +2296,47 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
                 // A table or column dropped loses its rows, made again or not; a column whose table
                 // goes is the table's loss.
                 let in_lost_table = o.kind == Some(Kind::Column) && o.owner.as_ref().is_some_and(|t| drops.contains(t));
-                // A foreign table's rows are its server's.
+                // A computed column (an extra line `computed`) loses nothing: its values are its expression's.
+                let computed = o.extra.iter().any(|l| l == "computed");
+                // A foreign table's rows are its server's, and an external-content index's its
+                // content table's, unless it is made again as a table that holds its own.
                 let table = if o.kind == Some(Kind::Column) { o.owner.as_ref().and_then(|t| from.objects.get(t)) } else { Some(o) };
-                let foreign = table.is_some_and(|t| t.extra.iter().any(|l| l.starts_with("shape foreign")));
-                // A generated column's values are its expression's, which loses nothing.
-                let generated = o.extra.iter().any(|l| l == GENERATED);
-                if matches!(o.kind, Some(Kind::Table | Kind::Column)) && !in_lost_table && !foreign && !generated {
+                let elsewhere = |t: &Object| t.extra.iter().any(|l| l == ROWS_ELSEWHERE);
+                let foreign = table.is_some_and(|t| t.extra.iter().any(|l| l.starts_with("shape foreign")) || (elsewhere(t) && to.objects.get(&t.id).is_none_or(elsewhere)));
+                // A generated column's values are its expression's, which loses nothing, and so
+                // are those of a column held from one (a partition's).
+                let marked = |c: &Object| c.extra.iter().any(|l| l == GENERATED);
+                let generated = marked(o) || (o.kind == Some(Kind::Column) && o.deps.iter().any(|d| from.objects.get(d).is_some_and(|c| c.kind == Some(Kind::Column) && c.owner != o.owner && marked(c))));
+                if matches!(o.kind, Some(Kind::Table | Kind::Column)) && !in_lost_table && !foreign && !computed && !generated {
                     plan.losses.push(id.clone());
                 }
                 plan.statements.extend(o.drop.clone());
             }
+            Op::Alter(id) if refused(id, false).is_some() => {
+                let (id, why) = refused(id, false).unwrap_or_default();
+                plan.statements.push(format!("-- {} can't be made again. {why}.", last_written(&id)));
+                plan.unmakeable.push((id, why));
+                continue;
+            }
+            // A default set again after a rewrite is read again from its text.
+            Op::Rehook(id) if refused(id, true).is_some() => {
+                let (id, why) = refused(id, true).unwrap_or_default();
+                plan.statements.push(format!("-- {} can't be made again. {why}.", last_written(&id)));
+                plan.unmakeable.push((id, why));
+                continue;
+            }
+            Op::Create(id) if refused(id, true).is_some() => {
+                let (id, why) = refused(id, true).unwrap_or_default();
+                plan.statements.push(format!("-- {} can't be made again. {why}.", last_written(&id)));
+                plan.unmakeable.push((id, why));
+                continue;
+            }
             Op::Alter(id) => {
-                if let Some((old_id, _)) = renames.get(id).filter(|(old_id, _)| !stated.contains(old_id) && !followers.contains(id)) {
+                if let Some((old_id, _)) = renames.get(id).filter(|_| !followers.contains(id)) {
+                    plan.renamed.push((old_id.clone(), id.clone()));
+                }
+                // A column's, which keeps its rows: an index renamed holds none, and is no guess.
+                if let Some((old_id, _)) = renames.get(id).filter(|(old_id, _)| !stated.contains(old_id) && !followers.contains(id) && from.objects[old_id].kind == Some(Kind::Column)) {
                     // The guess is written down with what to write instead, should the two columns
                     // be two: the old one's drop and the new one's add.
                     let new_name = last_written(id);
@@ -1705,9 +2349,10 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
                         plan.statements.extend(instead.iter().map(|s| format!("--   {};", s.trim_end())));
                     }
                     let (a, b) = (&from.objects[old_id].def, &to.objects[id].def);
-                    plan.renames.push((old_id.clone(), new_name, (a != b).then(|| definition_change(a, b))));
+                    plan.renames.push((old_id.clone(), new_name, (a != b).then(|| (a.clone(), b.clone()))));
                 }
-                plan.statements.extend(alters[id].iter().cloned());
+                let after = from.objects.get(id).zip(to.objects.get(id)).and_then(|(a, b)| alterer.alter_after(a, b, &written));
+                plan.statements.extend(after.unwrap_or_else(|| alters[id].clone()));
             }
             Op::Create(id) => {
                 let o = &to.objects[id];
@@ -1719,6 +2364,12 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
             Op::Unhook(id) => plan.statements.extend(hooks[id].0.iter().cloned()),
             Op::Rehook(id) => plan.statements.extend(hooks[id].1.iter().cloned()),
         }
+        match &ops[k] {
+            Op::Drop(id) => written.dropped.insert(id.clone()),
+            Op::Alter(id) => written.altered.insert(id.clone()),
+            Op::Create(id) => written.created.insert(id.clone()),
+            Op::Unhook(_) | Op::Rehook(_) => false,
+        };
     }
     alterer.finish(&mut plan.statements);
     plan

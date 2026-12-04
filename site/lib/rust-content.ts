@@ -38,7 +38,7 @@ export function rustContent(source: string): string {
 }
 
 /**
- * Every file of content/ through rustContent before fumadocs-mdx compiles it, which reads the code
+ * Every file of content/ through rustContent before Darjeeling compiles it, which reads the code
  * Vite hands it: its own transform is ordered `pre` too, so this plugin goes first in the list.
  */
 export function rustContentPlugin(): Plugin {

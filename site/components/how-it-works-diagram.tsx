@@ -13,12 +13,12 @@ const mono = 'var(--font-code), ui-monospace, monospace';
 const sans = 'var(--font-text), ui-sans-serif, system-ui, sans-serif';
 
 const label =
-  'How Reylo types a .sql import. TypeScript 7.1 hands the .sql file to Reylo, its content mapper. Reylo has your database (Postgres, MySQL or SQLite) prepare the statement without running it, reads the catalog, and gives TypeScript the types of its parameters and result.';
+  'How Reylo types a .sql import. TypeScript 7.1 hands the .sql file to Reylo, its content mapper. Reylo has your database (Postgres, MySQL, SQLite, ClickHouse, or SQL Server) prepare the statement without running it, reads the catalog, and gives TypeScript the types of its parameters and result.';
 
 const nodes = [
   { title: 'TypeScript 7.1', note: 'tsc and the editor' },
   { title: 'Reylo', note: 'content mapper', accent: true },
-  { title: 'your database', note: 'Postgres, MySQL or SQLite' },
+  { title: 'your database', note: 'Postgres, MySQL, SQLite, and more' },
 ];
 
 // What goes along each leg between two nodes: the request, then the answer.
@@ -125,7 +125,7 @@ function Stack({ w }: { w: number }) {
 const stackHeight = 3 * 64 + 2 * 72;
 
 /** The widths of the three nodes in the row, each wide enough for its note. */
-const rowWidths = [140, 124, 176];
+const rowWidths = [128, 116, 236];
 const rowHeight = 72;
 
 /**
@@ -180,9 +180,17 @@ function Narrow() {
  * and the types that come back. A container query picks the form: the wide one from a 588px column
  * (drawn for the page's 672px, where its text is the size it was drawn at, and no smaller than
  * 10.5px at 588px), and the stacked one below that, kept to 400px so that it does not grow larger
- * than the page's text on a small tablet.
+ * than the page's text on a small tablet. `stacked` draws the stacked one at any width, centred, for
+ * a column beside other content (components/home-landing.tsx).
  */
-export function HowItWorksDiagram() {
+export function HowItWorksDiagram({ stacked }: { stacked?: boolean }) {
+  if (stacked) {
+    return (
+      <figure className="mx-auto my-0 max-w-[400px]">
+        <Narrow />
+      </figure>
+    );
+  }
   return (
     <figure className="@container my-8">
       <div className="hidden @min-[588px]:block">

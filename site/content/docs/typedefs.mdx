@@ -5,7 +5,7 @@ description: A format for types, which says what values a column, a parameter or
 
 A format for types.
 
-Reylo writes the type of every parameter and column it [analyzes](/inference) in it. A type says which values a slot can hold. That's enough to pick a representation in any language.
+Reylo writes the type of every parameter and column it [analyzes](/docs/inference) in it. A type says which values a slot can hold. That's enough to pick a representation in any language.
 
 ## Types
 
@@ -79,7 +79,7 @@ A truth value.
 
 A comparison's result is one on every database, though MySQL and SQLite deliver it as 1 or 0.
 
-<TypeDef holds={["true", "false"]} types={{"postgres": ["boolean"]}}>
+<TypeDef holds={["true", "false"]} types={{"postgres": ["boolean"], "clickhouse": ["Bool"], "sqlserver": ["bit"]}}>
 
 ```jsonc
 // Any truth value
@@ -94,7 +94,7 @@ A whole number of a fixed width.
 
 Its range follows from `bits`, two's complement unless `unsigned`. A bound is always inclusive, since `x > 0` is `x >= 1`.
 
-<TypeDef holds={["-2147483648", "0", "2147483647"]} types={{"postgres": ["smallint", "integer", "bigint", "oid"], "mysql": ["tinyint", "smallint", "mediumint", "int", "bigint", "year", "boolean"], "sqlite": ["integer"]}}>
+<TypeDef holds={["-2147483648", "0", "2147483647"]} types={{"postgres": ["smallint", "integer", "bigint", "oid"], "mysql": ["tinyint", "smallint", "mediumint", "int", "bigint", "year", "boolean"], "sqlite": ["integer"], "clickhouse": ["Int8", "Int16", "Int32", "Int64", "Int128", "Int256", "UInt8", "UInt16", "UInt32", "UInt64", "UInt128", "UInt256"], "sqlserver": ["tinyint", "smallint", "int", "bigint"]}}>
 
 ```jsonc
 // A 32-bit integer
@@ -115,7 +115,7 @@ An [IEEE 754](https://en.wikipedia.org/wiki/IEEE_754) binary float.
 
 Its exponent and mantissa widths fix its range and precision. A program picks the smallest float it has that holds both. It holds the infinities and NaN only where `infinity` and `nan` say so.
 
-<TypeDef holds={["1.5", "-0", "Infinity", "NaN"]} types={{"postgres": ["real", "double precision"], "mysql": ["float", "double"], "sqlite": ["real"]}}>
+<TypeDef holds={["1.5", "-0", "Infinity", "NaN"]} types={{"postgres": ["real", "double precision"], "mysql": ["float", "double"], "sqlite": ["real"], "clickhouse": ["Float32", "Float64", "BFloat16"], "sqlserver": ["real", "float"]}}>
 
 ```jsonc
 // A double
@@ -136,7 +136,7 @@ An exact decimal.
 
 Its `precision` counts its digits, and its scale the digits after the point. A decimal is a number, so `1.5` and `1.50` are one value.
 
-<TypeDef holds={["1.50", "99999999.99", "NaN"]} types={{"postgres": ["numeric"], "mysql": ["decimal"]}}>
+<TypeDef holds={["1.50", "99999999.99", "NaN"]} types={{"postgres": ["numeric"], "mysql": ["decimal"], "clickhouse": ["Decimal"], "sqlserver": ["decimal", "numeric", "money", "smallmoney"]}}>
 
 ```jsonc
 // Up to 10 digits, 2 after the point
@@ -152,7 +152,7 @@ Its `precision` counts its digits, and its scale the digits after the point. A d
 
 With no `encoding`, it's any valid Unicode text. An `encoding` names its character set, from a [fixed list](#specification). With `ill_formed`, a value may be any sequence of that set's code units. A `code_points` field narrows the characters further. Its size counts code points unless its `unit` says otherwise. A `pattern` is an [I-Regexp](https://www.rfc-editor.org/rfc/rfc9485) every value matches whole. A `format` names what the text is meant to be, by JSON Schema's format names or a source's own. It says nothing of the values, so a rule every value keeps is a `pattern`.
 
-<TypeDef holds={["\"ada@example.com\"", "\"happy\"", "\"\""]} types={{"postgres": ["text", "varchar", "char", "name"], "mysql": ["char", "varchar", "tinytext", "text", "mediumtext", "longtext"], "sqlite": ["text"]}}>
+<TypeDef holds={["\"ada@example.com\"", "\"happy\"", "\"\""]} types={{"postgres": ["text", "varchar", "char", "name"], "mysql": ["char", "varchar", "tinytext", "text", "mediumtext", "longtext"], "sqlite": ["text"], "clickhouse": ["String", "FixedString", "IPv4", "IPv6"], "sqlserver": ["char", "varchar", "text", "nchar", "nvarchar", "ntext"]}}>
 
 ```jsonc
 // At most 255 code points
@@ -183,7 +183,7 @@ With no `encoding`, it's any valid Unicode text. An `encoding` names its charact
 
 A value's length is stated where the type fixes one.
 
-<TypeDef holds={["0x0102", "0x"]} types={{"postgres": ["bytea", "macaddr", "macaddr8"], "mysql": ["binary", "varbinary", "tinyblob", "blob", "mediumblob", "longblob"], "sqlite": ["blob"]}}>
+<TypeDef holds={["0x0102", "0x"]} types={{"postgres": ["bytea", "macaddr", "macaddr8"], "mysql": ["binary", "varbinary", "tinyblob", "blob", "mediumblob", "longblob"], "sqlite": ["blob"], "sqlserver": ["binary", "varbinary", "image", "rowversion"]}}>
 
 ```jsonc
 // Any number of bytes
@@ -204,7 +204,7 @@ A 128-bit identifier.
 
 It holds any 128 bits, written in [RFC 9562](https://www.rfc-editor.org/rfc/rfc9562)'s text form. Its `versions` say every value has one of those versions. A `uuidv7()` or `gen_random_uuid()` call in the statement sets it. So does a `CHECK` that holds `uuid_extract_version` to one version. A column with a `default uuidv7()` has none, since an insert may write any UUID.
 
-<TypeDef holds={["019a6b2c-3d4e-7f80-9a1b-2c3d4e5f6071"]} types={{"postgres": ["uuid"]}}>
+<TypeDef holds={["019a6b2c-3d4e-7f80-9a1b-2c3d4e5f6071"]} types={{"postgres": ["uuid"], "clickhouse": ["UUID"], "sqlserver": ["uniqueidentifier"]}}>
 
 ```jsonc
 // Any 128 bits
@@ -220,19 +220,19 @@ It holds any 128 bits, written in [RFC 9562](https://www.rfc-editor.org/rfc/rfc9
 
 One of a list of values.
 
-Its `type` is the type of every value, and its `values` the list, each in that type's canonical text. One value makes a literal, which a constant the statement writes is: `select 'user' as kind` gives the enum of `"user"`.
+Its `type` is the type of every value. Each of its `values` is an object, whose `value` is written in that type's canonical text. One value makes a literal, which a constant the statement writes is: `select 'user' as kind` gives the enum of `"user"`.
 
-<TypeDef holds={["\"happy\"", "1"]} types={{"postgres": ["an enum", "a column a CHECK keeps to a list", "a constant"], "mysql": ["enum", "a constant"], "sqlite": ["a constant"]}}>
+<TypeDef holds={["\"happy\"", "1"]} types={{"postgres": ["an enum", "a column a CHECK keeps to a list", "a constant"], "mysql": ["enum", "a constant"], "sqlite": ["a constant"], "clickhouse": ["Enum8", "Enum16"]}}>
 
 ```jsonc
 // One of two strings
-{ "kind": "enum", "type": { "kind": "text" }, "values": ["happy", "sad"] }
+{ "kind": "enum", "type": { "kind": "text" }, "values": [{ "value": "happy" }, { "value": "sad" }] }
 
 // The integer 1
-{ "kind": "enum", "type": { "kind": "integer", "bits": 32 }, "values": ["1"] }
+{ "kind": "enum", "type": { "kind": "integer", "bits": 32 }, "values": [{ "value": "1" }] }
 
 // The literal true
-{ "kind": "enum", "type": { "kind": "boolean" }, "values": ["true"] }
+{ "kind": "enum", "type": { "kind": "boolean" }, "values": [{ "value": "true" }] }
 ```
 
 </TypeDef>
@@ -243,7 +243,7 @@ A calendar date.
 
 Its bounds are [ISO 8601](https://en.wikipedia.org/wiki/ISO_8601) text, with a sign and more than four digits where a year needs them. With no bounds, it runs from 0001-01-01 to 9999-12-31.
 
-<TypeDef holds={["2026-11-04", "-infinity"]} types={{"postgres": ["date"], "mysql": ["date"]}}>
+<TypeDef holds={["2026-11-04", "-infinity"]} types={{"postgres": ["date"], "mysql": ["date"], "clickhouse": ["Date", "Date32"], "sqlserver": ["date"]}}>
 
 ```jsonc
 // Any date from 0001 to 9999
@@ -261,7 +261,7 @@ A time of day.
 
 Its `tick` is its smallest step, in seconds. It holds 24:00:00 only where its bounds say so, and keeps a UTC offset where `offset` says so.
 
-<TypeDef holds={["09:30:00", "24:00:00"]} types={{"postgres": ["time", "timetz"]}}>
+<TypeDef holds={["09:30:00", "24:00:00"]} types={{"postgres": ["time", "timetz"], "sqlserver": ["time"]}}>
 
 ```jsonc
 // To the microsecond, up to 24:00:00
@@ -279,7 +279,7 @@ A date and time as a wall clock reads it.
 
 With no zone, it can't be read as an instant.
 
-<TypeDef holds={["2026-11-04T09:30:00.123"]} types={{"postgres": ["timestamp"], "mysql": ["datetime"]}}>
+<TypeDef holds={["2026-11-04T09:30:00.123"]} types={{"postgres": ["timestamp"], "mysql": ["datetime"], "sqlserver": ["datetime2", "datetime", "smalldatetime"]}}>
 
 ```jsonc
 // To the millisecond
@@ -294,7 +294,7 @@ A point on the timeline.
 
 It's the moment alone, as [Temporal](https://tc39.es/proposal-temporal/docs/instant.html)'s `Instant` is, written in UTC however a session prints it. Its bounds are in UTC.
 
-<TypeDef holds={["2026-11-04T17:30:00.123456Z"]} types={{"postgres": ["timestamptz"], "mysql": ["timestamp"]}}>
+<TypeDef holds={["2026-11-04T17:30:00.123456Z"]} types={{"postgres": ["timestamptz"], "mysql": ["timestamp"], "clickhouse": ["DateTime", "DateTime64"]}}>
 
 ```jsonc
 // To the microsecond, and infinity and -infinity too
@@ -309,7 +309,7 @@ A point on the timeline, with the time zone it was written in.
 
 Each value keeps its zone, a region or a UTC offset, as [Temporal](https://tc39.es/proposal-temporal/docs/zoneddatetime.html)'s `ZonedDateTime` does. It's written in [RFC 9557](https://www.rfc-editor.org/rfc/rfc9557)'s form. With `offset_only`, every zone is an offset.
 
-<TypeDef holds={["2026-11-04T09:30:00-08:00[America/Los_Angeles]", "2026-11-04T09:30:00-08:00[-08:00]"]}>
+<TypeDef holds={["2026-11-04T09:30:00-08:00[America/Los_Angeles]", "2026-11-04T09:30:00-08:00[-08:00]"]} types={{"sqlserver": ["datetimeoffset"]}}>
 
 ```jsonc
 // To the millisecond, in any zone
@@ -345,7 +345,7 @@ Elements, in order.
 
 Each element is a slot of its own, so it says whether it may be null. An array is flat: a two-dimensional one is an array of arrays. A [pgvector](https://github.com/pgvector/pgvector) vector is an array of floats. MySQL's `SET` is a `distinct` array, whose elements never repeat.
 
-<TypeDef holds={["[1, null, 3]", "[]"]} types={{"postgres": ["any array", "bit", "varbit", "lseg", "polygon", "vector", "halfvec"], "mysql": ["set", "bit"]}}>
+<TypeDef holds={["[1, null, 3]", "[]"]} types={{"postgres": ["any array", "bit", "varbit", "lseg", "polygon", "vector", "halfvec"], "mysql": ["set", "bit"], "clickhouse": ["Array", "Nested", "Map"]}}>
 
 ```jsonc
 // Integers, each of which may be null
@@ -355,7 +355,7 @@ Each element is a slot of its own, so it says whether it may be null. An array i
 { "kind": "array", "size": { "exact": 3 }, "element": { "type": { "kind": "float", "exponent_bits": 8, "mantissa_bits": 23 } } }
 
 // Members that never repeat
-{ "kind": "array", "distinct": true, "element": { "type": { "kind": "enum", "type": { "kind": "text" }, "values": ["a", "b", "c"] } } }
+{ "kind": "array", "distinct": true, "element": { "type": { "kind": "enum", "type": { "kind": "text" }, "values": [{ "value": "a" }, { "value": "b" }, { "value": "c" }] } } }
 ```
 
 </TypeDef>
@@ -366,7 +366,7 @@ Values in order, each of its own type, with no names.
 
 Its `elements` are always there. Its `optional_elements` may be missing from the end, and its `rest` takes any number after them.
 
-<TypeDef holds={["[1, \"a\"]", "[2, null]"]} types={{}}>
+<TypeDef holds={["[1, \"a\"]", "[2, null]"]} types={{"clickhouse": ["a Tuple without names", "Point"]}}>
 
 ```jsonc
 // An integer, then text that may be null
@@ -384,7 +384,7 @@ Named fields, in order.
 
 Each field is a slot with a `name`. It may be `optional`, its key left out, with a `default` the key takes when it is. A struct holds exactly its fields, unless `extra` lets it hold other keys too, each a value in its slot. A field may have a `title`.
 
-<TypeDef holds={["{ \"x\": 1, \"y\": 2 }"]} types={{"postgres": ["a composite type", "point", "line", "box", "path", "circle"]}}>
+<TypeDef holds={["{ \"x\": 1, \"y\": 2 }"]} types={{"postgres": ["a composite type", "point", "line", "box", "path", "circle"], "clickhouse": ["a Tuple with names"]}}>
 
 ```jsonc
 // A point
@@ -401,7 +401,7 @@ Each field is a slot with a `name`. It may be `optional`, its key left out, with
   "kind": "struct",
   "fields": [
     { "name": "id", "type": { "kind": "integer", "bits": 64 } },
-    { "name": "role", "optional": true, "default": "member", "comment": "What the user may do", "type": { "kind": "enum", "type": { "kind": "text" }, "values": ["admin", "member"] } }
+    { "name": "role", "optional": true, "default": "member", "comment": "What the user may do", "type": { "kind": "enum", "type": { "kind": "text" }, "values": [{ "value": "admin" }, { "value": "member" }] } }
   ]
 }
 
@@ -447,7 +447,7 @@ Rows of columns.
 
 It's what a statement returns. Its `cardinality` is `one`, `at_most_one`, `many` or `none`. Each column is a field, never optional. Where there may be many rows, `unique` lists the sets of columns no two rows share. The `order` field lists the columns the rows are sorted on.
 
-<TypeDef holds={["[{ \"id\": 1 }, { \"id\": 2 }]"]} types={{"postgres": ["a statement's result"], "mysql": ["a statement's result"], "sqlite": ["a statement's result"]}}>
+<TypeDef holds={["[{ \"id\": 1 }, { \"id\": 2 }]"]} types={{"postgres": ["a statement's result"], "mysql": ["a statement's result"], "sqlite": ["a statement's result"], "clickhouse": ["a statement's result"], "sqlserver": ["a statement's result"]}}>
 
 ```jsonc
 // Rows, unique by id, newest first
@@ -474,7 +474,7 @@ A [JSON](https://www.rfc-editor.org/rfc/rfc8259) value.
 
 Its `content` is what a statement built, in these same types, and its `schema` a [JSON Schema](https://json-schema.org) every value satisfies. With neither, it's any JSON.
 
-<TypeDef holds={["{ \"id\": 1, \"title\": \"Hello\" }", "null"]} types={{"postgres": ["json", "jsonb"], "mysql": ["json"]}}>
+<TypeDef holds={["{ \"id\": 1, \"title\": \"Hello\" }", "null"]} types={{"postgres": ["json", "jsonb"], "mysql": ["json"], "sqlserver": ["json", "a for json subquery"]}}>
 
 ```jsonc
 // Any JSON value
@@ -506,7 +506,7 @@ One of several types.
 
 A union is flat, of two members or more, and lists its members in the order of the kinds. A union of structs that each give one field a different literal is a discriminated union. Each value says which member it is by that field.
 
-<TypeDef holds={["12", "\"abc\""]} types={{"postgres": ["inet", "cidr"], "sqlite": ["any column outside a strict table"]}}>
+<TypeDef holds={["12", "\"abc\""]} types={{"postgres": ["inet", "cidr"], "sqlite": ["any column outside a strict table"], "clickhouse": ["Variant"]}}>
 
 ```jsonc
 // An integer or text
@@ -516,8 +516,8 @@ A union is flat, of two members or more, and lists its members in the order of t
 {
   "kind": "union",
   "members": [
-    { "kind": "struct", "fields": [{ "name": "type", "type": { "kind": "enum", "type": { "kind": "text" }, "values": ["cat"] } }, { "name": "meows", "type": { "kind": "boolean" } }] },
-    { "kind": "struct", "fields": [{ "name": "type", "type": { "kind": "enum", "type": { "kind": "text" }, "values": ["dog"] } }, { "name": "barks", "type": { "kind": "boolean" } }] }
+    { "kind": "struct", "fields": [{ "name": "type", "type": { "kind": "enum", "type": { "kind": "text" }, "values": [{ "value": "cat" }] } }, { "name": "meows", "type": { "kind": "boolean" } }] },
+    { "kind": "struct", "fields": [{ "name": "type", "type": { "kind": "enum", "type": { "kind": "text" }, "values": [{ "value": "dog" }] } }, { "name": "barks", "type": { "kind": "boolean" } }] }
   ]
 }
 ```
@@ -622,7 +622,7 @@ It may name its model, its spatial reference, its subtype and its coordinates.
 
 A document with one root, or with `fragment` several.
 
-<TypeDef holds={["<a/>", "<a/><b/>"]} types={{"postgres": ["xml"]}}>
+<TypeDef holds={["<a/>", "<a/><b/>"]} types={{"postgres": ["xml"], "sqlserver": ["xml"]}}>
 
 ```jsonc
 // A document
@@ -640,7 +640,7 @@ Always null.
 
 It stands in a nullable slot, for a value a statement always writes as null.
 
-<TypeDef holds={["null"]} types={{"postgres": ["a null the statement writes"], "mysql": ["a null the statement writes"]}}>
+<TypeDef holds={["null"]} types={{"postgres": ["a null the statement writes"], "mysql": ["a null the statement writes"], "clickhouse": ["a null the statement writes"]}}>
 
 ```jsonc
 // The field a json_build_object('a', null) writes
@@ -655,7 +655,7 @@ A type the format doesn't structure.
 
 Its `label` is all the format says. A program that meets a kind it doesn't know reads it as this one.
 
-<TypeDef holds={["top.science.physics"]} types={{"postgres": ["money", "tsvector", "tsquery", "pg_lsn", "an extension's type"]}}>
+<TypeDef holds={["top.science.physics"]} types={{"postgres": ["money", "tsvector", "tsquery", "pg_lsn", "an extension's type"], "sqlserver": ["hierarchyid", "sql_variant", "geometry", "geography"]}}>
 
 ```jsonc
 // A Postgres extension's type, known by its name
@@ -668,7 +668,7 @@ Its `label` is all the format says. A program that meets a kind it doesn't know 
 
 Nothing is known about the values.
 
-A parameter nothing in the statement types is one, where [`allow_untyped_params`](/configuration#allow_untyped_params) lets it through.
+A parameter nothing in the statement types is one, where [`allow_untyped_params`](/docs/configuration#allow_untyped_params) lets it through.
 
 <TypeDef types={{"sqlite": ["any column in a strict table"]}}>
 

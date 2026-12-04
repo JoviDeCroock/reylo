@@ -1,5 +1,5 @@
 # One Cargo workspace over the engine (`engine/`: `reylo-engine-core`, what every database shares;
-# `reylo-engine-postgres`, `reylo-engine-sqlite` and `reylo-engine-mysql`, one per
+# `reylo-engine-postgres`, `reylo-engine-sqlite`, `reylo-engine-mysql`, `reylo-engine-clickhouse` and `reylo-engine-sqlserver`, one per
 # database; `reylo-engine-build`, their build scripts' source hash; `reylo-engine`, what a Rust host
 # links, each database's engine with its client, and the program that connects it to its database
 # (`engine/native`); and `reylo-cli`, the `reylo` binary that serves them all, `engine/cli`), the Rust
@@ -7,9 +7,10 @@
 # The component crate, `engine/wasip2`, is a workspace of its own (its Cargo.toml says why).
 #
 # Every crate a Rust project builds from crates.io carries what it compiles, so none needs a step of
-# this repository's: `reylo-engine-syntax`, the Postgres parser generated from Postgres's own grammar
-# (`engine/syntax`, whose generated files are committed); `reylo-sqlparser`, the MySQL crate's copy of `sqlparser` (`engine/mysql/vendor/sqlparser`); and
-# the SQLite amalgamation the prepare step patches into `engine/sqlite/.sqlite/`, which
+# this repository's: `reylo-sql`, the parsers generated from Postgres's, SQLite's and TiDB's grammars
+# (`engine/syntax`, whose generated files are committed); `reylo-tiberius`, SQL Server's client (tiberius
+# 0.13.0 with `engine/native/tiberius-0.13.0.patch`, which makes ring its TLS fallback, fetched and
+# patched into `engine/native/.patched/tiberius`); and the SQLite amalgamation the prepare step patches into `engine/sqlite/.sqlite/`, which
 # `reylo-engine-sqlite` packages. Run the prepare step once before any cargo command here.
 [workspace]
 resolver = "2"
@@ -19,10 +20,13 @@ members = [
   "engine/syntax",
   "engine/native",
   "engine/migrate",
+  "engine/migrate-wasm",
   "engine/cli",
   "engine/postgres",
   "engine/sqlite",
   "engine/mysql",
+  "engine/sqlserver",
+  "engine/clickhouse",
   "oracle",
   "rust/reylo",
   "rust/reylo-macros",
@@ -37,7 +41,7 @@ members = [
 # reylo's version, which the engine reports on ping and the npm package `reylo` must equal, and every
 # crate published from here takes.
 [workspace.package]
-version = "0.8.1"
+version = "0.10.0"
 # The oldest Rust every published crate builds with, set by sqlx 0.9's own: the package check
 # (.github/scripts/rust-package-check.sh) builds its projects from the packed crates on it, while
 # this workspace builds on the newer release rust-toolchain.toml pins. The parser copies write theirs
@@ -47,21 +51,23 @@ license = "MIT"
 repository = "https://github.com/reylosql/reylo"
 homepage = "https://reylo.dev"
 
-# The crates of this workspace, each by path and by the version crates.io knows it at. The two copies
+# The crates of this workspace, each by path and by the version crates.io knows it at. The three copies
 # of upstream crates keep their own versions, which change only with what they copy.
 [workspace.dependencies]
-reylo-engine-build = { path = "engine/build-support", version = "=0.8.1" }
-reylo-engine-core = { path = "engine/core", version = "=0.8.1" }
-reylo-engine-postgres = { path = "engine/postgres", version = "=0.8.1" }
-reylo-engine-sqlite = { path = "engine/sqlite", version = "=0.8.1" }
-reylo-engine-mysql = { path = "engine/mysql", version = "=0.8.1" }
-reylo-engine = { path = "engine/native", version = "=0.8.1", default-features = false }
-reylo-migrate = { path = "engine/migrate", version = "=0.8.1", default-features = false }
-reylo-macros = { path = "rust/reylo-macros", version = "=0.8.1" }
-reylo = { path = "rust/reylo", version = "=0.8.1", default-features = false }
-reylo-build = { path = "rust/reylo-build", version = "=0.8.1", default-features = false }
-syntax = { package = "reylo-engine-syntax", path = "engine/syntax", version = "=0.8.1" }
-sqlparser = { package = "reylo-sqlparser", path = "engine/mysql/vendor/sqlparser", version = "=0.63.0", default-features = false }
+reylo-engine-build = { path = "engine/build-support", version = "=0.10.0" }
+reylo-engine-core = { path = "engine/core", version = "=0.10.0", default-features = false }
+reylo-engine-postgres = { path = "engine/postgres", version = "=0.10.0" }
+reylo-engine-sqlite = { path = "engine/sqlite", version = "=0.10.0" }
+reylo-engine-mysql = { path = "engine/mysql", version = "=0.10.0" }
+reylo-engine-clickhouse = { path = "engine/clickhouse", version = "=0.10.0" }
+reylo-engine-sqlserver = { path = "engine/sqlserver", version = "=0.10.0" }
+reylo-engine = { path = "engine/native", version = "=0.10.0", default-features = false }
+reylo-migrate = { path = "engine/migrate", version = "=0.10.0", default-features = false }
+reylo-macros = { path = "rust/reylo-macros", version = "=0.10.0" }
+reylo = { path = "rust/reylo", version = "=0.10.0", default-features = false }
+reylo-build = { path = "rust/reylo-build", version = "=0.10.0", default-features = false }
+syntax = { package = "reylo-sql", path = "engine/syntax", version = "=0.10.0" }
+tiberius = { package = "reylo-tiberius", path = "engine/native/.patched/tiberius", version = "=0.13.0", default-features = false }
 
 [profile.release]
 # 3 rather than "s": 7 µs less CPU on a 50-row read (71 against 78 with the other fixes), for a
@@ -72,6 +78,13 @@ opt-level = 3
 lto = true
 codegen-units = 1
 panic = "abort"
+
+# Reylo Migrate's deploy as WebAssembly (engine/migrate-wasm), which reylo's package carries in an
+# app's bundle: for size, as release otherwise builds (.github/scripts/build-migrate-wasm.sh).
+[profile.wasm]
+inherits = "release"
+opt-level = "s"
+strip = "symbols"
 
 [profile.dev]
 debug = 1

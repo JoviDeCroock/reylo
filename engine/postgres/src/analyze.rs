@@ -85,9 +85,9 @@ pub struct Analysis {
     /// ones, which the parse alone cannot know: a host with the catalog's word puts back a table
     /// no witness holds for.
     pub reductions: Vec<(String, Vec<Witness>)>,
-    /// Each WITH query's name beside every relation it reads, through the WITH queries it reads
-    /// in turn. The describe traces a column read through the query to its table, so an outer
-    /// join that nulls the query nulls those tables too ([`Analysis::nulled_tables`]).
+    /// Each WITH query's name beside every relation it reads itself. The describe traces a column
+    /// read through the query to its table, so an outer join that nulls the query nulls those
+    /// tables too, and those of the WITH queries among them in turn ([`Analysis::nulled_tables`]).
     pub with_tables: Vec<(String, Vec<String>)>,
     pub has_repeated_table: bool,
     pub has_set_op: bool,
@@ -112,17 +112,27 @@ impl std::fmt::Display for AnalyzeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             AnalyzeError::Parse(m) => write!(f, "SQL does not parse: {m}"),
-            AnalyzeError::TooDeep => write!(
-                f,
-                "the statement nests deeper than the analysis reads: at most {} levels of its parse tree, which is about {} levels of an expression such as `a + b + …`, a nested CASE or json_build_object, or {} nested subqueries",
-                crate::stack::MAX_DEPTH,
-                crate::stack::MAX_DEPTH / 2,
-                crate::stack::MAX_DEPTH / 6
-            ),
+            AnalyzeError::TooDeep => write!(f, "the statement nests deeper than the analysis reads: {}", reach()),
             AnalyzeError::NotOneStatement(n) => write!(f, "expected exactly one statement, found {n}"),
             AnalyzeError::UnsupportedStatement => f.write_str("only SELECT, INSERT, UPDATE, DELETE and MERGE statements are typed"),
         }
     }
+}
+
+/// How deeply the analysis reads a statement ([`crate::stack::MAX_DEPTH`]), in the shapes deep SQL takes.
+fn reach() -> String {
+    format!(
+        "at most {} levels of its parse tree, which is about {} levels of an expression such as `a + b + …`, a nested CASE or json_build_object, or {} nested subqueries",
+        crate::stack::MAX_DEPTH,
+        crate::stack::MAX_DEPTH / 2,
+        crate::stack::MAX_DEPTH / 6
+    )
+}
+
+/// The note on a statement [`AnalyzeError::TooDeep`] refuses, which is typed from the server's
+/// describe alone.
+pub fn too_deep_note() -> String {
+    format!("This statement nests deeper than the analysis reads, so it is typed from the server's describe alone: each column it returns may be null, in any number of rows. The analysis reads {}.", reach())
 }
 
 /// Analyze one rewritten statement (placeholders already `$n`).
@@ -135,9 +145,9 @@ thread_local! {
 }
 
 fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
-    let parsed = crate::stack::parse(sql).map_err(|e| match clean_parse_error(&e.to_string()) {
-        m if crate::stack::too_deep(&m) => AnalyzeError::TooDeep,
-        m => AnalyzeError::Parse(m),
+    let parsed = crate::stack::parse(sql).map_err(|e| match e {
+        syntax::postgres::Error::TooDeep => AnalyzeError::TooDeep,
+        e => AnalyzeError::Parse(clean_parse_error(&e.to_string())),
     })?;
     if parsed.protobuf.stmts.len() != 1 {
         return Err(AnalyzeError::NotOneStatement(parsed.protobuf.stmts.len()));
@@ -205,6 +215,23 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
             kind = StatementKind::Mutation;
             writes += 1;
             changes_keys |= key != "InsertStmt";
+            // A MERGE that acts where the source matches no target row joins the source on the
+            // nullable side (`transformMergeStmt`), as a LEFT JOIN of it would.
+            if key == "MergeStmt" {
+                let clauses = node.get("merge_when_clauses").and_then(|c| c.as_array()).map(Vec::as_slice).unwrap_or_default();
+                let by_source = clauses.iter().filter_map(|c| c.get("node").and_then(|n| n.get("MergeWhenClause"))).any(|c| {
+                    c.get("match_kind").and_then(|k| k.as_i64()) == Some(protobuf::MergeMatchKind::MergeWhenNotMatchedBySource as i64)
+                        && c.get("command_type").and_then(|k| k.as_i64()) != Some(protobuf::CmdType::CmdNothing as i64)
+                });
+                if let (true, Some(source)) = (by_source, node.get("source_relation")) {
+                    has_outer_join = true;
+                    for rel in relnames_in(source) {
+                        if !nullable_tables.contains(&rel) {
+                            nullable_tables.push(rel);
+                        }
+                    }
+                }
+            }
             if node.get("returning_clause").and_then(|c| c.get("exprs")).and_then(|l| l.as_array()).is_some_and(|l| !l.is_empty()) {
                 has_returning = true;
             }
@@ -214,6 +241,13 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
             let schema = node.get("relation").and_then(|r| r.get("schemaname")).and_then(|r| r.as_str()).unwrap_or("");
             let relation = relation_name(schema, relname);
             let relation = relation.as_str();
+            // The target is a reading of its table as a FROM item is, which the parse holds apart.
+            *occurrences.entry(relname.to_string()).or_default() += 1;
+            if relnames.iter().any(|r| r == relname) {
+                has_repeated_table = true;
+            } else {
+                relnames.push(relname.to_string());
+            }
             let mut set = |targets: Option<&Value>| {
                 for target in targets.and_then(|t| t.as_array()).into_iter().flatten() {
                     let Some(rt) = target.get("node").and_then(|n| n.get("ResTarget")) else { continue };
@@ -390,10 +424,11 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
         });
     }
 
-    // The relations each WITH query reads, by name: its own, then those of the WITH queries it
-    // reads, until nothing new is added. A name is read as a WITH query wherever one has it,
-    // which nulls more than the query's scope does, never less.
+    // The relations each WITH query reads directly, by name. A name is read as a WITH query
+    // wherever one has it, which nulls more than the query's scope does, never less; the WITH
+    // queries it reads in turn are followed where an outer join nulls it ([`Analysis::nulled_tables`]).
     let mut with_tables: Vec<(String, Vec<String>)> = Vec::new();
+    let mut with_at: HashMap<String, usize> = HashMap::new();
     visit(&tree, &mut |key, node| {
         if key != "CommonTableExpr" {
             return;
@@ -410,32 +445,14 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
                 }
             }
         });
-        match with_tables.iter_mut().find(|(n, _)| n == name) {
-            Some((_, tables)) => tables.extend(read),
-            None => with_tables.push((name.to_string(), read)),
-        }
-    });
-    loop {
-        let mut grown = false;
-        for i in 0..with_tables.len() {
-            let more: Vec<String> = with_tables[i]
-                .1
-                .iter()
-                .filter_map(|t| with_tables.iter().find(|(n, _)| n == t))
-                .flat_map(|(_, tables)| tables.iter().cloned())
-                .filter(|t| !with_tables[i].1.contains(t))
-                .collect();
-            for t in more {
-                if !with_tables[i].1.contains(&t) {
-                    with_tables[i].1.push(t);
-                    grown = true;
-                }
+        match with_at.get(name) {
+            Some(&at) => with_tables[at].1.extend(read),
+            None => {
+                with_at.insert(name.to_string(), with_tables.len());
+                with_tables.push((name.to_string(), read));
             }
         }
-        if !grown {
-            break;
-        }
-    }
+    });
 
     let (read_set, write_set) = relations(&parsed.protobuf);
 
@@ -467,14 +484,18 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
 impl Analysis {
     /// `tables`, the names an outer join nulls, with every relation a WITH query among them reads.
     pub fn nulled_tables(&self, mut tables: Vec<String>) -> Vec<String> {
-        for (query, read) in &self.with_tables {
-            if tables.iter().any(|t| t == query) {
-                for t in read {
-                    if !tables.contains(t) {
+        let at: HashMap<&str, usize> = self.with_tables.iter().enumerate().map(|(i, (name, _))| (name.as_str(), i)).collect();
+        let mut seen: std::collections::HashSet<String> = tables.iter().cloned().collect();
+        let mut next = 0;
+        while next < tables.len() {
+            if let Some(&i) = at.get(tables[next].as_str()) {
+                for t in &self.with_tables[i].1 {
+                    if seen.insert(t.clone()) {
                         tables.push(t.clone());
                     }
                 }
             }
+            next += 1;
         }
         tables
     }
@@ -871,6 +892,18 @@ mod tests {
         // A data-modifying query brings its target, whose RETURNING columns the describe traces.
         let c = analyze("WITH i AS (INSERT INTO tags VALUES (1, 'a') RETURNING *) SELECT * FROM bar b LEFT JOIN i ON false").unwrap();
         assert_eq!(c.nulled_tables(c.nullable_tables.clone()), vec!["i", "tags"]);
+    }
+
+    #[test]
+    fn a_long_chain_of_with_queries_reads_in_time_linear_in_its_length() {
+        // Each query reads the one before: an outer join that nulls the last nulls every query of
+        // the chain and the table under it, found once each rather than once per query per pass.
+        let n = 3_000;
+        let chain = (1..n).fold("WITH c0 AS (SELECT * FROM tags)".to_string(), |q, i| format!("{q}, c{i} AS (SELECT * FROM c{})", i - 1));
+        let a = analyze(&format!("{chain} SELECT * FROM people p LEFT JOIN c{} ON false", n - 1)).unwrap();
+        let nulled = a.nulled_tables(a.nullable_tables.clone());
+        assert_eq!(nulled.len(), n + 1);
+        assert_eq!(nulled.last().map(String::as_str), Some("tags"));
     }
 
     #[test]

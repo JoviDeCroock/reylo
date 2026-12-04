@@ -1,20 +1,20 @@
 ---
 title: Comparison
-description: How Reylo compares with sqlc, sqlx, PgTyped, Prisma TypedSQL, SafeQL, TypeSQL and Postgres Typed SQL, and with Prisma, Drizzle, Kysely and TypeORM.
+description: How Reylo compares with Prisma, Drizzle, Kysely and TypeORM, and with sqlc, sqlx, PgTyped, Prisma TypedSQL, SafeQL, TypeSQL and Postgres Typed SQL.
 ---
 
-<p className="dk-subheader">How Reylo compares with other tools that type queries</p>
+<p className="dk-subheader">How Reylo compares with other tools for type-safe queries</p>
 
 Hover a cross or half circle to see why, or a row's name to see what it asks.
 
-## SQL tools
-
-Reylo isn't the first tool to type SQL. [sqlc](https://sqlc.dev), [sqlx](https://github.com/transact-rs/sqlx) and [PgTyped](https://pgtyped.dev) have done it for years. So do [Prisma TypedSQL](https://www.prisma.io/docs/orm/prisma-client/using-raw-sql/typedsql), [SafeQL](https://safeql.dev), [TypeSQL](https://github.com/wsporto/typesql) and [Postgres Typed SQL](https://github.com/fli/postgres-typed-sql).
-
-<CompareTable />
-
 ## ORMs and query builders
 
-[Prisma](https://www.prisma.io/orm), [Drizzle](https://orm.drizzle.team), [Kysely](https://kysely.dev) and [TypeORM](https://typeorm.io) type the queries you build in TypeScript. Their types come from a schema kept in your code.
+ORMs and query builders get their types from a schema kept in your code.
 
 <CompareTable set="orm" />
+
+## SQL tools
+
+Reylo isn't the first tool to infer types from SQL.
+
+<CompareTable />

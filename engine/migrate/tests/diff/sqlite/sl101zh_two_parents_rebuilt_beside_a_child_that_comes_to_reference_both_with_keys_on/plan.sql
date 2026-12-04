@@ -1,0 +1,16 @@
+create table new_a (id integer primary key, code int unique);
+create table new_c (id integer primary key, acode int, bcode int);
+insert into new_a (id, code) select id, code from a;
+insert into new_c (id, acode, bcode) select id, acode, bcode from c;
+drop table c;
+drop table a;
+alter table new_a rename to a;
+alter table new_c rename to c;
+create table new_b (id integer primary key, code int unique);
+create table new_c (id integer primary key, acode int references a (code), bcode int references new_b (code));
+insert into new_b (id, code) select id, code from b;
+insert into new_c (id, acode, bcode) select id, acode, bcode from c;
+drop table c;
+drop table b;
+alter table new_b rename to b;
+alter table new_c rename to c;

@@ -1,23 +1,21 @@
 ---
 title: Cloudflare D1
-description: How to use Reylo with Cloudflare D1 in a Worker. The Vite plugin, the schema the type check reads, queries, migrations through Wrangler, tests, and the SQLite functions D1 blocks.
+description: Use Reylo with Cloudflare D1 in a Worker. Covers the Vite plugin, local schema setup, queries, Wrangler migrations, Vitest tests and blocked SQLite functions.
 ---
 
 <p className="dk-subheader">Reylo on Cloudflare D1</p>
 
-D1 is SQLite, so everything on the [SQLite](/sqlite) page holds for it. A Durable Object's own database is on [Durable Objects](/durable-objects).
+D1 is SQLite, so everything on the [SQLite](/docs/sqlite) page applies (for per-object SQLite, see [Durable Objects](/docs/durable-objects)).
 
 | | |
 | --- | --- |
 | Database | D1, through its binding |
 | Bundler | Vite, with Cloudflare's Vite plugin |
 | Tests | Vitest inside workerd, with Cloudflare's Vitest plugin |
-| Postgres and MySQL in a Worker | Neon's serverless driver and PlanetScale's need nothing more. postgres.js, `pg`, Drizzle Postgres, `mysql2` and `mariadb` need Node's APIs: a compatibility date from 2026-08-04 on, or the `nodejs_compat` flag. Through Hyperdrive, which refuses prepared statements, Reylo runs [`mysql2`](/mysql#mysql2) through `query()` ([Cloudflare Hyperdrive](/hyperdrive)) |
+| Postgres and MySQL in a Worker | Neon's serverless driver and PlanetScale's need nothing more. postgres.js, `pg`, Drizzle Postgres, `mysql2` and `mariadb` need Node's APIs: a compatibility date from 2026-08-04 on, or the `nodejs_compat` flag. Through Hyperdrive, which refuses prepared statements, Reylo runs [`mysql2`](/docs/mysql#mysql2) through `query()` ([Cloudflare Hyperdrive](/docs/hyperdrive)) |
 | Example | [cloudflare-workers](https://github.com/reylosql/reylo/tree/main/examples/cloudflare-workers), a Worker with D1 and a Durable Object that runs locally with no Cloudflare account |
 
-The examples on this page use this schema:
-
-<Details summary="View the schema behind the examples" id="schema">
+<PageSchema>
 
 ```sql file="schema.sql" dialect="sqlite"
 create table users (
@@ -28,7 +26,7 @@ create table users (
 ) strict;
 ```
 
-</Details>
+</PageSchema>
 
 ## Setup
 
@@ -51,10 +49,10 @@ Two notes on the setup:
 
 ## Local database
 
-The type check reads your schema from a local SQLite file. Point [`direct_url`](/configuration#direct_url) at it:
+The type check reads your schema from a local SQLite file. Point [`direct_url`](/docs/configuration#direct_url) at it:
 
 ```yaml title=".reylo.yaml"
-direct_url: file:./dev.sqlite
+direct_url: sqlite:./dev.sqlite
 ```
 
 Your [migrations](#migrations) create it:
@@ -91,14 +89,58 @@ export default {
 select id, name, email from users where id = :id
 ```
 
-D1 differs from SQLite in two ways:
+D1 differs from SQLite in three ways:
 
-- D1 has no transaction a query can join. Its `batch()` takes D1's own prepared statements.
-- D1 rounds an integer past 2^53, so Reylo throws an error rather than return it, even for a `BIGINT` column.
+- D1 has no transaction a query can join. Run multiple queries atomically with [`batch()`](#batches).
+- D1 rounds an integer past 2^53, so Reylo throws an error rather than return it, even for a `BIGINT` column. A whole number from 2^53 to 2^63 in a column with no type throws too, since it may be such an integer.
+- D1 sends rows as JSON, so a `REAL` infinity returns as `null` and `-0` as `0`. It also sends an infinity parameter as `null`, so Reylo refuses `Infinity` and `-Infinity` parameters on D1.
+
+## Batches
+
+Pass bound queries to `batch()` to run them atomically on D1:
+
+```ts twoslash tab="worker.ts"
+import type { D1Database } from "@cloudflare/workers-types";
+import { batch } from "reylo";
+import getUser from "./get_user.sql";
+import setEmail from "./set_email.sql";
+
+export default {
+  async fetch(request: Request, env: { DB: D1Database }) {
+    const [, , user] = await batch(env.DB, [
+      setEmail.bind({ id: 1, email: null }),
+      setEmail.bind({ id: 2, email: "ada@example.com" }),
+      getUser.bind({ id: 2 }),
+    ]);
+    return Response.json(user);
+  },
+};
+```
+
+```sql tab="set_email.sql" dialect="sqlite"
+update users set email = :email where id = :id
+```
+
+Pass a D1 binding, a session from `.withSession()`, or a Drizzle connection over D1. The batch resolves to a tuple of each query's `.run()` result, or an array when built with `.map()`. If a statement fails, `batch()` rejects with D1's error and writes nothing. An error that starts with "The batch committed" came after every write landed.
+
+<Callout title="Blocked functions">
+
+D1 blocks some of SQLite's functions, such as `json_pretty` and `power`. The type check also runs each query on Cloudflare's SQLite, so a blocked function is a type error.
+
+The check runs when your `package.json` has `wrangler` and its config has a D1 database:
+
+```jsonc title="wrangler.jsonc"
+{
+  // ...
+  "d1_databases": [{ "binding": "DB", "database_name": "app" }]
+}
+```
+
+</Callout>
 
 ## Migrations
 
-Write your migrations with [`reylo migrate`](/migrate/docs), and let Wrangler run them on D1:
+Write your migrations with [`reylo migrate`](/docs/migrate), and let Wrangler run them on D1:
 
 ```jsonc title="wrangler.jsonc"
 {
@@ -129,17 +171,6 @@ wrangler d1 migrations list DB --remote
 wrangler d1 execute DB --remote --file reylo/migrations/init.sql
 wrangler d1 execute DB --remote --command "insert into d1_migrations (name) values ('init.sql')"
 wrangler d1 migrations apply DB --remote
-```
-
-## Blocked functions
-
-D1 blocks some of SQLite's functions, such as `json_pretty` and `power`. The type check also runs each query on Cloudflare's SQLite, so a blocked function is a type error. It does so when your `package.json` has `wrangler` and its config has a D1 database:
-
-```jsonc title="wrangler.jsonc"
-{
-  // ...
-  "d1_databases": [{ "binding": "DB", "database_name": "app" }]
-}
 ```
 
 ## Tests

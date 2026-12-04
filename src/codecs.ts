@@ -2,8 +2,10 @@
 // as and a parameter of that family takes, in place of the one representation of src/values.ts. A
 // family is a kind of the type descriptor format (spec/index.ts). A codec reaches every position
 // Reylo decodes itself: a row's columns, an array's elements, a Postgres row value's fields, a
-// tagged union's value, a structured parameter's members. A value inside a JSON document the
-// statement builds is the document's, and keeps the type JSON gives it. Every codec is exact or
+// ClickHouse tuple's elements, by name or by place, and a map's pairs, a tagged union's value, a
+// structured parameter's members. A ClickHouse Variant takes a codec only where every member is of
+// its family, since its decoded value no longer says which member it is. A value inside a JSON
+// document the statement builds is the document's, and keeps the type JSON gives it. Every codec is exact or
 // refuses a value it cannot hold: a number refuses a decimal a double does not hold, and a Temporal
 // class refuses what no Temporal value is (`infinity`, MySQL's zero date, Postgres's `24:00:00`, an
 // interval whose parts differ in sign). A 64-bit integer has no codec: a bigint is its one exact
@@ -15,9 +17,9 @@
 // each value from the decimal's exact text and binds a parameter as the text `toFixed()` writes.
 //
 // The build decides each column's codecs from its type descriptor, so that the module's declared
-// type and the value `run` returns agree. The renderer (src/render.ts) and the JSON Schema writer
-// (src/schema.ts) apply a codec at each position they reach outside JSON, and the module carries,
-// for each column and parameter that holds one, a plan: where in its value each codec stands
+// type and the value `run` returns agree. The renderer (src/render.ts) applies a codec at each
+// position it reaches outside JSON, and the module carries, for each column and parameter that
+// holds one, a plan: where in its value each codec stands
 // (`codecs`, by column name; a parameter's in its `inputs`). The run time decodes every value as
 // src/values.ts does, then follows each plan, in one pass over the rows.
 //
@@ -64,13 +66,14 @@ export type Codec = "decimal:number" | `decimal:${DecimalLibrary}` | "bytes:stri
 
 /**
  * Where a value's codecs stand: a codec for the value itself, or the parts that hold one, an
- * array's elements, a struct's or a structured parameter's fields by name, a map's keys and
- * values, a tagged union's value by its tag.
+ * array's elements, a struct's or a structured parameter's fields by name, a tuple's elements by
+ * their place (null where one holds none), a tagged union's value by its tag.
  */
 export type Plan =
   | Codec
   | { readonly array: Plan }
   | { readonly fields: Readonly<Record<string, Plan>> }
+  | { readonly elements: readonly (Plan | null)[] }
   | { readonly tags: Readonly<Record<string, Plan>> }
   | { readonly geometry: GeometryFormat; readonly srid: number };
 
@@ -123,18 +126,13 @@ const FAMILY: Readonly<Record<Codec, Family>> = {
 };
 
 /**
- * A SQLite column's declared type that names a date or a time (`DATETIME`, `DATE(10)`): SQLite has
- * no such type, so such a column holds whatever was written, and only its declaration, the
- * descriptor's name, says that the text it holds is a date.
- */
-const SQLITE_DECLARED: Readonly<Record<string, Family>> = { DATE: "date", DATETIME: "datetime", TIMESTAMP: "datetime", TIME: "time" };
-
-/**
  * The family of a value of type `t` that is no array, struct, map or tagged union, from the value
  * it is decoded to (src/values.ts, `columnKind`) and, where that does not say, its descriptor: a
- * duration (MySQL's `TIME` among them), a time of day with no zone (a `timetz` is none), and a
- * SQLite column whose declaration names a date. An instant that keeps an offset or a region per
- * value is none either, since a `Temporal.Instant` keeps the moment alone.
+ * duration (MySQL's `TIME` among them) and a time of day with no zone (a `timetz` is none). An
+ * instant that keeps an offset or a region per value is none, since a `Temporal.Instant` keeps the
+ * moment alone. SQLite has no date or time type, and enforces no declared type that names one
+ * outside a STRICT table, which can declare none, so no SQLite value is of a date's family: a
+ * column declared `DATETIME` may hold Unix time as well as text.
  */
 function family(t: EngineType, dialect: Dialect): Family | undefined {
   if (t.kind === "duration") return "duration";
@@ -162,7 +160,7 @@ function family(t: EngineType, dialect: Dialect): Family | undefined {
     case "set":
       return "set";
     default:
-      return dialect === "sqlite" && t.kind === "union" ? SQLITE_DECLARED[bareName(t).trim().replace(/\s*\(.*$/, "").toUpperCase()] : undefined;
+      return undefined;
   }
 }
 
@@ -208,9 +206,15 @@ export function planOf(t: EngineType, dialect: Dialect, codecs: Codecs, param = 
       const element = planOf(t.element.type, dialect, codecs, param);
       return element === undefined ? undefined : { array: element };
     }
+    case "tuple": {
+      // A ClickHouse tuple without names is an array of its elements, each at its place.
+      if (dialect !== "clickhouse") return undefined;
+      const elements = t.elements.map((e) => planOf(e.type, dialect, codecs, param) ?? null);
+      return elements.some((e) => e !== null) ? { elements } : undefined;
+    }
     case "struct": {
-      // A Postgres row value and a structured parameter are objects of their fields.
-      if (dialect !== "postgres" && !param) return undefined;
+      // A Postgres row value, a ClickHouse tuple with names and a structured parameter are objects of their fields.
+      if (dialect !== "postgres" && dialect !== "clickhouse" && !param) return undefined;
       const fields = Object.fromEntries(t.fields.flatMap((f) => {
         const plan = planOf(f.type, dialect, codecs, param);
         return plan === undefined ? [] : [[f.name, plan]];
@@ -250,6 +254,8 @@ export function planLibraries(plan: Plan, into = new Set<Library>()): Set<Librar
   } else if ("array" in plan) planLibraries(plan.array, into);
   else if ("geometry" in plan) {
     // GeoJSON is plain objects, typed by @types/geojson alone.
+  } else if ("elements" in plan) {
+    for (const p of plan.elements) if (p !== null) planLibraries(p, into);
   } else for (const p of Object.values("fields" in plan ? plan.fields : plan.tags)) planLibraries(p, into);
   return into;
 }
@@ -266,7 +272,7 @@ export type IpAddress = { Address4: new (text: string) => AddressValue; Address6
 /** An ip-address value: its text as given, the prefix after a slash included, and its prefix's length. */
 type AddressValue = { address: string; subnetMask: number; correctForm(): string };
 /** The classes a module's codecs build values with, which it imports from the app's install: `decimal`, the class of `js.codecs.decimal`'s library, and `inet`, ip-address's module. */
-export type Libraries = { readonly decimal?: DecimalClass; readonly inet?: IpAddress };
+export type Libraries = { readonly decimal?: DecimalClass; readonly inet?: IpAddress; /** The `TYPES` of the app's `mssql`, which a SQL Server module imports to bind each parameter as its type (src/decode-sqlserver.ts). */ readonly mssql?: unknown };
 
 /** A decimal library's codec's package. */
 const libraryOf = (codec: Codec) => codec.slice("decimal:".length) as DecimalLibrary;
@@ -376,8 +382,8 @@ function sameDecimal(text: string, n: number): boolean {
 
 // The whole text each Temporal codec reads. Temporal's own parsers take more, and change it
 // without an error (measured on Node 26.11: `23:59:60` is read as `23:59:59`, `08:00:00+02:00` as
-// `08:00:00`, `2016-12-31T10:00` as the date `2016-12-31`, `20161231` as a date), which a SQLite
-// column, holding whatever text was written, may hold; the text src/values.ts writes always fits.
+// `08:00:00`, `2016-12-31T10:00` as the date `2016-12-31`, `20161231` as a date), so a value the
+// driver gives in another form is refused rather than changed; the text src/values.ts writes always fits.
 const DAY = String.raw`(?:\d{4}|[+-]\d{6})-\d\d-\d\d`;
 const CLOCK = String.raw`\d\d:\d\d(?::[0-5]\d(?:\.\d{1,9})?)?`;
 const SHAPE: Partial<Record<Codec, RegExp>> = {
@@ -391,8 +397,9 @@ const SHAPE: Partial<Record<Codec, RegExp>> = {
 export function decodeCodec(codec: Codec, v: unknown, column: string, libraries?: Libraries): unknown {
   if (v === null || v === undefined) return v;
   // A vector is an array of numbers itself, its float32 or float16 values as the server stores
-  // them, which its typed array holds exactly; an array of arrays is an array of vectors.
-  if (VECTOR_CLASS[codec] !== undefined && Array.isArray(v)) return v.some(Array.isArray) ? v.map((e) => decodeCodec(codec, e, column, libraries)) : vectorClass(codec, column, "Column").from(v as number[]);
+  // them, which its typed array holds exactly; any other array is a level of vectors, which in a
+  // Postgres array of any depth may hold only nulls.
+  if (VECTOR_CLASS[codec] !== undefined && Array.isArray(v)) return v.every((e) => typeof e === "number") ? vectorClass(codec, column, "Column").from(v as number[]) : v.map((e) => decodeCodec(codec, e, column, libraries));
   if (Array.isArray(v)) return v.map((e) => decodeCodec(codec, e, column, libraries));
   switch (codec) {
     case "set:array":
@@ -427,7 +434,6 @@ export function decodeCodec(codec: Codec, v: unknown, column: string, libraries?
       const cls = TEMPORAL[codec]!;
       const refuse = (shown: string) =>
         new DecodeError(`Column "${column}" holds ${shown}, which no Temporal.${cls} holds (js.codecs.${FAMILY[codec]} is Temporal.${cls} in the project file). Map it in the statement (nullif(${column}, 'infinity')), or cast it to text (${column}::text) to read it as it is.`);
-      // A SQLite column declared as a date holds whatever was written.
       if (typeof v !== "string") throw refuse(describe(v));
       const temporal = temporalClass(codec, column, "Column");
       const text = codec === "duration" ? isoDuration(v) : codec === "time" ? v : isoDate(v);
@@ -442,9 +448,9 @@ export function decodeCodec(codec: Codec, v: unknown, column: string, libraries?
   }
 }
 
-/** Whether a plan's value is an array itself, an array's or a vector's, so that an array element is one value of it, not a further level of a Postgres array. */
+/** Whether a plan's value is an array itself, an array's, a tuple's or a vector's, so that an array element is one value of it, not a further level of a Postgres array. */
 function nestsArray(plan: Plan): boolean {
-  return typeof plan === "object" ? "array" in plan : VECTOR_CLASS[plan] !== undefined;
+  return typeof plan === "object" ? "array" in plan || "elements" in plan : VECTOR_CLASS[plan] !== undefined;
 }
 
 /** The typed array of each vector codec, as `Object.prototype.toString` names its values. */
@@ -471,11 +477,13 @@ export function decodePlan(plan: Plan, v: unknown, column: string, libraries?: L
     const element = (e: unknown): unknown => (Array.isArray(e) && !nestsArray(plan.array) ? e.map(element) : decodePlan(plan.array, e, column, libraries));
     return Array.isArray(v) ? v.map(element) : v;
   }
+  if ("elements" in plan) return Array.isArray(v) ? v.map((e, i) => (plan.elements[i] == null ? e : decodePlan(plan.elements[i], e, column, libraries))) : v;
   if (typeof v !== "object") return v;
   if ("fields" in plan) {
-    // A spread copies a field named `__proto__` as the own property it is.
+    // A spread copies a field named `__proto__` as the own property it is, which an assignment then
+    // reaches; a field the object lacks is left out, though `in` finds `__proto__` on every object.
     const o = { ...(v as Record<string, unknown>) };
-    for (const [name, p] of Object.entries(plan.fields)) if (name in o) o[name] = decodePlan(p, o[name], column, libraries);
+    for (const [name, p] of Object.entries(plan.fields)) if (Object.hasOwn(o, name)) o[name] = decodePlan(p, o[name], column, libraries);
     return o;
   }
   const u = v as { tag?: unknown; value: unknown };
@@ -489,7 +497,7 @@ export function decodeCodecs(rows: unknown[], plans: Readonly<Record<string, Pla
   for (const row of rows) {
     if (row === null || typeof row !== "object") continue;
     const r = row as Record<string, unknown>;
-    for (const [column, plan] of entries) if (column in r) r[column] = decodePlan(plan, r[column], column, libraries);
+    for (const [column, plan] of entries) if (Object.hasOwn(r, column)) r[column] = decodePlan(plan, r[column], column, libraries);
   }
   return rows;
 }
@@ -511,10 +519,16 @@ function mysqlTime(v: { sign: number; years: number; months: number; weeks: numb
   return `${v.sign < 0 ? "-" : ""}${Math.floor(seconds / 3600)}:${pad(Math.floor(seconds / 60) % 60)}:${pad(seconds % 60)}${fraction && `.${fraction}`}`;
 }
 
+/** A decimal's text, which on MySQL may be no NaN or infinity: a DECIMAL holds neither, and MySQL reads the text `NaN` as 0 with a warning. */
+function decimalText(text: string, name: string, dialect: Dialect): string {
+  if (dialect === "mysql" && !/^[+-]?\d/.test(text)) throw new ParameterError(`Parameter "${name}" is ${text}, which MySQL holds no value for.`);
+  return text;
+}
+
 /**
  * A value of `codec` as the driver binds it, the text or bytes its type reads: a Temporal value's
- * ISO 8601 text (a SQLite date and time with a space, as SQLite's own functions write it, and a
- * duration for MySQL's TIME as its hours), base64's bytes, a number's digits, a decimal library's
+ * ISO 8601 text (on SQLite, a date and time with a space, as SQLite's own functions write it, for
+ * a query defined by hand that names the codec; a duration for MySQL's TIME as its hours), base64's bytes, a number's digits, a decimal library's
  * value's every digit. Anything but the codec's type is refused, since TypeScript holds the
  * parameter to it.
  */
@@ -529,6 +543,8 @@ export function encodeCodec(codec: Codec, v: unknown, name: string, dialect: Dia
   // A vector takes its typed array alone, and binds as the numbers the driver writes as its text.
   const vector = VECTOR_CLASS[codec];
   if (vector !== undefined) {
+    // A vector is its typed array here, so an array of anything but numbers is a level of vectors, as `decodeCodec` reads one.
+    if (Array.isArray(v) && !v.every((e) => typeof e === "number")) return v.map((e) => encodeCodec(codec, e, name, dialect, libraries));
     if (tag(v) !== `[object ${vector}]`) throw refuse(`a ${vector}`);
     return Array.from(v as ArrayLike<number>);
   }
@@ -536,7 +552,7 @@ export function encodeCodec(codec: Codec, v: unknown, name: string, dialect: Dia
   switch (codec) {
     case "decimal:number":
       if (typeof v !== "number") throw refuse("a number");
-      return String(v);
+      return decimalText(String(v), name, dialect);
     case "inet:ip-address": {
       // Its text as given, which Postgres reads with its prefix: a value of the module's copy of
       // ip-address, or another's, told by its fields.
@@ -552,7 +568,7 @@ export function encodeCodec(codec: Codec, v: unknown, name: string, dialect: Dia
       // `toFixed()` with no digits writes every digit with no exponent, whatever the library's
       // display settings, where `toString()` writes 1e+40.
       if (!isDecimalValue(codec, libraries?.decimal, v)) throw refuse(`a ${DECIMAL_LIBRARIES[libraryOf(codec)].type} from ${libraryOf(codec)}`);
-      return v.toFixed();
+      return decimalText(v.toFixed(), name, dialect);
     }
     case "bytes:string": {
       if (typeof v !== "string" || !/^[A-Za-z0-9+/]*={0,2}$/.test(v) || v.length % 4 === 1) throw refuse("binary data as its base64");
@@ -626,6 +642,14 @@ function pastMicroseconds(codec: Codec, v: unknown): boolean {
   return codec === "duration" && t.nanoseconds! % 1000 !== 0;
 }
 
+/**
+ * `js.codecs` at run time, `codecRuntime` from "reylo": a build step's module passes it to its
+ * define function where its statement holds a value a codec gives another type, so that an app none
+ * of whose statements has one bundles none of this module.
+ */
+export const codecRuntime = { decodePlan, decodeCodecs, encodePlan };
+export type CodecRuntime = typeof codecRuntime;
+
 /** A parameter's value with its plan's codecs written as the driver binds them, wherever they stand in it. */
 export function encodePlan(plan: Plan, v: unknown, name: string, dialect: Dialect, libraries?: Libraries): unknown {
   if (v === null || v === undefined) return v;
@@ -635,6 +659,7 @@ export function encodePlan(plan: Plan, v: unknown, name: string, dialect: Dialec
     const element = (e: unknown): unknown => (Array.isArray(e) && !nestsArray(plan.array) ? e.map(element) : encodePlan(plan.array, e, name, dialect, libraries));
     return Array.isArray(v) ? v.map(element) : v;
   }
+  if ("elements" in plan) return Array.isArray(v) ? v.map((e, i) => (plan.elements[i] == null ? e : encodePlan(plan.elements[i], e, name, dialect, libraries))) : v;
   if (typeof v !== "object") return v;
   if ("fields" in plan) {
     const o = { ...(v as Record<string, unknown>) };

@@ -59,6 +59,9 @@ pub struct Project {
     /// How the importer represents values in JavaScript and TypeScript.
     #[serde(default, skip_serializing_if = "Js::is_empty")]
     pub js: Js,
+    /// Reylo Migrate's settings.
+    #[serde(default, skip_serializing_if = "Migrate::is_empty")]
+    pub migrate: Migrate,
     #[serde(default, skip_serializing)]
     pub rest: Option<serde_yaml::Value>,
     /// The settings of a host that serves the queries, which that host parses.
@@ -80,6 +83,84 @@ impl Js {
     }
 }
 
+/// Reylo Migrate's settings.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Migrate {
+    /// The schema the migrations are to reach, as SQL, in place of `schema.sql`: each `${VAR}` in it
+    /// replaced as in `direct_url`, and each `$(command)` by what the command prints, so that a
+    /// command can write the schema (`$(npx drizzle-kit export)`, `$(cat a.sql b.sql)`). Kept here as
+    /// written: the host replaces them, and refuses the key beside a `schema.sql`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
+    #[serde(default, skip_serializing_if = "Exclude::is_empty")]
+    pub exclude: Exclude,
+    /// Whether `reylo migrate new` prepends a lock-free `do $$` pre-check before split Postgres
+    /// `check` and `set not null` constraints (`not valid`), failing the first migration before
+    /// any constraint is dropped or added when existing rows break it. On when absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strict_checks: Option<bool>,
+}
+
+impl Migrate {
+    fn is_empty(&self) -> bool {
+        self.schema.is_none() && self.exclude.is_empty() && self.strict_checks.is_none()
+    }
+}
+
+/// The objects Reylo Migrate leaves out of every read, as it leaves out a migration tool's history:
+/// a list of names for each type of object, since objects of two types may share a name (a table and
+/// a function, a schema and a publication). Each name is written as the database stores it, a
+/// Postgres one with its schema (`public.orders`, a trigger `public.orders.notify`), and `*` in it
+/// stands for any run of characters, `?` for any one. What comes with a table (its indexes, its
+/// sequences, its triggers) goes with it, and so does all a schema holds.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Exclude {
+    /// Postgres's schemas.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schemas: Vec<String>,
+    /// Tables, and views and sequences, which share their names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tables: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub triggers: Vec<String>,
+    /// Functions, each name every overload of it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub functions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub procedures: Vec<String>,
+    /// Postgres's publications.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub publications: Vec<String>,
+    /// Postgres's event triggers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub event_triggers: Vec<String>,
+    /// MySQL's events.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<String>,
+}
+
+impl Exclude {
+    pub fn is_empty(&self) -> bool {
+        self.lists().iter().all(|(_, list)| list.is_empty())
+    }
+
+    /// Each list, by its key.
+    pub fn lists(&self) -> [(&'static str, &[String]); 8] {
+        [
+            ("schemas", &self.schemas),
+            ("tables", &self.tables),
+            ("triggers", &self.triggers),
+            ("functions", &self.functions),
+            ("procedures", &self.procedures),
+            ("publications", &self.publications),
+            ("event_triggers", &self.event_triggers),
+            ("events", &self.events),
+        ]
+    }
+}
+
 /// Each family of values and the TypeScript type `.run()` returns its values as, and takes its
 /// parameters as. A family is a kind of the type descriptor format (spec/index.ts), and a family
 /// left out keeps its default, the first value of its type here; every other value is exact, or
@@ -96,16 +177,16 @@ pub struct Codecs {
     /// `BLOB`. A `string` is their base64.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bytes: Option<BytesCodec>,
-    /// A date: `date`, MySQL's `DATE`, a SQLite column declared `DATE`.
+    /// A date: `date` and MySQL's `DATE`. SQLite has no date type, and enforces no declared
+    /// type that names one, so no SQLite column takes this codec, nor `time`'s or `datetime`'s.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub date: Option<DateCodec>,
-    /// A time of day with no zone: Postgres's `time`, a SQLite column declared
-    /// `TIME`. One that keeps its offset (`timetz`) keeps its text.
+    /// A time of day with no zone: Postgres's `time`. One that keeps its offset (`timetz`)
+    /// keeps its text.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub time: Option<TimeCodec>,
     /// A date and time of day as a wall clock reads, with no zone: Postgres's `timestamp`,
-    /// MySQL's `DATETIME` and `TIMESTAMP`, a SQLite column declared
-    /// `DATETIME` or `TIMESTAMP`.
+    /// MySQL's `DATETIME` and `TIMESTAMP`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub datetime: Option<DateTimeCodec>,
     /// An instant: Postgres's `timestamptz`.
@@ -263,15 +344,29 @@ pub fn parse(text: &str) -> Result<Project, ConfigError> {
         ConfigError { message: unmask_placeholders(message.trim_end()), start, end }
     })?;
     if masked != text {
-        project.url = project.url.as_deref().map(unmask_placeholders);
-        project.direct_url = project.direct_url.as_deref().map(unmask_placeholders);
-        project.dir = project.dir.as_deref().map(unmask_placeholders);
-        project.shadow_url = project.shadow_url.as_deref().map(unmask_placeholders);
-        for item in project.env.iter_mut().flatten() {
-            *item = unmask_placeholders(item);
-        }
+        project = unmasked(project);
     }
     Ok(project)
+}
+
+/// The project with each `$<VAR>` in a value of the library's own keys spelled `${VAR}` again:
+/// every string of them, through their serialized form, so that a key added later is read as
+/// written too. The sections other hosts read (`api`, `rest`) are theirs, and stay as parsed.
+fn unmasked(project: Project) -> Project {
+    fn walk(value: &mut serde_yaml::Value) {
+        match value {
+            serde_yaml::Value::String(s) => *s = unmask_placeholders(s),
+            serde_yaml::Value::Sequence(items) => items.iter_mut().for_each(walk),
+            serde_yaml::Value::Mapping(map) => map.iter_mut().for_each(|(_, v)| walk(v)),
+            _ => {}
+        }
+    }
+    let Ok(mut value) = serde_yaml::to_value(&project) else { return project };
+    walk(&mut value);
+    match serde_yaml::from_value::<Project>(value) {
+        Ok(own) => Project { schema: project.schema, rest: project.rest, api: project.api, ..own },
+        Err(_) => project,
+    }
 }
 
 /// The text with each `${VAR}` spelled `$<VAR>`. A bare `${VAR}` inside a flow mapping or
@@ -337,8 +432,40 @@ mod tests {
     fn reads_the_migrations_keys() {
         let p = parse("dir: db\nshadow_url: ${SHADOW_URL}\n").unwrap();
         assert_eq!(serde_json::to_value(&p).unwrap(), serde_json::json!({ "dir": "db", "shadow_url": "${SHADOW_URL}" }));
+        assert_eq!(p.migrate.strict_checks, None);
+        let off = parse("migrate:\n  strict_checks: false\n").unwrap();
+        assert_eq!(off.migrate.strict_checks, Some(false));
+        assert_eq!(serde_json::to_value(&off).unwrap(), serde_json::json!({ "migrate": { "strict_checks": false } }));
+        let on = parse("migrate:\n  strict_checks: true\n").unwrap();
+        assert_eq!(on.migrate.strict_checks, Some(true));
+        assert!(parse("migrate:\n  strict_checks: always\n").is_err());
         assert!(parse("migrate:\n  lock: true\n").is_err(), "the lock is always kept, and needs no setting");
         assert_eq!(parse("shadow_url: null\n").unwrap().shadow_url, None, "null is the default the docs show");
+    }
+
+    #[test]
+    fn reads_what_the_migrations_leave_out() {
+        let p = parse("migrate:\n  exclude:\n    schemas: [hdb_catalog]\n    tables: [public.flow_*]\n    triggers: [public.orders.notify_*]\n").unwrap();
+        assert_eq!(p.migrate.exclude.schemas, ["hdb_catalog"]);
+        assert_eq!(p.migrate.exclude.tables, ["public.flow_*"]);
+        assert_eq!(p.migrate.exclude.triggers, ["public.orders.notify_*"]);
+        assert!(p.migrate.exclude.functions.is_empty());
+        // A type of object with no list of its own is an error, so a typo does not pass for one.
+        assert!(parse("migrate:\n  exclude:\n    views: [v]\n").is_err());
+        assert!(parse("migrate:\n  exclude: [public.x]\n").is_err(), "a list per type, never one list");
+    }
+
+    #[test]
+    fn reads_the_schema_as_written() {
+        let p = parse("migrate:\n  schema: $(npx drizzle-kit export)\n").unwrap();
+        assert_eq!(p.migrate.schema.as_deref(), Some("$(npx drizzle-kit export)"));
+        let p = parse("migrate:\n  schema: |\n    create table t (id int);\n    $(cat gen.sql)\n").unwrap();
+        assert_eq!(p.migrate.schema.as_deref(), Some("create table t (id int);\n$(cat gen.sql)\n"));
+        assert_eq!(serde_json::to_value(&p).unwrap(), serde_json::json!({ "migrate": { "schema": "create table t (id int);\n$(cat gen.sql)\n" } }));
+        assert!(parse("migrate:\n  schema: [a.sql, b.sql]\n").is_err(), "one text, never a list of files");
+        // A variable in it is kept as written, as in every key of the library's.
+        let p = parse("direct_url: ${DATABASE_URL}\nmigrate:\n  schema: create schema ${SCHEMA};\n").unwrap();
+        assert_eq!(p.migrate.schema.as_deref(), Some("create schema ${SCHEMA};"));
     }
 
     #[test]

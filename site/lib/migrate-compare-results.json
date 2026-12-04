@@ -1,0 +1,747 @@
+{
+  "at": "2026-11-30",
+  "tools": {
+    "reylo": {
+      "name": "Reylo Migrate",
+      "version": "0.8.2",
+      "cells": {
+        "sql-schema": {
+          "state": "y"
+        },
+        "check": {
+          "state": "y"
+        },
+        "expression-indexes": {
+          "state": "y"
+        },
+        "partial-indexes": {
+          "state": "y"
+        },
+        "generated-columns": {
+          "state": "y"
+        },
+        "domains": {
+          "state": "y"
+        },
+        "views": {
+          "state": "y"
+        },
+        "functions": {
+          "state": "y"
+        },
+        "triggers": {
+          "state": "y"
+        },
+        "rls": {
+          "state": "y"
+        },
+        "extensions": {
+          "state": "y"
+        },
+        "grants": {
+          "state": "y"
+        },
+        "three-dialects": {
+          "state": "y"
+        },
+        "renames": {
+          "state": "y"
+        },
+        "data-loss": {
+          "state": "y"
+        },
+        "view-dependencies": {
+          "state": "y"
+        },
+        "non-blocking": {
+          "state": "y"
+        },
+        "shadow": {
+          "state": "y"
+        },
+        "drift": {
+          "state": "y"
+        },
+        "edited": {
+          "state": "y"
+        },
+        "out-of-order": {
+          "state": "y"
+        },
+        "branch-switch": {
+          "state": "y"
+        },
+        "lockfile": {
+          "state": "y"
+        },
+        "open-source": {
+          "state": "y"
+        }
+      }
+    },
+    "prisma": {
+      "name": "Prisma 7",
+      "version": "7.10.1",
+      "cells": {
+        "sql-schema": {
+          "state": "n",
+          "note": "The schema is Prisma's own schema language, and `prisma migrate dev --schema schema.sql` rejects SQL as invalid schema lines."
+        },
+        "check": {
+          "state": "n",
+          "note": "Prisma's schema has no check constraint: `prisma db pull` leaves it out with a warning, and `prisma migrate dev` writes an empty migration."
+        },
+        "expression-indexes": {
+          "state": "n",
+          "note": "Prisma's schema has no expression index: `prisma db pull` leaves it out with a warning, and `prisma migrate dev` writes an empty migration."
+        },
+        "partial-indexes": {
+          "state": "p",
+          "note": "Only behind the `partialIndexes` preview feature, which `prisma db pull` turns on."
+        },
+        "generated-columns": {
+          "state": "n",
+          "note": "Prisma's schema has no computed column: `prisma db pull` writes it as a `dbgenerated` default, which `prisma migrate deploy` fails to run."
+        },
+        "domains": {
+          "state": "n",
+          "note": "Prisma's schema has no domain: `prisma db pull` types the column as `Int`, and `prisma migrate dev` adds it as a plain `integer`."
+        },
+        "views": {
+          "state": "n",
+          "note": "With the `views` preview feature, `prisma db pull` writes the view, but `prisma migrate dev` writes an empty migration for it."
+        },
+        "functions": {
+          "state": "n",
+          "note": "Prisma's schema has no function: `prisma db pull` leaves it out, and `prisma migrate dev` writes an empty migration."
+        },
+        "triggers": {
+          "state": "n",
+          "note": "Prisma's schema has no trigger: `prisma db pull` leaves it out, and `prisma migrate dev` writes an empty migration."
+        },
+        "rls": {
+          "state": "n",
+          "note": "Prisma's schema has no policy: `prisma db pull` warns that row level security isn't supported, and `prisma migrate dev` writes an empty migration."
+        },
+        "extensions": {
+          "state": "p",
+          "note": "Only behind the `postgresqlExtensions` preview feature, and `prisma db pull` leaves the extension out."
+        },
+        "grants": {
+          "state": "n",
+          "note": "Prisma's schema has no grant: `prisma db pull` leaves it out, and `prisma migrate dev` writes an empty migration."
+        },
+        "three-dialects": {
+          "state": "y"
+        },
+        "renames": {
+          "state": "n",
+          "note": "On a rename, `prisma migrate dev` warns that the column's values will be lost and, once confirmed, writes a drop and an add, so `prisma migrate deploy` empties the column."
+        },
+        "data-loss": {
+          "state": "y"
+        },
+        "view-dependencies": {
+          "state": "n",
+          "note": "For a column a view reads, `prisma migrate dev --create-only` writes a bare `set data type`, which `prisma migrate deploy` cannot run."
+        },
+        "non-blocking": {
+          "state": "n",
+          "note": "Prisma writes a plain `create index`, and `@@index` takes no `concurrently` argument."
+        },
+        "shadow": {
+          "state": "y"
+        },
+        "drift": {
+          "state": "n",
+          "note": "On a database with a hand-added column, `prisma migrate deploy` ran the pending migration without a word, and `prisma migrate status` listed only the pending migration."
+        },
+        "edited": {
+          "state": "n",
+          "note": "A migration edited after `prisma migrate deploy` ran it went unnoticed: the next deploy found nothing pending, and `prisma migrate status` said the database was up to date."
+        },
+        "out-of-order": {
+          "state": "n",
+          "note": "A merged migration that sorts before one already run was run by `prisma migrate deploy` without a word."
+        },
+        "branch-switch": {
+          "state": "n",
+          "note": "After a switch, `prisma migrate dev` reported the other branch's migration as drift and stopped, saying the whole `public` schema must be reset and all its data lost."
+        },
+        "lockfile": {
+          "state": "n",
+          "note": "Prisma's `migration_lock.toml` holds only the database provider, so two branches' migrations merged in git without a conflict."
+        },
+        "open-source": {
+          "state": "y"
+        }
+      }
+    },
+    "prisma8": {
+      "name": "Prisma 8",
+      "version": "8.0.0-rc.36",
+      "cells": {
+        "sql-schema": {
+          "state": "n",
+          "note": "The schema is Prisma's own contract language, and `prisma contract emit` refuses a `.sql` contract, rejecting each SQL line as an invalid declaration."
+        },
+        "check": {
+          "state": "y"
+        },
+        "expression-indexes": {
+          "state": "y"
+        },
+        "partial-indexes": {
+          "state": "y"
+        },
+        "generated-columns": {
+          "state": "n",
+          "note": "Prisma 8's contract has no computed column: `prisma contract infer` reads it as a plain `Int?`, `prisma migration plan` adds a plain `int4` column, and `prisma contract emit` refuses `@generated`."
+        },
+        "domains": {
+          "state": "n",
+          "note": "Prisma 8's contract has no domain: `prisma contract infer` refuses the column's type, and a raw column typed `positive_int` plans an `add column` that `prisma db migrate` fails to run, since nothing creates the domain."
+        },
+        "views": {
+          "state": "n",
+          "note": "Prisma 8's contract has no view: `prisma contract infer` leaves it out, `prisma migration plan` writes no operation for it, and `prisma contract emit` refuses a `view` block."
+        },
+        "functions": {
+          "state": "n",
+          "note": "Prisma 8's contract has no function: `prisma contract infer` leaves it out, `prisma migration plan` writes no operation for it, and `prisma contract emit` refuses a `function` block."
+        },
+        "triggers": {
+          "state": "n",
+          "note": "Prisma 8's contract has no trigger: `prisma contract infer` leaves it out, `prisma migration plan` writes no operation for it, and `prisma contract emit` refuses a `trigger` block."
+        },
+        "rls": {
+          "state": "y"
+        },
+        "extensions": {
+          "state": "y"
+        },
+        "grants": {
+          "state": "n",
+          "note": "Prisma 8's contract has no grant: `prisma contract infer` leaves it out, and `prisma migration plan` writes no operation for it."
+        },
+        "three-dialects": {
+          "state": "y"
+        },
+        "renames": {
+          "state": "y"
+        },
+        "data-loss": {
+          "state": "y"
+        },
+        "view-dependencies": {
+          "state": "n",
+          "note": "For a column a view reads, `prisma migration plan` writes a bare `alter column … type`, which `prisma db migrate` cannot run."
+        },
+        "non-blocking": {
+          "state": "n",
+          "note": "Prisma 8 writes a plain `create index` inside the migration's transaction, and `@@index` takes no `concurrently` argument."
+        },
+        "shadow": {
+          "state": "n",
+          "note": "Prisma 8 plans each migration without a database, and `prisma db migrate` ran it straight on the target, creating no other database."
+        },
+        "drift": {
+          "state": "p",
+          "note": "A hand change to a column the contract declares fails the check `prisma db migrate` runs after the migration, which rolls it back, but on a database with a hand-added column it ran the pending migration without a word."
+        },
+        "edited": {
+          "state": "p",
+          "note": "Only an `ops.json` edited by hand fails its hash check. A migration edited after production ran it and emitted again with `node migration.ts`, as Prisma's docs say, went unnoticed: `prisma db migrate` said it was already up to date."
+        },
+        "out-of-order": {
+          "state": "y"
+        },
+        "branch-switch": {
+          "state": "p",
+          "note": "After a switch, `prisma db migrate` refused with `MIGRATION.MARKER_MISMATCH`, and `prisma db update`, which its error names, took the database to this branch's contract, asking before it dropped the other branch's table, but it rewinds no migrations."
+        },
+        "lockfile": {
+          "state": "y"
+        },
+        "open-source": {
+          "state": "y"
+        }
+      }
+    },
+    "drizzle": {
+      "name": "Drizzle Kit",
+      "version": "1.0.0-rc.6",
+      "cells": {
+        "sql-schema": {
+          "state": "n",
+          "note": "The schema is TypeScript: `drizzle-kit generate` finds no schema in a `.sql` file."
+        },
+        "check": {
+          "state": "y"
+        },
+        "expression-indexes": {
+          "state": "y"
+        },
+        "partial-indexes": {
+          "state": "y"
+        },
+        "generated-columns": {
+          "state": "y"
+        },
+        "domains": {
+          "state": "n",
+          "note": "Drizzle's schema has no domain: `drizzle-kit pull` writes the column as a custom type, and `drizzle-kit migrate` fails because the domain was never created."
+        },
+        "views": {
+          "state": "y"
+        },
+        "functions": {
+          "state": "n",
+          "note": "Drizzle's schema has no function: `drizzle-kit pull` leaves it out, and `drizzle-kit generate` finds no changes."
+        },
+        "triggers": {
+          "state": "n",
+          "note": "Drizzle's schema has no trigger: `drizzle-kit pull` leaves it out, and `drizzle-kit generate` finds no changes."
+        },
+        "rls": {
+          "state": "y"
+        },
+        "extensions": {
+          "state": "n",
+          "note": "Drizzle's schema has no extension: `drizzle-kit pull` leaves it out, and `drizzle-kit generate` finds no changes."
+        },
+        "grants": {
+          "state": "n",
+          "note": "Drizzle's schema has no grant: `drizzle-kit pull` leaves it out, and `drizzle-kit generate` finds no changes."
+        },
+        "three-dialects": {
+          "state": "y"
+        },
+        "renames": {
+          "state": "y"
+        },
+        "data-loss": {
+          "state": "p",
+          "note": "The `drizzle-kit push` command asks to confirm the lost data, but `drizzle-kit generate` writes the drop without asking and `drizzle-kit migrate` runs it."
+        },
+        "view-dependencies": {
+          "state": "n",
+          "note": "For a column a view reads, `drizzle-kit generate` writes a bare `set data type`, which fails."
+        },
+        "non-blocking": {
+          "state": "n",
+          "note": "Drizzle writes a plain `create index`, and its index builder has no `.concurrently()`."
+        },
+        "shadow": {
+          "state": "n",
+          "note": "Drizzle writes the migration from snapshots without opening a database, and `drizzle-kit migrate` runs it straight on the target."
+        },
+        "drift": {
+          "state": "n",
+          "note": "On a database with a hand-added column, `drizzle-kit migrate` ran the pending migration without a word."
+        },
+        "edited": {
+          "state": "n",
+          "note": "A migration edited after `drizzle-kit migrate` ran it went unnoticed by the next `drizzle-kit migrate` and by `drizzle-kit check`."
+        },
+        "out-of-order": {
+          "state": "n",
+          "note": "A merged migration that sorts before one already run was run by `drizzle-kit migrate` without a word, even when the two migrations end in different schemas in each order."
+        },
+        "branch-switch": {
+          "state": "n",
+          "note": "After a switch, `drizzle-kit migrate` left the other branch's table in place unmentioned, and after `drizzle-kit push` removed it, `drizzle-kit migrate` failed with \"relation already exists\"."
+        },
+        "lockfile": {
+          "state": "n",
+          "note": "Each migration is a folder of its own, so two branches' migrations merged in git without a conflict."
+        },
+        "open-source": {
+          "state": "y"
+        }
+      }
+    },
+    "atlas": {
+      "name": "Atlas Pro",
+      "version": "Pro, from its documentation on 2026-11-24",
+      "cells": {
+        "sql-schema": {
+          "state": "y"
+        },
+        "check": {
+          "state": "y"
+        },
+        "expression-indexes": {
+          "state": "y"
+        },
+        "partial-indexes": {
+          "state": "y"
+        },
+        "generated-columns": {
+          "state": "y"
+        },
+        "domains": {
+          "state": "y",
+          "pro": true,
+          "note": "Only in Atlas Pro, which is paid: the Apache-2.0 community build leaves out domains."
+        },
+        "views": {
+          "state": "y",
+          "pro": true,
+          "note": "Only in Atlas Pro, which is paid: the Apache-2.0 community build leaves out views."
+        },
+        "functions": {
+          "state": "y",
+          "pro": true,
+          "note": "Only in Atlas Pro, which is paid: the Apache-2.0 community build leaves out functions."
+        },
+        "triggers": {
+          "state": "y",
+          "pro": true,
+          "note": "Only in Atlas Pro, which is paid: the Apache-2.0 community build leaves out triggers."
+        },
+        "rls": {
+          "state": "y",
+          "pro": true,
+          "note": "Only in Atlas Pro, which is paid: the Apache-2.0 community build leaves out policies."
+        },
+        "extensions": {
+          "state": "y",
+          "pro": true,
+          "note": "Only in Atlas Pro, which is paid: the Apache-2.0 community build leaves out extensions."
+        },
+        "grants": {
+          "state": "p",
+          "note": "Only with `permissions = true` in a `mode` block of `atlas.hcl`, since Atlas leaves grants out by default."
+        },
+        "three-dialects": {
+          "state": "y"
+        },
+        "renames": {
+          "state": "p",
+          "note": "A rename keeps its rows only when answered at a prompt in a terminal or marked with `-- atlas:renamed_from`. Otherwise, as in CI or an agent's shell, `atlas migrate diff` writes a drop and an add without a word."
+        },
+        "data-loss": {
+          "state": "p",
+          "note": "A drop fails `atlas migrate lint` until the file says `-- atlas:nolint destructive`, but `atlas migrate diff` writes it and `atlas migrate apply` runs it without asking."
+        },
+        "view-dependencies": {
+          "state": "p",
+          "note": "Atlas's documentation never says that a view reading the column is taken down and put back around the change."
+        },
+        "non-blocking": {
+          "state": "p",
+          "note": "Only with `concurrent_index` turned on in `atlas.hcl`; by default a new index is a plain `create index`."
+        },
+        "shadow": {
+          "state": "y"
+        },
+        "drift": {
+          "state": "p",
+          "note": "Only with a `check \"migrate_apply\"` block in `atlas.hcl` whose drift check is set to `on_error = FAIL`."
+        },
+        "edited": {
+          "state": "p",
+          "note": "Its `atlas.sum` refuses the edit until `atlas migrate hash`, which its error says to run. After that, `atlas migrate apply` and `atlas migrate status` say nothing, unless a drift check in `atlas.hcl` catches the schema the edit changed."
+        },
+        "out-of-order": {
+          "state": "y"
+        },
+        "branch-switch": {
+          "state": "p",
+          "note": "A migration is reverted by hand with `atlas migrate down`, before the switch, while the other branch's files are still there. After the switch, `atlas migrate apply` fails on this branch's migration as out of order."
+        },
+        "lockfile": {
+          "state": "y"
+        },
+        "open-source": {
+          "state": "n",
+          "note": "Atlas Pro is proprietary, at $9 per seat a month, and runs only on a machine signed in with `atlas login`. The Apache-2.0 community build leaves out views, functions, triggers, policies, extensions, domains, linting and drift checks."
+        }
+      }
+    },
+    "pgdelta": {
+      "name": "pg-delta",
+      "version": "1.0.0-alpha.61",
+      "cells": {
+        "sql-schema": {
+          "state": "y"
+        },
+        "check": {
+          "state": "y"
+        },
+        "expression-indexes": {
+          "state": "y"
+        },
+        "partial-indexes": {
+          "state": "y"
+        },
+        "generated-columns": {
+          "state": "y"
+        },
+        "domains": {
+          "state": "y"
+        },
+        "views": {
+          "state": "y"
+        },
+        "functions": {
+          "state": "y"
+        },
+        "triggers": {
+          "state": "y"
+        },
+        "rls": {
+          "state": "y"
+        },
+        "extensions": {
+          "state": "y"
+        },
+        "grants": {
+          "state": "y"
+        },
+        "three-dialects": {
+          "state": "n",
+          "note": "Postgres only."
+        },
+        "renames": {
+          "state": "y"
+        },
+        "data-loss": {
+          "state": "y"
+        },
+        "view-dependencies": {
+          "state": "y"
+        },
+        "non-blocking": {
+          "state": "n",
+          "note": "It writes a plain `create index`, even for an index declared `concurrently`."
+        },
+        "shadow": {
+          "state": "y"
+        },
+        "drift": {
+          "state": "p",
+          "note": "Its `apply` refuses a plan whose database changed by hand since it was planned, but it keeps no migration history to deploy."
+        },
+        "edited": {
+          "state": "n",
+          "note": "It plans changes only, and keeps no migration history."
+        },
+        "out-of-order": {
+          "state": "n",
+          "note": "It plans changes only, and keeps no migration history."
+        },
+        "branch-switch": {
+          "state": "p",
+          "note": "Its `schema apply` takes the database to this branch's schema and keeps the rest, but it keeps no migrations to rewind."
+        },
+        "lockfile": {
+          "state": "n",
+          "note": "It plans changes only, and keeps no migration history."
+        },
+        "open-source": {
+          "state": "y"
+        }
+      }
+    },
+    "liquibase": {
+      "name": "Liquibase",
+      "version": "5.0.4",
+      "cells": {
+        "sql-schema": {
+          "state": "n",
+          "note": "Liquibase's `diff-changelog` compares two live databases, so the target schema has to be built into a second database first."
+        },
+        "check": {
+          "state": "n",
+          "note": "For a new or changed check constraint, `liquibase diff-changelog` writes nothing."
+        },
+        "expression-indexes": {
+          "state": "y"
+        },
+        "partial-indexes": {
+          "state": "n",
+          "note": "For a new partial index, `liquibase diff-changelog` leaves out the `where` clause, so the index covers every row, and it writes nothing when the clause changes."
+        },
+        "generated-columns": {
+          "state": "p",
+          "note": "For a new computed column, `liquibase diff-changelog` writes it, but it writes a changed expression as an `addDefaultValue` that `liquibase update` fails to run."
+        },
+        "domains": {
+          "state": "n",
+          "note": "For a column of a new domain, `liquibase diff-changelog` adds the column without creating the domain, so `liquibase update` fails."
+        },
+        "views": {
+          "state": "p",
+          "note": "On MySQL, `liquibase diff-changelog` copies the view's query with the reference database's name in it, so the view reads the wrong database unless both share a name."
+        },
+        "functions": {
+          "state": "n",
+          "note": "For a new or changed function, `liquibase diff-changelog` writes nothing, and it refuses `--diff-types=functions` as an unknown type."
+        },
+        "triggers": {
+          "state": "n",
+          "note": "For a new or changed trigger, `liquibase diff-changelog` writes nothing, and it refuses `--diff-types=triggers` as an unknown type."
+        },
+        "rls": {
+          "state": "n",
+          "note": "For a new or changed policy, `liquibase diff-changelog` writes nothing, and it refuses `--diff-types=policies` as an unknown type."
+        },
+        "extensions": {
+          "state": "n",
+          "note": "For a new extension, `liquibase diff-changelog` writes nothing."
+        },
+        "grants": {
+          "state": "n",
+          "note": "For a new grant, `liquibase diff-changelog` writes nothing."
+        },
+        "three-dialects": {
+          "state": "y"
+        },
+        "renames": {
+          "state": "n",
+          "note": "On a rename, `liquibase diff-changelog` writes an `addColumn` and a `dropColumn`, and `liquibase update` loses the column's rows."
+        },
+        "data-loss": {
+          "state": "n",
+          "note": "Liquibase writes the `dropColumn`, and `liquibase update` runs it without asking."
+        },
+        "view-dependencies": {
+          "state": "n",
+          "note": "For a column a view reads, `liquibase diff-changelog` writes a bare `modifyDataType`, which `liquibase update` cannot run."
+        },
+        "non-blocking": {
+          "state": "n",
+          "note": "Liquibase writes a plain `createIndex`."
+        },
+        "shadow": {
+          "state": "n",
+          "note": "Liquibase runs the changelog straight on the target, and no command tries it on a throwaway database first."
+        },
+        "drift": {
+          "state": "n",
+          "note": "On a database with a hand-added column, `liquibase update` ran the pending changeset without a word."
+        },
+        "edited": {
+          "state": "y"
+        },
+        "out-of-order": {
+          "state": "n",
+          "note": "A changeset that sorts before ones already run was run by `liquibase update` without a word."
+        },
+        "branch-switch": {
+          "state": "n",
+          "note": "After a switch, `liquibase update` ran this branch's changeset and left the other branch's table in place unmentioned."
+        },
+        "lockfile": {
+          "state": "y"
+        },
+        "open-source": {
+          "state": "n",
+          "note": "Liquibase 5.0.4 ships under the Functional Source License (FSL-1.1-ALv2), which isn't OSI-approved."
+        }
+      }
+    },
+    "flyway": {
+      "name": "Flyway",
+      "version": "13.13.0",
+      "cells": {
+        "sql-schema": {
+          "state": "n",
+          "note": "Flyway writes no migrations for you: each is a file you write by hand, and `flyway diff` and `flyway generate` ask for a Flyway Enterprise license."
+        },
+        "check": {
+          "state": "n",
+          "note": "Flyway writes no migrations for you: each is a file you write by hand, and `flyway diff` and `flyway generate` ask for a Flyway Enterprise license."
+        },
+        "expression-indexes": {
+          "state": "n",
+          "note": "Flyway writes no migrations for you: each is a file you write by hand, and `flyway diff` and `flyway generate` ask for a Flyway Enterprise license."
+        },
+        "partial-indexes": {
+          "state": "n",
+          "note": "Flyway writes no migrations for you: each is a file you write by hand, and `flyway diff` and `flyway generate` ask for a Flyway Enterprise license."
+        },
+        "generated-columns": {
+          "state": "n",
+          "note": "Flyway writes no migrations for you: each is a file you write by hand, and `flyway diff` and `flyway generate` ask for a Flyway Enterprise license."
+        },
+        "domains": {
+          "state": "n",
+          "note": "Flyway writes no migrations for you: each is a file you write by hand, and `flyway diff` and `flyway generate` ask for a Flyway Enterprise license."
+        },
+        "views": {
+          "state": "n",
+          "note": "Flyway writes no migrations for you: each is a file you write by hand, and `flyway diff` and `flyway generate` ask for a Flyway Enterprise license."
+        },
+        "functions": {
+          "state": "n",
+          "note": "Flyway writes no migrations for you: each is a file you write by hand, and `flyway diff` and `flyway generate` ask for a Flyway Enterprise license."
+        },
+        "triggers": {
+          "state": "n",
+          "note": "Flyway writes no migrations for you: each is a file you write by hand, and `flyway diff` and `flyway generate` ask for a Flyway Enterprise license."
+        },
+        "rls": {
+          "state": "n",
+          "note": "Flyway writes no migrations for you: each is a file you write by hand, and `flyway diff` and `flyway generate` ask for a Flyway Enterprise license."
+        },
+        "extensions": {
+          "state": "n",
+          "note": "Flyway writes no migrations for you: each is a file you write by hand, and `flyway diff` and `flyway generate` ask for a Flyway Enterprise license."
+        },
+        "grants": {
+          "state": "n",
+          "note": "Flyway writes no migrations for you: each is a file you write by hand, and `flyway diff` and `flyway generate` ask for a Flyway Enterprise license."
+        },
+        "three-dialects": {
+          "state": "n",
+          "note": "Flyway writes no migrations for you: each is a file you write by hand, and `flyway diff` and `flyway generate` ask for a Flyway Enterprise license."
+        },
+        "renames": {
+          "state": "n",
+          "note": "Flyway writes no migrations for you: each is a file you write by hand, and `flyway diff` and `flyway generate` ask for a Flyway Enterprise license."
+        },
+        "data-loss": {
+          "state": "n",
+          "note": "Flyway writes no migrations for you: each is a file you write by hand, and `flyway diff` and `flyway generate` ask for a Flyway Enterprise license."
+        },
+        "view-dependencies": {
+          "state": "n",
+          "note": "Flyway writes no migrations for you: each is a file you write by hand, and `flyway diff` and `flyway generate` ask for a Flyway Enterprise license."
+        },
+        "non-blocking": {
+          "state": "n",
+          "note": "Flyway writes no migrations for you: each is a file you write by hand, and `flyway diff` and `flyway generate` ask for a Flyway Enterprise license."
+        },
+        "shadow": {
+          "state": "p",
+          "note": "Flyway Enterprise only: Community refuses `flyway diff` with a shadow build environment, and `flyway migrate` runs straight on the target."
+        },
+        "drift": {
+          "state": "p",
+          "note": "Flyway Enterprise only: Community refuses `flyway check -drift`, and `flyway migrate` ran the pending migration on a database with a hand-added column without a word."
+        },
+        "edited": {
+          "state": "y"
+        },
+        "out-of-order": {
+          "state": "y"
+        },
+        "branch-switch": {
+          "state": "n",
+          "note": "After a switch, `flyway migrate` refused with a checksum mismatch on the other branch's migration, leaving its table in place, and `flyway undo` needs a Redgate edition."
+        },
+        "lockfile": {
+          "state": "n",
+          "note": "Two branches' `V2__…` files merged in git without a conflict, and `flyway migrate` then refused with \"Found more than one migration with version 2\"."
+        },
+        "open-source": {
+          "state": "p",
+          "note": "The Apache-2.0 OSS edition has no `diff`, `check` or `undo`, which are in Redgate's editions under its EULA."
+        }
+      }
+    }
+  }
+}

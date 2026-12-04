@@ -1,16 +1,18 @@
 //! `reylo lsp`: a language server for `.sql` files, over standard input and output.
 //!
-//! Syntax errors come from the dialect's tree on every edit. Once the text has been still for a moment, a file of one statement is analyzed on the project's database, as `reylo analyze` analyzes it, for its diagnostics and the types hover shows. Completion and go-to-definition read the statement's tokens, the database's columns and the `CREATE TABLE`s under the project's `reylo/` directory.
+//! Syntax errors come from the dialect's tree on every edit. Once the text has been still for a moment, a file of one statement is analyzed on the project's database, as `reylo analyze` analyzes it, for its diagnostics and the types hover shows. A table's columns are read from the catalog, each type as its declaration writes it in the names a statement's hover uses ([`declared`]). Completion and go-to-definition read the statement's tokens, the database's columns and the `CREATE TABLE`s under the project's `reylo/` directory.
 //!
 //! Everything that can wait runs off the message loop, each on a thread of its own: finding a project (its URL may run a command), analyzing a statement, and reading the schema. So a locked table or a silent server never holds up the editor, and requests are answered from what was last read.
 
-mod reading;
+mod declared;
+pub(crate) mod reading;
 
 use crate::analyze::{untyped_params, Session};
 use reading::{catalog_key, created_tables, for_grammar, items, key, output_column, scopes, select_list, tokens, Class, Created, Lines, Named, Scopes, Source, SourceKind, Tok, RESERVED};
 use reylo_engine::project::{self, Project};
 use reylo_engine::Failure;
 use reylo_engine_core::api::Analysis;
+use reylo_engine_core::types::Type;
 use reylo_migrate::db::Db;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -20,7 +22,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime};
 use syntax::Dialect;
 
-pub const USAGE: &str = "Usage: reylo lsp [--dialect postgres | mysql | sqlite] [--allow-url-command]
+pub const USAGE: &str = "Usage: reylo lsp [--dialect postgres | mysql | sqlite | sqlserver] [--allow-url-command]
 
 Serves the language server for .sql files over standard input and output: syntax errors, the
 database's own diagnostics, hover with inferred types, completion from the schema and
@@ -41,6 +43,8 @@ const URL_RETRY: Duration = Duration::from_secs(60);
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the server waits for a lock an analysis needs, under [`TIMEOUT`], so that it gives up itself and no backend stays behind waiting after the connection is dropped.
 const LOCK_WAIT_SECONDS: u32 = 5;
+/// The most tokens a syntax error lists as what would have fit; a longer list says nothing useful.
+const MAX_EXPECTED: usize = 6;
 /// The most diagnostics a document shows of its syntax errors.
 const MAX_ERRORS: usize = 200;
 /// The largest message the server reads.
@@ -73,7 +77,7 @@ pub fn run(args: &[String]) -> i32 {
         forced = match value.and_then(dialect_named) {
             Some(dialect) => Some(dialect),
             None => {
-                eprintln!("reylo lsp: --dialect takes postgres, mysql or sqlite\n\n{USAGE}");
+                eprintln!("reylo lsp: --dialect takes postgres, mysql, sqlite or sqlserver\n\n{USAGE}");
                 return 2;
             }
         };
@@ -199,6 +203,7 @@ struct Table {
 struct Column {
     name: String,
     key: String,
+    /// Its type as the catalog declares it, in the names a statement's hover writes types in.
     ty: String,
     nullable: bool,
 }
@@ -297,7 +302,7 @@ impl Locator {
         }
         let (before, said, same_files) = known.map_or((None, None, false), |k| (Some(k.url.clone()), k.said.clone(), k.signature == now));
         let refused = || format!("{}: direct_url runs a command, which reylo lsp runs only with --allow-url-command, so its files get no database", key.display());
-        let read = project.map(|p| if p.url_runs_command() && !self.allow_commands { Err(refused()) } else { p.type_check_url() });
+        let read = project.map(|p| if p.url_runs_command() && !self.allow_commands { Err(refused()) } else { p.analysis_url() });
         let problem = resolved.as_ref().err().cloned().or_else(|| read.as_ref().and_then(|r| r.as_ref().err().cloned()));
         let url = read.and_then(|r| r.ok().flatten()).map(|(url, _)| url).filter(|u| !u.is_empty());
         let named = url.as_deref().and_then(project::dialect_of);
@@ -339,11 +344,6 @@ struct AnalysisPlace {
 struct Analyzer {
     events: Sender<Event>,
     places: HashMap<PathBuf, AnalysisPlace>,
-}
-
-/// Whether an error is a wait for a lock given up on, which says nothing of the statement.
-fn waited_for_a_lock(message: &str) -> bool {
-    message.contains("lock timeout") || message.contains("Lock wait timeout")
 }
 
 impl Analyzer {
@@ -406,22 +406,40 @@ impl Analyzer {
         let (analysis, found) = match result {
             Ok(Ok(analysis)) => {
                 let mut diagnostics = analysis.descriptor(&text, version).diagnostics;
-                if let Some(d) = diagnostics.iter().find(|d| waited_for_a_lock(&d.message)) {
-                    let why = d.message.clone();
-                    return self.unavailable(&key, why, true);
-                }
                 if let Some(project) = place.project.as_ref().filter(|p| p.strict_params() && analysis.diagnostics.is_empty()) {
                     let dialect = match name {
                         "postgres" => reylo_engine_core::dialect::Dialect::Postgres,
                         "mysql" => reylo_engine_core::dialect::Dialect::Mysql,
+                        "clickhouse" => reylo_engine_core::dialect::Dialect::Clickhouse,
+                        "sqlserver" => reylo_engine_core::dialect::Dialect::Sqlserver,
                         _ => reylo_engine_core::dialect::Dialect::Sqlite,
                     };
                     diagnostics.extend(untyped_params(&text, &analysis, dialect, project));
                 }
-                let found = diagnostics.iter().map(|d| diagnostic(&text, &lines, byte_of(&text, d.start), byte_of(&text, d.end), &d.message, d.code.as_deref())).collect();
+                let mut found: Vec<Value> = diagnostics.iter().map(|d| diagnostic(&text, &lines, byte_of(&text, d.start), byte_of(&text, d.end), &d.message, d.code.as_deref())).collect();
+                // A table the statement reads whole, where an index could narrow the read, is a
+                // warning on the table's name. A plan that fails or runs out of time says nothing.
+                if found.is_empty() {
+                    let planned = runtime.block_on(async { tokio::time::timeout(TIMEOUT, session.scans(&text, &analysis)).await });
+                    // A plan cut off part way may leave its transaction open on the session, which
+                    // is given up on, as an analysis that runs out of time is.
+                    if planned.is_err() {
+                        place.session = None;
+                    }
+                    if let Ok(Ok(planned)) = planned {
+                        for scan in &planned.scans {
+                            let (start, end) = crate::scans::located(crate::scans::grammar(name), &text, scan);
+                            let mut warning = diagnostic(&text, &lines, start, end, &scan.message(crate::scans::database_name(name)), None);
+                            warning["severity"] = json!(2);
+                            found.push(warning);
+                        }
+                    }
+                }
                 (Some(Box::new(analysis)), found)
             }
-            Ok(Err(Failure::Error(message))) if waited_for_a_lock(&message) => return self.unavailable(&key, message, true),
+            // A wait for another session's lock, given up on, says nothing of the statement: the
+            // session stays, and the next analysis asks again.
+            Ok(Err(Failure::Locked(message))) => return self.unavailable(&key, message, true),
             Ok(Err(Failure::Error(message))) => (None, vec![diagnostic(&text, &lines, 0, text.len(), &message, None)]),
             Ok(Err(failure)) => return self.unavailable(&key, failure.to_string(), false),
             Err(_) => return self.unavailable(&key, format!("the database took more than {} seconds to analyze a statement", TIMEOUT.as_secs()), false),
@@ -469,26 +487,30 @@ impl Reader {
             return;
         };
         let (base, mut db) = (place.base.clone(), place.db.take());
-        let read = runtime.block_on(async {
-            let read = async {
-                if db.is_none() {
-                    db = Some(match &place.file {
-                        Some(file) => Db::Sqlite(file.open().map_err(|e| reylo_migrate::Error(e.to_string()))?),
-                        None => Db::connect_read_only(&url, &base).await?,
-                    });
-                }
-                list_columns(db.as_mut().expect("connected above"), name).await
-            };
-            tokio::time::timeout(TIMEOUT, read).await
-        });
+        // ClickHouse answers over HTTP, which keeps no connection to hold between reads.
+        let read = if name == "clickhouse" {
+            Ok(clickhouse_columns(&url).map(|rows| (rows, Vec::new())).map_err(reylo_migrate::Error::new))
+        } else {
+            runtime.block_on(async {
+                let read = async {
+                    if db.is_none() {
+                        db = Some(match &place.file {
+                            Some(file) => Db::Sqlite(file.open().map_err(|e| reylo_migrate::Error::new(e.to_string()))?),
+                            None => Db::connect_read_only(&url, &base).await?,
+                        });
+                    }
+                    list_columns(db.as_mut().expect("connected above"), name).await
+                };
+                tokio::time::timeout(TIMEOUT, read).await
+            })
+        };
         let (rows, reserved) = match read {
             Ok(Ok(found)) => found,
             failed => {
-                let why = match failed {
-                    Ok(Err(e)) => e.0,
-                    _ => format!("the database took more than {} seconds to list its tables", TIMEOUT.as_secs()),
+                let (why, lost) = match failed {
+                    Ok(Err(e)) => (e.to_string(), !e.waited_for_a_lock()),
+                    _ => (format!("the database took more than {} seconds to list its tables", TIMEOUT.as_secs()), true),
                 };
-                let lost = !waited_for_a_lock(&why);
                 let _ = self.events.send(Event::Unavailable { place: key, why, lost, by_reader: true });
                 return;
             }
@@ -498,7 +520,12 @@ impl Reader {
         }
         let mut tables: Vec<Table> = Vec::new();
         for r in rows {
-            let column = Column { name: r.text("c").to_string(), key: catalog_key(dialect, r.text("c")), ty: r.text("ty").to_string(), nullable: r.text("nn") != "1" };
+            // ClickHouse's type names its nullability, which the hover writes as `?`.
+            let (ty, nullable) = match dialect {
+                Dialect::ClickHouse => declared::clickhouse(r.text("ty")),
+                _ => (r.text("ty").to_string(), r.text("nn") != "1"),
+            };
+            let column = Column { name: r.text("c").to_string(), key: catalog_key(dialect, r.text("c")), ty, nullable };
             match tables.last_mut().filter(|t| t.schema == r.text("s") && t.name == r.text("t")) {
                 Some(table) => table.columns.push(column),
                 None => tables.push(Table { schema: r.text("s").to_string(), rank: r.text("sp").parse().ok(), name: r.text("t").to_string(), key: catalog_key(dialect, r.text("t")), columns: vec![column] }),
@@ -514,6 +541,18 @@ async fn list_columns(connection: &mut Db, name: &str) -> Result<(Vec<reylo_migr
     let rows = connection.rows(columns_query(name)).await?;
     let reserved = if name == "mysql" { connection.rows("select cast(word as char) as w from information_schema.keywords where reserved = 1").await? } else { Vec::new() };
     Ok((rows, reserved))
+}
+
+/// ClickHouse's columns, as [`columns_query`] lists another database's: those of the URL's database, whose tables a statement names alone. A column holds no NULL unless its type is `Nullable`.
+fn clickhouse_columns(url: &str) -> Result<Vec<reylo_migrate::db::Row>, String> {
+    use reylo_engine::clients::clickhouse::{Outcome, Server};
+    const NAMES: [&str; 6] = ["s", "t", "c", "ty", "nn", "sp"];
+    let sql = "SELECT database AS s, table AS t, name AS c, type AS ty, if(startsWith(type, 'Nullable(') OR startsWith(type, 'LowCardinality(Nullable('), '0', '1') AS nn, '0' AS sp FROM system.columns WHERE database = currentDatabase() ORDER BY table, position";
+    match Server::of(url)?.ask(sql)? {
+        Outcome::Rows(rows) | Outcome::Typed(_, rows) => Ok(rows.into_iter().map(|row| reylo_migrate::db::Row::new(NAMES.iter().map(|n| n.to_string()).collect(), row.iter().map(|v| v.as_str().map(str::to_string)).collect())).collect()),
+        Outcome::Refused { message, .. } => Err(message),
+        Outcome::Foreign(what) => Err(what),
+    }
 }
 
 /// The tables the SQL files under a project's directory create: its migrations in order, then `schema.sql`, its statement of what it holds, which is found first.
@@ -538,6 +577,36 @@ struct Span {
     class: Class,
 }
 
+/// The reading of a MySQL document under the `sql_mode` that finds the least of it wrong, the
+/// default's where it is no worse: the editor doesn't know the session's mode, and a `"name"` under
+/// `ANSI_QUOTES`, a string a backslash ends under `NO_BACKSLASH_ESCAPES` and `COUNT (*)` under
+/// `IGNORE_SPACE` are errors of the default mode alone. One mode reads the whole document, as one
+/// session runs it, so a statement another mode reads differently can't excuse an error of its own.
+fn mysql_reading<'s>(tree: syntax::Tree<'s>, written: &'s str) -> syntax::Tree<'s> {
+    use syntax::mysql::{parse_tree_with, Options};
+    // How much of the text sits in a statement with an error, then how many errors.
+    let wrong = |tree: &syntax::Tree<'_>| {
+        let spans = syntax::statements(Dialect::Mysql, tree);
+        let mut bad: Vec<(u32, u32)> = tree.errors.iter().map(|e| spans.iter().copied().find(|&(start, end)| start <= e.start && e.start <= end).unwrap_or((e.start, e.end))).collect();
+        bad.sort_unstable();
+        bad.dedup();
+        (bad.iter().map(|&(start, end)| end.saturating_sub(start)).sum::<u32>(), tree.errors.len())
+    };
+    let mut best = (wrong(&tree), tree);
+    for mode in 1..8u8 {
+        let opts = Options { ansi_quotes: mode & 1 != 0, backslash_escapes: mode & 2 == 0, ignore_space: mode & 4 != 0, ..Options::default() };
+        let other = parse_tree_with(written, opts);
+        let score = wrong(&other);
+        if score < best.0 {
+            best = (score, other);
+        }
+        if best.1.errors.is_empty() {
+            break;
+        }
+    }
+    best.1
+}
+
 /// What a document's text reads as, kept until the text changes.
 struct Reading {
     spans: Vec<Span>,
@@ -549,7 +618,10 @@ struct Reading {
 impl Reading {
     fn of(dialect: Dialect, text: &str) -> Reading {
         let written = for_grammar(dialect, text);
-        let tree = syntax::parse(dialect, &written);
+        let mut tree = syntax::parse(dialect, &written);
+        if dialect == Dialect::Mysql && !tree.errors.is_empty() {
+            tree = mysql_reading(tree, &written);
+        }
         let toks = tokens(dialect, &tree, text);
         let spans: Vec<Span> = toks.iter().map(|t| Span { start: t.start, end: t.end, class: t.class }).collect();
         let last = spans.last().map_or(0, |s| s.end as usize);
@@ -561,6 +633,14 @@ impl Reading {
                 let (start, end) = (e.start as usize, e.end as usize);
                 // A message quotes the token as the grammar read it, which a placeholder isn't.
                 let message = if end > start { e.message.replace(&written[start..end], &text[start..end]) } else { e.message.clone() };
+                // What would have fit there, where it's a short list worth reading.
+                let fits = syntax::expected(dialect, e);
+                let message = match fits.as_slice() {
+                    [] => message,
+                    [one] => format!("{message}\nExpected {one}"),
+                    [rest @ .., last] if fits.len() <= MAX_EXPECTED => format!("{message}\nExpected {} or {last}", rest.join(", ")),
+                    _ => message,
+                };
                 // The end of the input is where its last token ends, not a blank line or a comment after it.
                 if start >= last {
                     (last as u32, last as u32, message)
@@ -1226,14 +1306,43 @@ fn in_comment_or_string(dialect: Dialect, text: &str, reading: &Reading, offset:
     }
     // The trivia between the token before the cursor and the cursor.
     let gap_start = i.checked_sub(1).map_or(0, |p| reading.spans[p].end as usize);
-    let gap = &text[gap_start..offset];
-    if let Some(open) = gap.rfind("/*") {
-        if !gap[open..].contains("*/") {
+    in_comment(dialect, text, gap_start, offset)
+}
+
+/// Whether `offset` is inside a comment of the trivia that runs from `from`, the comments read as
+/// the dialect reads them (`reylo_engine_core::lexical`), and SQL Server's as `--` and `/* */`.
+fn in_comment(dialect: Dialect, text: &str, from: usize, offset: usize) -> bool {
+    use reylo_engine_core::dialect::Dialect as Core;
+    let rules = match dialect {
+        Dialect::Postgres => reylo_engine_core::lexical::Rules::of(Core::Postgres),
+        Dialect::Sqlite => reylo_engine_core::lexical::Rules::of(Core::Sqlite),
+        Dialect::Mysql => reylo_engine_core::lexical::Rules::of(Core::Mysql),
+        Dialect::ClickHouse => reylo_engine_core::lexical::Rules::of(Core::Clickhouse),
+        Dialect::SqlServer => {
+            let gap = &text[from..offset];
+            return gap.rfind("/*").is_some_and(|open| !gap[open..].contains("*/")) || gap.rsplit(['\n', '\r']).next().unwrap_or("").contains("--");
+        }
+    };
+    let b = text.as_bytes();
+    let mut i = from;
+    while i < offset {
+        // A line comment holds the cursor at its line's end too; a block comment, before its `*/`.
+        let (end, holds) = if rules.line_comment_at(b, i) {
+            let end = rules.line_comment_end(b, i);
+            (end, offset <= end)
+        } else if b[i..].starts_with(b"/*") {
+            let end = rules.block_comment_end(b, i).unwrap_or(b.len());
+            (end, offset < end || end == b.len())
+        } else {
+            i += 1;
+            continue;
+        };
+        if holds {
             return true;
         }
+        i = end;
     }
-    let line = gap.rsplit(['\n', '\r']).next().unwrap_or("");
-    line.contains("--") || (dialect == Dialect::Mysql && line.contains('#')) || (dialect == Dialect::ClickHouse && (line.contains("#!") || line.contains("# ")))
+    false
 }
 
 fn complete_source(place: &Place, names: &Scopes, at: usize, source: &Source, items: &mut Vec<Value>) {
@@ -1248,7 +1357,7 @@ fn complete_source(place: &Place, names: &Scopes, at: usize, source: &Source, it
                 }
             }
             if let Some(table) = find_table(place, source.schema.as_deref(), &source.key) {
-                items.extend(table.columns.iter().map(|c| column_item(place, &c.name, &c.key, format!("{}.{} {}", table.name, c.name, type_label(c)))));
+                items.extend(table.columns.iter().map(|c| column_item(place, &c.name, &c.key, format!("{}.{}", table.name, column_line(c)))));
             }
         }
     }
@@ -1286,7 +1395,9 @@ fn quoted(place: &Place, name: &str) -> String {
         return name.to_string();
     }
     match dialect {
-        Dialect::Mysql | Dialect::ClickHouse => format!("`{}`", name.replace('`', "``")),
+        Dialect::Mysql => format!("`{}`", name.replace('`', "``")),
+        // ClickHouse reads a backslash in backquotes as an escape, as it does in a string.
+        Dialect::ClickHouse => format!("`{}`", name.replace('\\', "\\\\").replace('`', "\\`")),
         Dialect::SqlServer => format!("[{}]", name.replace(']', "]]")),
         _ => format!("\"{}\"", name.replace('"', "\"\"")),
     }
@@ -1294,10 +1405,14 @@ fn quoted(place: &Place, name: &str) -> String {
 
 fn columns_query(dialect: &str) -> &'static str {
     match dialect {
-        "postgres" => "select n.nspname as s, c.relname as t, a.attname as c, pg_catalog.format_type(a.atttypid, a.atttypmod) as ty, case when a.attnotnull then '1' else '0' end as nn, coalesce(pg_catalog.array_position(pg_catalog.current_schemas(false), n.nspname)::pg_catalog.text, '') as sp from pg_catalog.pg_attribute a join pg_catalog.pg_class c on c.oid = a.attrelid join pg_catalog.pg_namespace n on n.oid = c.relnamespace where c.relkind in ('r', 'v', 'm', 'f', 'p') and a.attnum > 0 and not a.attisdropped and n.nspname not in ('pg_catalog', 'information_schema') and n.nspname not like 'pg\\_toast%' order by n.nspname, c.relname, a.attnum",
+        // A column's type as the descriptor labels it: the type's own name, bare in `pg_catalog` and else qualified and quoted where it must be (`public."Role"`), with the modifier `format_type` writes (`varchar(255)`, `numeric(10,2)`, `timestamptz(3)`, `geometry(Point,4326)`), but an interval's fields and a time's default precision, and `[]` for an array, which is a type whose input is `array_in`, as the engine reads one: `oidvector` and `int2vector` have elements, but are no arrays.
+        "postgres" => r#"select n.nspname as s, c.relname as t, a.attname as c, case when xn.nspname = 'pg_catalog' then x.typname else (case when xn.nspname ~ '^[a-z_][a-z0-9_]*$' then xn.nspname else '"' || replace(xn.nspname, '"', '""') || '"' end) || '.' || (case when x.typname ~ '^[a-z_][a-z0-9_]*$' then x.typname else '"' || replace(x.typname, '"', '""') || '"' end) end || case when m.modifier = '(6)' and x.typname in ('time', 'timetz', 'timestamp', 'timestamptz') then '' else m.modifier end || case when e.oid is null then '' else '[]' end as ty, case when a.attnotnull then '1' else '0' end as nn, coalesce(pg_catalog.array_position(pg_catalog.current_schemas(false), n.nspname)::pg_catalog.text, '') as sp from pg_catalog.pg_attribute a join pg_catalog.pg_class c on c.oid = a.attrelid join pg_catalog.pg_namespace n on n.oid = c.relnamespace join pg_catalog.pg_type ty on ty.oid = a.atttypid left join pg_catalog.pg_type e on ty.typinput = 'pg_catalog.array_in'::pg_catalog.regproc and e.oid = ty.typelem join pg_catalog.pg_type x on x.oid = coalesce(e.oid, ty.oid) join pg_catalog.pg_namespace xn on xn.oid = x.typnamespace cross join lateral (select case when a.atttypmod < 0 or x.typname = 'interval' then '' else coalesce(substring(pg_catalog.format_type(a.atttypid, a.atttypmod) from '\([^()]*\)'), '') end as modifier) m where c.relkind in ('r', 'v', 'm', 'f', 'p') and a.attnum > 0 and not a.attisdropped and n.nspname not in ('pg_catalog', 'information_schema') and n.nspname not like 'pg\_toast%' order by n.nspname, c.relname, a.attnum"#,
         "mysql" => "select cast(table_schema as char) as s, cast(table_name as char) as t, cast(column_name as char) as c, cast(column_type as char) as ty, if(is_nullable = 'NO', '1', '0') as nn, '0' as sp from information_schema.columns where table_schema = database() order by table_name, ordinal_position",
-        // A primary key holds NULL unless it is the rowid, which `integer primary key desc` isn't, or the table is WITHOUT ROWID.
-        _ => "select 'main' as s, m.name as t, p.name as c, p.type as ty, case when p.\"notnull\" or (p.pk > 0 and (select l.wr from pragma_table_list l where l.schema = 'main' and l.name = m.name)) or (p.pk = 1 and lower(p.type) = 'integer' and (select count(*) from pragma_table_xinfo(m.name) q where q.pk > 0) = 1 and replace(replace(replace(replace(lower(m.sql), ' ', ''), char(10), ''), char(13), ''), char(9), '') not like '%primarykeydesc%') then '1' else '0' end as nn, '0' as sp from sqlite_schema m join pragma_table_xinfo(m.name) p where m.type in ('table', 'view') and m.name not like 'sqlite\\_%' escape '\\' order by m.name, p.cid",
+        // A bare name reaches the login's default schema first, then `dbo`.
+        "sqlserver" => "select s.name as s, o.name as t, c.name as c, case when ty.is_user_defined = 1 then ty.name when ty.name in ('char', 'varchar', 'binary', 'varbinary') then ty.name + '(' + case when c.max_length = -1 then 'max' else convert(nvarchar(10), c.max_length) end + ')' when ty.name in ('nchar', 'nvarchar') then ty.name + '(' + case when c.max_length = -1 then 'max' else convert(nvarchar(10), c.max_length / 2) end + ')' when ty.name in ('decimal', 'numeric') then ty.name + '(' + convert(nvarchar(10), c.precision) + ', ' + convert(nvarchar(10), c.scale) + ')' when ty.name in ('datetime2', 'time', 'datetimeoffset') then ty.name + '(' + convert(nvarchar(10), c.scale) + ')' else ty.name end as ty, case when c.is_nullable = 0 then '1' else '0' end as nn, case when s.name = schema_name() then '1' when s.name = 'dbo' then '2' else '' end as sp from sys.columns c join sys.objects o on o.object_id = c.object_id join sys.schemas s on s.schema_id = o.schema_id join sys.types ty on ty.user_type_id = c.user_type_id where o.type in ('U', 'V') and o.is_ms_shipped = 0 order by s.name, o.name, c.column_id",
+        // A primary key holds NULL unless it is the rowid, or the table is WITHOUT ROWID. A lone INTEGER key is the rowid unless SQLite made it an index of its own, as it does `integer primary key desc`, however the declaration is spaced or commented.
+        // A column declared with no type holds any value, which the hover writes as `ANY`, as STRICT does.
+        _ => "select 'main' as s, m.name as t, p.name as c, case when p.type = '' then 'ANY' else p.type end as ty, case when p.\"notnull\" or (p.pk > 0 and (select l.wr from pragma_table_list l where l.schema = 'main' and l.name = m.name)) or (p.pk = 1 and lower(p.type) = 'integer' and (select count(*) from pragma_table_xinfo(m.name) q where q.pk > 0) = 1 and not exists (select 1 from pragma_index_list(m.name) i where i.origin = 'pk')) then '1' else '0' end as nn, '0' as sp from sqlite_schema m join pragma_table_xinfo(m.name) p where m.type in ('table', 'view') and m.name not like 'sqlite\\_%' escape '\\' order by m.name, p.cid",
     }
 }
 
@@ -1319,11 +1434,19 @@ fn range(text: &str, lines: &Lines, start: usize, end: usize) -> Value {
 }
 
 fn diagnostic(text: &str, lines: &Lines, start: usize, end: usize, message: &str, code: Option<&str>) -> Value {
+    let message = code.map_or(message, |code| without_code(message, code));
     let mut out = json!({ "range": range(text, lines, start, end), "severity": 1, "source": "reylo", "message": message });
     if let Some(code) = code {
         out["code"] = json!(code);
     }
     out
+}
+
+/// A database's message without the code it ends with, which an editor shows beside it from the diagnostic's `code`: Postgres's SQLSTATE (`(42703)`), and the name MySQL and ClickHouse give their error numbers (`(ER_BAD_FIELD_ERROR)`, `(UNKNOWN_IDENTIFIER)`). A command line, which has no place for the code, keeps it.
+fn without_code<'m>(message: &'m str, code: &str) -> &'m str {
+    let Some((head, last)) = message.strip_suffix(')').and_then(|m| m.rsplit_once(" (")) else { return message };
+    let named = last.len() > 2 && last.starts_with(|c: char| c.is_ascii_uppercase()) && last.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    if last == code || named { head.trim_end() } else { message }
 }
 
 /// The table a name reaches: in its schema, or the first on the search path.
@@ -1343,12 +1466,13 @@ fn qualified(table: &Table) -> String {
     }
 }
 
-fn type_label(c: &Column) -> String {
-    format!("{}{}", c.ty, if c.nullable { "?" } else { "" })
+/// A table column's name, then its declared type.
+fn column_line(c: &Column) -> String {
+    format!("{} {}{}", c.name, c.ty, if c.nullable { "?" } else { "" })
 }
 
 fn table_markdown(table: &Table) -> String {
-    let lines: Vec<String> = table.columns.iter().map(|c| format!("  {} {}", c.name, type_label(c))).collect();
+    let lines: Vec<String> = table.columns.iter().map(|c| format!("  {}", column_line(c))).collect();
     format!("```sql\n{} (\n{}\n)\n```", qualified(table), lines.join(",\n"))
 }
 
@@ -1381,7 +1505,7 @@ fn column_markdown(place: &Place, names: &Scopes, at: usize, source: &Source, wo
                 }
             }
             let table = find_table(place, source.schema.as_deref(), &source.key)?;
-            table.columns.iter().find(|c| c.key == word).map(|c| format!("```sql\n{}.{} {}\n```{result}", qualified(table), c.name, type_label(c)))
+            table.columns.iter().find(|c| c.key == word).map(|c| format!("```sql\n{}.{}\n```{result}", qualified(table), column_line(c)))
         }
     }
 }
@@ -1406,17 +1530,18 @@ fn source_markdown(place: &Place, names: &Scopes, at: usize, source: &Source) ->
 /// What hover says of the token at `at` of the statement `stmt`.
 fn describe(place: &Place, analysis: Option<&Analysis>, stmt: &[Tok<'_>], names: &Scopes, at: usize) -> Option<String> {
     let t = stmt[at];
-    let field = |name: &str, ty: String, nullable: bool| format!("{name}: {ty}{}", if nullable { "?" } else { "" });
+    let field = |name: &str, ty: &Type, nullable: bool| format!("{name}: {}", declared::slot(place.dialect, ty, nullable));
+    let output_field = |c: &reylo_engine_core::api::Column| format!("{}: {}", c.name, declared::column(place.dialect, c));
     if t.class == Class::Variable {
         let bare = t.text.trim_start_matches([':', '$', '@', '?']);
         let p = analysis?.params.iter().find(|p| p.name == bare)?;
-        return Some(format!("```sql\n{}\n```", field(t.text, p.ty.short(), p.nullable)));
+        return Some(format!("```sql\n{}\n```", field(t.text, &p.ty, p.nullable)));
     }
     if at == 0 && t.class == Class::Word {
         let a = analysis?;
         let mut lines = vec![format!("-- {} ({})", t.text.to_ascii_uppercase(), a.cardinality.as_str().replace('_', " "))];
-        lines.extend(a.params.iter().map(|p| format!("-- param {}", field(&p.name, p.ty.short(), p.nullable))));
-        lines.extend(a.columns.iter().map(|c| field(&c.name, c.ty.short(), c.nullable)));
+        lines.extend(a.params.iter().map(|p| format!("-- param {}", field(&p.name, &p.ty, p.nullable))));
+        lines.extend(a.columns.iter().map(output_field));
         return Some(format!("```sql\n{}\n```", lines.join("\n")));
     }
     if !t.is_name() || (t.class == Class::Word && t.is_any(RESERVED)) {
@@ -1430,7 +1555,7 @@ fn describe(place: &Place, analysis: Option<&Analysis>, stmt: &[Tok<'_>], names:
         let (from, to) = select_list(stmt)?;
         (items(stmt, from, to).len() == a.columns.len()).then(|| a.columns.get(k)).flatten()
     });
-    let result = output.map(|c| format!("\n\nIn this result: `{}`", field(&c.name, c.ty.short(), c.nullable))).unwrap_or_default();
+    let result = output.map(|c| format!("\n\nIn this result: `{}`", output_field(c))).unwrap_or_default();
     let qualifier = at.checked_sub(2).filter(|q| stmt[q + 1].is_punct(".") && stmt[*q].is_name()).map(|q| key(dialect, &stmt[q]));
     // A table reference, at its name or its alias.
     if let Some(s) = names.source_at(t.at()) {
@@ -1454,12 +1579,41 @@ fn describe(place: &Place, analysis: Option<&Analysis>, stmt: &[Tok<'_>], names:
             return Some(found.join("\n\n"));
         }
     }
-    output.map(|c| format!("```sql\n{}\n```", field(&c.name, c.ty.short(), c.nullable)))
+    output.map(|c| format!("```sql\n{}\n```", output_field(c)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_comment_is_read_as_its_dialect_reads_it() {
+        let inside = |d: Dialect, text: &str| in_comment(d, text, 0, text.len());
+        assert!(inside(Dialect::ClickHouse, "SELECT 1 // a"));
+        assert!(!inside(Dialect::Postgres, "select 1 // a"));
+        // MySQL's `--x` is two minus signs; a Postgres block comment nests.
+        assert!(!inside(Dialect::Mysql, "select 1 --x"));
+        assert!(inside(Dialect::Mysql, "select 1 -- x"));
+        assert!(inside(Dialect::Postgres, "select 1 /* a /* b */ c"));
+        assert!(!inside(Dialect::Sqlite, "select 1 /* a /* b */ c"));
+        // A Postgres line comment ends at a carriage return, elsewhere at the line feed.
+        assert!(!inside(Dialect::Postgres, "select 1 -- a\rx"));
+        assert!(inside(Dialect::Sqlite, "select 1 -- a\rx"));
+        assert!(inside(Dialect::SqlServer, "select 1 -- a"));
+    }
+
+    #[test]
+    fn reads_mysql_under_the_sql_mode_that_finds_the_least_wrong() {
+        assert!(Reading::of(Dialect::Mysql, "select \"a\" from \"t\"").errors.is_empty());
+        assert!(Reading::of(Dialect::Mysql, "select 'a\\', 'b'").errors.is_empty());
+        assert!(Reading::of(Dialect::Mysql, "SELECT COUNT (*) FROM t").errors.is_empty());
+        assert!(Reading::of(Dialect::Mysql, "SET SESSION sql_mode = '';\nSELECT \"a\" \"b\" \"c\";\nSET SESSION sql_mode = 'ANSI_QUOTES';\nSELECT \"i\" FROM (SELECT 1 AS i) AS \"t\";").errors.is_empty());
+        for text in ["select \"a\" from \"t\";\nselect from where", "select 'a\\';\nselect from where;"] {
+            let errors = Reading::of(Dialect::Mysql, text).errors;
+            assert_eq!(errors.len(), 1, "{text}: {errors:?}");
+            assert!(errors[0].0 as usize >= text.find("select from").unwrap(), "{text}: {errors:?}");
+        }
+    }
 
     #[test]
     fn reads_a_framed_message_past_other_headers() {
@@ -1487,8 +1641,18 @@ mod tests {
     }
 
     #[test]
+    fn a_diagnostic_leaves_its_code_to_the_code_field() {
+        assert_eq!(without_code("column u.nmae does not exist (42703)", "42703"), "column u.nmae does not exist");
+        assert_eq!(without_code("Unknown column 'nmae' in 'field list' (ER_BAD_FIELD_ERROR)", "1054"), "Unknown column 'nmae' in 'field list'");
+        assert_eq!(without_code("Unknown expression identifier `nmae` in scope SELECT nmae FROM users. (UNKNOWN_IDENTIFIER)", "47"), "Unknown expression identifier `nmae` in scope SELECT nmae FROM users.");
+        // Parentheses that name no code stay.
+        assert_eq!(without_code("syntax error at or near \")\" (at the end)", "42601"), "syntax error at or near \")\" (at the end)");
+        assert_eq!(without_code("function f(integer) does not exist (x)", "42883"), "function f(integer) does not exist (x)");
+    }
+
+    #[test]
     fn quotes_a_name_only_where_the_dialect_needs_it() {
-        for (dialect, name, written) in [(Dialect::Postgres, "users", "users"), (Dialect::Postgres, "camelCase", "\"camelCase\""), (Dialect::Postgres, "two words", "\"two words\""), (Dialect::Postgres, "order", "\"order\""), (Dialect::Postgres, "user", "\"user\""), (Dialect::Postgres, "table", "\"table\""), (Dialect::Sqlite, "index", "\"index\""), (Dialect::Sqlite, "name", "name"), (Dialect::Mysql, "camelCase", "camelCase"), (Dialect::Mysql, "two words", "`two words`"), (Dialect::SqlServer, "a]b", "[a]]b]")] {
+        for (dialect, name, written) in [(Dialect::Postgres, "users", "users"), (Dialect::Postgres, "camelCase", "\"camelCase\""), (Dialect::Postgres, "two words", "\"two words\""), (Dialect::Postgres, "order", "\"order\""), (Dialect::Postgres, "user", "\"user\""), (Dialect::Postgres, "table", "\"table\""), (Dialect::Sqlite, "index", "\"index\""), (Dialect::Sqlite, "name", "name"), (Dialect::Mysql, "camelCase", "camelCase"), (Dialect::Mysql, "two words", "`two words`"), (Dialect::Mysql, "a`b\\c", "`a``b\\c`"), (Dialect::ClickHouse, "two words", "`two words`"), (Dialect::ClickHouse, "a`b\\c", "`a\\`b\\\\c`"), (Dialect::SqlServer, "a]b", "[a]]b]")] {
             assert_eq!(quoted(&Place::new(dialect), name), written);
         }
     }

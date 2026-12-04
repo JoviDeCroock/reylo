@@ -1,4 +1,4 @@
-import { CopyAgentPrompt } from 'docs-kit/components';
+import { CopyAgentPrompt } from 'darjeeling/components';
 import { useEffect, useRef, type ReactNode } from 'react';
 import { wordmark } from '@/components/wordmark';
 import { StarPill } from '@/components/star-pill';

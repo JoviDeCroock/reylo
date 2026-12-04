@@ -38,6 +38,14 @@ const SPINNING: &str = "Checking on a shadow database";
 /// A step that failed: its label and why.
 pub(crate) type Failed = (String, String);
 
+/// What [`Shadows::before`] did for a step that makes pg_cron.
+pub(crate) enum PgCron {
+    Unneeded,
+    Named,
+    /// Why the shadow couldn't take pg_cron's name.
+    Refused(String),
+}
+
 struct Lane {
     steps: Vec<Step>,
     /// The cache's key of each prefix: `keys[i]` is that of the first `i` steps.
@@ -59,6 +67,8 @@ struct Lane {
 
 pub(crate) struct Shadows<'s> {
     pub(crate) server: &'s mut Server,
+    /// The target's URL.
+    url: String,
     cache: Option<Cache>,
     lanes: Vec<Lane>,
 }
@@ -68,7 +78,7 @@ impl<'s> Shadows<'s> {
     /// step the run may replay.
     pub(crate) async fn new(server: &'s mut Server, url: &str, root: &Path, cache: &Path, texts: &[&str]) -> Shadows<'s> {
         let cache = Cache::open(server, url, root, cache, texts).await;
-        Shadows { server, cache, lanes: vec![] }
+        Shadows { server, url: url.to_string(), cache, lanes: vec![] }
     }
 
     pub(crate) fn lane(&mut self) -> usize {
@@ -128,7 +138,7 @@ impl<'s> Shadows<'s> {
             }
         }
         let lane = &mut self.lanes[l];
-        let Some(shadow) = lane.shadow.as_mut() else { return Err(Error("a lane with no shadow".into())) };
+        let Some(shadow) = lane.shadow.as_mut() else { return Err(Error::new("a lane with no shadow".into())) };
         let lines = catalog(&mut shadow.db).await?;
         if keep {
             if let Some(cache) = &self.cache {
@@ -149,6 +159,12 @@ impl<'s> Shadows<'s> {
     /// The lane's database, once `open`.
     pub(crate) fn db(&mut self, l: usize) -> &mut Db {
         &mut self.lanes[l].shadow.as_mut().expect("an open lane").db
+    }
+
+    /// A URL another process opens the lane's database at, once `open`; on SQLite a copy at `file`.
+    pub(crate) async fn url(&mut self, l: usize, file: &Path) -> Result<String, Error> {
+        let shadow = self.lanes[l].shadow.as_mut().expect("an open lane");
+        self.server.url_of(shadow, file).await
     }
 
     /// The command writes to the lane's database itself: it is no longer the replay of its steps.
@@ -181,6 +197,7 @@ impl<'s> Shadows<'s> {
             if k > 0 && d == Dialect::Sqlite && !self.lanes[l].steps[k - 1].schema {
                 shadow.db.exec("pragma foreign_keys = on").await?;
             }
+            crate::past::made(&shadow.name, self.server, &self.url);
             let lane = &mut self.lanes[l];
             lane.shadow = Some(shadow);
             lane.at = k;
@@ -190,21 +207,33 @@ impl<'s> Shadows<'s> {
             }
         }
         while self.lanes[l].at < n {
-            let lane = &mut self.lanes[l];
-            let i = lane.at;
-            let step = lane.steps[i].clone();
+            let i = self.lanes[l].at;
+            let step = self.lanes[l].steps[i].clone();
             spinning.say(format!("Replaying {} on a shadow database", step.label));
+            let pg_cron = self.before(l, &step.sql).await?;
+            let lane = &mut self.lanes[l];
             let db = &mut lane.shadow.as_mut().expect("a shadow").db;
-            let result = if step.schema { db.script(&step.sql).await } else { run(db, &Migration { name: step.label.clone(), time: String::new(), path: PathBuf::new(), sql: step.sql.clone() }, false).await };
+            // What runs is read as the grammar reads it, or not run.
+            let checked = match crate::held::written(&step.sql, d) {
+                Ok(()) => crate::held::readable(db).await,
+                Err(e) => Err(e),
+            };
+            let result = match checked {
+                Err(e) => Err(e),
+                Ok(()) if step.schema => db.script(&step.sql).await,
+                Ok(()) => run(db, &Migration { name: step.label.clone(), time: String::new(), path: PathBuf::new(), sql: step.sql.clone() }).await,
+            };
             count(|s| s.replayed += 1);
             lane.at = i + 1;
+            let result = self.after(l, pg_cron, result).await?;
+            let lane = &mut self.lanes[l];
             if let Err(e) = result {
                 // The rest was never run: the lane goes on from the failure, as a shadow does.
                 lane.caching = false;
                 lane.steps.truncate(i + 1);
                 lane.keys.truncate((i + 2).min(lane.keys.len()));
                 lane.marks.retain(|&m| m <= i + 1);
-                return Ok(Err((step.label, e.0)));
+                return Ok(Err((step.label, e.message)));
             }
             let at = lane.at;
             if lane.marks.contains(&at) && lane.caching && at > lane.from {
@@ -212,6 +241,53 @@ impl<'s> Shadows<'s> {
             }
         }
         Ok(Ok(()))
+    }
+
+    /// Readies lane `l`'s shadow to run `sql`. Where it makes pg_cron, which makes itself only in the
+    /// database `cron.database_name` names, the shadow goes by the one other name pg_cron takes until
+    /// [`Shadows::after`] names it back, whether or not it has pg_cron already: what runs may drop it
+    /// first, in ways no reading of the text can follow (a procedure it calls).
+    pub(crate) async fn before(&mut self, l: usize, sql: &str) -> Result<PgCron, Error> {
+        if self.server.dialect() != Dialect::Postgres || !sql.to_ascii_lowercase().contains("pg_cron") || !crate::commands::extensions_in(sql).iter().any(|e| e == "pg_cron") {
+            return Ok(PgCron::Unneeded);
+        }
+        let Some(shadow) = self.lanes[l].shadow.take() else { return Ok(PgCron::Unneeded) };
+        let (shadow, named) = self.server.name_for_pg_cron(shadow).await?;
+        self.lanes[l].shadow = Some(shadow);
+        Ok(match named {
+            Ok(true) => PgCron::Named,
+            Ok(false) => PgCron::Unneeded,
+            Err(why) => PgCron::Refused(why),
+        })
+    }
+
+    /// The lane's shadow under its own name again after [`Shadows::before`], with `result`, what ran
+    /// on it, and on a failure where pg_cron's name couldn't be taken, why.
+    pub(crate) async fn after(&mut self, l: usize, pg_cron: PgCron, result: Result<(), Error>) -> Result<Result<(), Error>, Error> {
+        match pg_cron {
+            PgCron::Unneeded => Ok(result),
+            PgCron::Named => {
+                let shadow = self.lanes[l].shadow.take().expect("a shadow");
+                self.lanes[l].shadow = Some(self.server.unname_for_pg_cron(shadow).await?);
+                Ok(result)
+            }
+            PgCron::Refused(why) => Ok(result.map_err(|e| if !e.message.contains("cron") { e } else { Error::new(format!("{}\npg_cron can only be created in the database cron.database_name names, or one named {}, and the shadow database couldn't take that name: {why}", e.message, crate::db::PG_CRON_NAME)) })),
+        }
+    }
+
+    /// Runs the migration `m` on lane `l`'s database, for a command that writes to it.
+    pub(crate) async fn run(&mut self, l: usize, m: &Migration) -> Result<(), Error> {
+        let pg_cron = self.before(l, &m.sql).await?;
+        let d = self.server.dialect();
+        let db = self.db(l);
+        let result = match crate::held::written(&m.sql, d) {
+            Ok(()) => match crate::held::readable(db).await {
+                Ok(()) => run(db, m).await,
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        };
+        self.after(l, pg_cron, result).await?
     }
 
     /// At a mark: the database is copied into the cache, where none holds its prefix, before the

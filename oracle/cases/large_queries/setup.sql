@@ -1,9 +1,9 @@
 -- Statements of a hundred lines over a small shop: WITH queries over WITH queries, scalar
 -- subqueries building JSON beside a window function, a table read again in a subquery beside an
--- outer join. Each is typed as precisely as the same constructs in a short statement, every probe
--- it needs being within the analysis's budget, and a probe that reads a WITH query carrying the
--- statement's WITH clause, placeholders and all. A chain of WITH queries past the budget
--- (`budget_spent.sql`) is left nullable where its probes stop, never typed wrong.
+-- outer join, a chain of fourteen WITH queries, and a UNION ALL of sixteen WITH queries' rows. Each
+-- is typed as precisely as the same constructs in a short statement, since the probes an analysis
+-- may make grow with the queries a statement writes, and a probe that reads a WITH query carries
+-- the statement's WITH clause, placeholders and all.
 create type user_role as enum ('admin', 'member');
 create type org_plan as enum ('free', 'pro', 'enterprise');
 create type order_status as enum ('pending', 'paid', 'shipped', 'refunded', 'cancelled');

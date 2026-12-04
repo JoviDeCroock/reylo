@@ -40,6 +40,9 @@ pub use walk::{Context, NodeRef};
 /// How deep a tree [`parse`] reads, in messages.
 const PARSE_DEPTH: u32 = 10_000;
 
+/// Why a tree past the bound has none.
+pub(crate) const TOO_DEEP: &str = "parse tree is nested too deeply to read";
+
 /// Why a statement has no tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
@@ -47,6 +50,8 @@ pub enum Error {
     Parse(String),
     /// The scanner refused it.
     Scan(String),
+    /// It nests deeper than the bound the caller read it to.
+    TooDeep,
 }
 
 impl std::fmt::Display for Error {
@@ -54,6 +59,7 @@ impl std::fmt::Display for Error {
         match self {
             Error::Parse(m) => write!(f, "Invalid statement: {m}"),
             Error::Scan(m) => write!(f, "Error scanning: {m}"),
+            Error::TooDeep => write!(f, "Invalid statement: {TOO_DEEP}"),
         }
     }
 }
@@ -107,10 +113,17 @@ pub fn on_deep_stack<T>(f: impl FnOnce() -> T) -> T {
 
 /// The tree of `sql`, nested at most `max_depth` messages deep.
 pub fn parse_at_most(sql: &str, max_depth: u32) -> Result<pb::ParseResult> {
-    match parse_statements(sql, max_depth) {
+    parse_at_most_with(sql, max_depth, |_| ())
+}
+
+/// [`parse_at_most`], with `rewrite` run over the grammar's values ([`parse_values`]) before they
+/// become [`pb`]'s structs: a reader of the tree that takes a construct for the one Postgres's
+/// analysis turns it into changes the values in place, through the fields' setters.
+pub fn parse_at_most_with(sql: &str, max_depth: u32, rewrite: impl FnOnce(&nodes::V)) -> Result<pb::ParseResult> {
+    match parse_statements_with(sql, max_depth, rewrite) {
         Ok(stmts) => Ok(pb::ParseResult { version: generated::PG_VERSION_NUM, stmts }),
         Err(ParseError::Syntax(message)) => Err(Error::Parse(message)),
-        Err(ParseError::TooDeep) => Err(Error::Parse("parse tree is nested too deeply to read".to_string())),
+        Err(ParseError::TooDeep) => Err(Error::TooDeep),
     }
 }
 
@@ -154,6 +167,94 @@ pub fn scan_tokens(sql: &str) -> Result<pb::ScanResult> {
     Ok(pb::ScanResult { version: generated::PG_VERSION_NUM, tokens })
 }
 
+/// How Postgres's grammar reads a colon before a name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Colon {
+    /// A parameter's: the colon and the name are one placeholder.
+    Placeholder,
+    /// A separator's, a JSON key's or a slice's: the name after it is a column's.
+    Separator,
+}
+
+/// How the grammar reads the colon at the end of `before`, a statement's text up to it with its
+/// placeholders written as Postgres's own (`$1`), with `name` after the colon and `after` after
+/// that ([`Reader::colon`]).
+pub fn colon(before: &str, name: &str, after: &str) -> Option<Colon> {
+    let mut reader = Reader::new();
+    reader.read(before);
+    reader.colon(name, after)
+}
+
+/// The grammar's parser over a statement read a piece at a time, each piece ending where a token
+/// does, so that each colon is read from where the last one left off.
+pub struct Reader {
+    /// `None` once the grammar refuses what was read.
+    states: Option<Vec<i32>>,
+}
+
+impl Default for Reader {
+    fn default() -> Self {
+        Reader::new()
+    }
+}
+
+impl Reader {
+    pub fn new() -> Reader {
+        Reader { states: Some(vec![0]) }
+    }
+
+    /// Reads `text`, the statement's next piece.
+    pub fn read(&mut self, text: &str) {
+        let Some(states) = &mut self.states else { return };
+        let Ok((lexemes, _)) = scan::lexemes(text) else {
+            self.states = None;
+            return;
+        };
+        if !lexemes.iter().all(|l| tables().read_on(states, l.sym)) {
+            self.states = None;
+        }
+    }
+
+    /// How the grammar reads a colon right after what was read, with `name` after it and `after`
+    /// after that: as the reading that takes it further into `after`, up to its next colon.
+    /// `None` where the grammar refused what was read, or both readings go as far.
+    pub fn colon(&self, name: &str, after: &str) -> Option<Colon> {
+        let states = self.states.as_ref()?;
+        let tables = tables();
+        let separator = generated::CHAR_TOKENS[b':' as usize];
+        let name: Vec<u16> = scan::lexemes(name).ok()?.0.iter().map(|l| l.sym).collect();
+        // `after` may be cut short inside a token: read what the scanner read before it stopped.
+        let after = match scan::lexemes(after) {
+            Ok((lexemes, _)) => lexemes,
+            Err(e) => e.read.0,
+        };
+        // A later placeholder is a colon too, which this reading can't yet say: read up to it.
+        let after: Vec<u16> = after.iter().map(|l| l.sym).take_while(|&s| s != separator).collect();
+        // The parameter is read as `CAST($1 AS t)`, which stands wherever a parameter does in
+        // Postgres's own grammar. A bare `$1` would also be read as a typed literal's text after a
+        // name (`interval $1`, `k $1`), which libpg_query's patches to the grammar take, for the
+        // normalized statements pg_query reads, and Postgres refuses.
+        let paren = |c: u8| generated::CHAR_TOKENS[c as usize];
+        let parameter = [generated::tok::CAST, paren(b'('), generated::tok::PARAM, generated::tok::AS, generated::tok::IDENT, paren(b')')];
+        let as_placeholder: Vec<u16> = parameter.iter().copied().chain(after.iter().copied()).collect();
+        let as_separator: Vec<u16> = std::iter::once(separator).chain(name.iter().copied()).chain(after.iter().copied()).collect();
+        // A reading counts only once the grammar has read its own tokens, the parameter's or the
+        // colon and the name; then the one that reads further into `after` wins.
+        let placeholder = tables.reads_from(states, &as_placeholder) as isize - parameter.len() as isize;
+        let separator = tables.reads_from(states, &as_separator) as isize - 1 - name.len() as isize;
+        match (placeholder >= 0, separator >= 0) {
+            (false, false) => None,
+            (true, false) => Some(Colon::Placeholder),
+            (false, true) => Some(Colon::Separator),
+            (true, true) => match placeholder.cmp(&separator) {
+                std::cmp::Ordering::Greater => Some(Colon::Placeholder),
+                std::cmp::Ordering::Less => Some(Colon::Separator),
+                std::cmp::Ordering::Equal => None,
+            },
+        }
+    }
+}
+
 /// The name of a token or grammar rule.
 /// Postgres's keywords, in lower case.
 pub fn keywords() -> impl Iterator<Item = &'static str> {
@@ -179,7 +280,7 @@ pub fn parse_tree(text: &str) -> Tree<'_> {
             let end = text.len() as u32;
             lexemes.push(Lexeme { sym: lalr::SCAN_STOP, lead, start, end: end.max(start) });
             let tail = lexemes.last().map_or(0, |l| l.end);
-            (lexemes, tail, Some(SyntaxError { message: e.message, start, end }))
+            (lexemes, tail, Some(SyntaxError { message: e.message, start, end, expected: Vec::new() }))
         }
     };
     let mut parsed = lalr::parse(tables(), text, &lexemes, tail, tok_semicolon(), statement_list(), &mut NoActions);
@@ -218,7 +319,7 @@ fn refusal(text: &str) -> Option<SyntaxError> {
     // The tree's own parse has reported the stack's limit, at its token.
     let message = parsed.refused.filter(|m| !m.starts_with(lalr::EXHAUSTED))?;
     let (start, end) = parsed.refused_at.unwrap_or((0, text.len() as u32));
-    Some(SyntaxError { message, start, end })
+    Some(SyntaxError { message, start, end, expected: Vec::new() })
 }
 
 fn tok_semicolon() -> u16 {
@@ -331,6 +432,10 @@ impl Actions for TreeActions<'_> {
     fn exhausted(&mut self, last_read: Option<usize>) -> String {
         self.at_token("memory exhausted", last_read)
     }
+
+    fn recovers(&self) -> bool {
+        false
+    }
 }
 
 impl TreeActions<'_> {
@@ -354,16 +459,50 @@ pub enum ParseError {
 
 /// The statements of `text`, as the structures Postgres's parser builds, nested at most `max_depth` messages deep.
 pub fn parse_statements(text: &str, max_depth: u32) -> core::result::Result<Vec<pb::RawStmt>, ParseError> {
+    parse_statements_with(text, max_depth, |_| ())
+}
+
+/// [`parse_statements`], with `rewrite` run over the grammar's values first ([`parse_at_most_with`]).
+pub fn parse_statements_with(text: &str, max_depth: u32, rewrite: impl FnOnce(&nodes::V)) -> core::result::Result<Vec<pb::RawStmt>, ParseError> {
     let list = parse_values(text)?;
+    rewrite(&list);
     convert::statements(&list, max_depth).map_err(|_| ParseError::TooDeep)
 }
 
 /// [`parse_statements`]' list of `RawStmt` nodes, before they become [`pb`]'s structs.
 pub fn parse_values(text: &str) -> core::result::Result<nodes::V, ParseError> {
-    let (read, tail, stop) = match scan::read(text) {
+    parse_values_in(text, None)
+}
+
+/// `raw_parser` in one of its modes (`RawParseMode`): 0 reads statements, 1 a type's name, 2 a
+/// PL/pgSQL expression, and 3 to 5 the target and value of a PL/pgSQL assignment to one, two or
+/// three names. The list the grammar builds, or Postgres's words for refusing the text.
+pub fn parse_in_mode(text: &str, mode: i32) -> core::result::Result<nodes::V, String> {
+    use generated::tok;
+    let token = match mode {
+        1 => Some(tok::MODE_TYPE_NAME),
+        2 => Some(tok::MODE_PLPGSQL_EXPR),
+        3 => Some(tok::MODE_PLPGSQL_ASSIGN1),
+        4 => Some(tok::MODE_PLPGSQL_ASSIGN2),
+        5 => Some(tok::MODE_PLPGSQL_ASSIGN3),
+        _ => None,
+    };
+    parse_values_in(text, token).map_err(|e| match e {
+        ParseError::Syntax(m) => m,
+        ParseError::TooDeep => TOO_DEEP.to_string(),
+    })
+}
+
+/// [`parse_values`], the grammar handed `mode` first where there is one, as `raw_parser` hands it
+/// a mode's token.
+fn parse_values_in(text: &str, mode: Option<u16>) -> core::result::Result<nodes::V, ParseError> {
+    let (mut read, tail, stop) = match scan::read(text) {
         Ok((read, tail)) => (read, tail, None),
         Err((read, lead, stop)) => (read, lead, Some(stop)),
     };
+    if let Some(mode) = mode {
+        read.insert(0, scan::Read { lexeme: (mode, 0, 0, 0), value: scan::Value::None });
+    }
     let mut lexemes: Vec<Lexeme> = read.iter().map(|r| Lexeme { sym: r.lexeme.0, lead: r.lexeme.1, start: r.lexeme.2, end: r.lexeme.3 }).collect();
     if stop.is_some() {
         lexemes.push(Lexeme { sym: lalr::SCAN_STOP, lead: tail, start: tail, end: tail });
@@ -385,4 +524,28 @@ pub fn parse_values(text: &str) -> core::result::Result<nodes::V, ParseError> {
     let list = helpers::parsetree();
     helpers::reset_extra();
     Ok(list)
+}
+
+
+#[cfg(test)]
+mod colon_tests {
+    use super::{colon, Colon};
+
+    #[test]
+    fn the_grammar_reads_a_colon_before_a_name() {
+        // A column's name, a string or a call before it: the colon separates a JSON key from its value.
+        assert_eq!(colon("select json_object(k ", "v", ") from t"), Some(Colon::Separator));
+        assert_eq!(colon("select json_object(lower(k)", "v", ") from t"), Some(Colon::Separator));
+        assert_eq!(colon("select x[lo ", "hi", "] from t"), Some(Colon::Separator));
+        // A keyword before it: a parameter, though a name may otherwise take `$1` as a typed literal's text.
+        assert_eq!(colon("select ", "v", " from t"), Some(Colon::Placeholder));
+        assert_eq!(colon("select json_object('k' value ", "v", ") from t"), Some(Colon::Placeholder));
+        assert_eq!(colon("select x from t order by ", "v", ""), Some(Colon::Placeholder));
+        // A subscript's `[` takes both a slice's colon and a parameter.
+        assert_eq!(colon("select tags[", "n", "] from t"), None);
+        // Text the grammar refuses says nothing, and nor does a colon neither reading gets past.
+        assert_eq!(colon("select ) json_object(k ", "v", ")"), None);
+        assert_eq!(colon("set statement_timeout = ", "ms", ""), None);
+        assert_eq!(colon("select k ", "v", " from t"), None);
+    }
 }

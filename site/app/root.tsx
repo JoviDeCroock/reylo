@@ -1,14 +1,14 @@
 import './global.css';
-import { DocsDocument } from 'docs-kit/document';
+import { DocsErrorBoundary } from 'darjeeling/components';
+import { DocsDocument } from 'darjeeling/document';
 import type { ReactNode } from 'react';
-import { isRouteErrorResponse, Outlet } from 'react-router';
-import type { Route } from './+types/root';
+import { Analytics } from '@vercel/analytics/react';
+import type { Route } from 'darjeeling/route';
 import caveatLatin from '../assets/fonts/caveat-latin.woff2?url';
 import plexLatin from '../assets/fonts/ibm-plex-sans-latin.woff2?url';
 import geistMonoLatin from '../assets/fonts/geist-mono-latin.woff2?url';
 import orbitron from '../assets/fonts/orbitron.woff2?url';
 import fontsCss from './fonts.css?url';
-import { NotFound } from '@/components/not-found';
 import { DIALECTS } from '@/lib/dialects';
 import { LANGUAGES } from '@/lib/languages';
 
@@ -19,11 +19,11 @@ import { LANGUAGES } from '@/lib/languages';
 // 2026-10-20), IBM Plex Sans's size-adjusted fallback, and the system's monospace behind Geist Mono. Their
 // Latin files are preloaded, so they make the first paint on any ordinary connection; a first view
 // whose fonts take longer keeps the fallbacks, and the next view has them cached. The faces are a
-// stylesheet of their own, linked here rather than imported by global.css: under `vite dev`, React
-// Router serves the imported CSS as a stylesheet that it removes once the page hydrates, when Vite
-// injects its own copy, and the faces declared again then missed `optional`'s window, so the page
-// went to Arial and Menlo for the rest of the visit (docs-kit's README). A linked
-// stylesheet stays put.
+// stylesheet of their own, linked here rather than imported by global.css: under `vite dev`,
+// Darjeeling writes the imported CSS into the page for the first paint and takes it out once the page
+// hydrates, when Vite injects its own copy, and the faces declared again then missed `optional`'s
+// window, so the page went to Arial and Menlo for the rest of the visit (Darjeeling's handbook). A
+// linked stylesheet stays put.
 export const links: Route.LinksFunction = () => [
   { rel: 'stylesheet', href: fontsCss },
   ...[plexLatin, geistMonoLatin, caveatLatin, orbitron].map((href) => ({ rel: 'preload', href, as: 'font', type: 'font/woff2', crossOrigin: 'anonymous' as const })),
@@ -67,15 +67,19 @@ const themeIcons = `try {
 // itself by its own media query.
 const staticIcons = '<link rel="icon" href="/favicon.ico" sizes="48x48"><link rel="icon" href="/icon.svg" type="image/svg+xml" sizes="any">';
 
-// docs-kit's document: Fumadocs' provider, and the head scripts that show a saved tab choice from
-// the first paint and keep a pressed tab under the pointer. Every dialect choice on the page is one
-// tab group, `dialect` (components/dialect-tabs.tsx); a saved choice written in another case, such
-// as the `postgres` an earlier version of the page saved, is put in today's spelling before the tabs
-// read it, and any other value is dropped, since Fumadocs' tabs would otherwise select nothing.
-export function Layout({ children }: { children: ReactNode }) {
+// Darjeeling's document, around every page: its provider (the theme), and the head scripts that show
+// a saved tab choice from the first paint and keep a pressed tab under the pointer. Every dialect
+// choice on the page is one tab group, `dialect` (components/dialect-tabs.tsx); a saved choice
+// written in another case, such as the `postgres` an earlier version of the page saved, is put in
+// today's spelling before the tabs read it, and any other value is dropped, since the tabs would
+// otherwise select nothing. Inside it, every page, and Vercel Web Analytics' page views: cookieless,
+// and loaded from reylo.dev's own `/_vercel/insights`.
+export default function Root({ children }: { children: ReactNode }) {
   return (
     <DocsDocument
       tabs={{ dialect: DIALECTS, language: LANGUAGES }}
+      // Dark unless the reader picks light with the switch: the browser's own preference isn't followed.
+      theme={{ defaultTheme: 'dark', enableSystem: false }}
       head={
         <>
           <script dangerouslySetInnerHTML={{ __html: themeIcons }} />
@@ -84,17 +88,13 @@ export function Layout({ children }: { children: ReactNode }) {
       }
     >
       {children}
+      <Analytics />
     </DocsDocument>
   );
-}
-
-export default function App() {
-  return <Outlet />;
 }
 
 // What a failed navigation shows: the missing-address page for a 404 (a link to a page the site
 // does not have), and the status for anything else, with the error itself in `vite dev`.
 export function ErrorBoundary({ error }: Route.ErrorBoundaryProps) {
-  if (isRouteErrorResponse(error)) return <NotFound status={error.status} text={error.status === 404 ? undefined : error.statusText || 'This page could not be shown.'} />;
-  return <NotFound status={500} text={import.meta.env.DEV ? String(error) : 'This page could not be shown.'} />;
+  return <DocsErrorBoundary error={error} />;
 }

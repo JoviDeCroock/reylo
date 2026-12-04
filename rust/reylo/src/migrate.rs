@@ -19,6 +19,7 @@ use crate::sqlx;
 use reylo_migrate::db::{Answer, Db, Row, Session};
 use reylo_migrate::{Dialect, Embedded, Options};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 /// The project's migrations, its lock and its `schema.sql`, as `reylo::migrate!()` compiled them
@@ -29,12 +30,14 @@ pub struct Migrator {
     files: &'static [(&'static str, &'static str)],
     lock: Option<&'static str>,
     schema: Option<&'static str>,
+    /// The project file's `migrate.exclude` as the build read it, JSON.
+    exclude: &'static str,
 }
 
 impl Migrator {
     #[doc(hidden)]
-    pub const fn __new(home: &'static str, files: &'static [(&'static str, &'static str)], lock: Option<&'static str>, schema: Option<&'static str>) -> Migrator {
-        Migrator { home, files, lock, schema }
+    pub const fn __new(home: &'static str, files: &'static [(&'static str, &'static str)], lock: Option<&'static str>, schema: Option<&'static str>, exclude: &'static str) -> Migrator {
+        Migrator { home, files, lock, schema, exclude }
     }
 
     /// Runs `reylo migrate deploy` on the pool's database: each locked migration it hasn't run, in
@@ -42,8 +45,10 @@ impl Migrator {
     /// names of those it ran, none where it had run them all.
     ///
     /// It refuses, running nothing, where the command would: a migration the lock doesn't list
-    /// (a draft), one edited or deleted since the database ran it, a lock git left conflicted, and a
-    /// database whose schema was changed by hand since the last deploy. A migration that fails rolls
+    /// (a draft), one edited since the database ran it or deleted before one the build has, a lock
+    /// a merge left conflicted, and a database whose schema was changed by hand since the last
+    /// deploy. A database that ran migrations after all of the build's, as after a rollback, runs
+    /// nothing, with a warning on stderr. A migration that fails rolls
     /// back with its row, and those before it stay applied ([`Error::applied`]). The error says why,
     /// as the command prints it, and [`problems`](Error::problems) lists each refusal with its fix.
     ///
@@ -55,8 +60,17 @@ impl Migrator {
         let with = |state: &str| -> Vec<String> { listed.iter().filter(|m| m["state"] == state).filter_map(|m| m["name"].as_str().map(String::from)).collect() };
         let applied = with("applied");
         if run.code != 0 {
-            let failed = !with("failed").is_empty();
-            return Err(Error::stopped(if failed { "reylo migrate deploy failed" } else { "reylo migrate deploy refused" }, &run, applied));
+            // A migration that failed leads, with its error, then the log of what ran before it.
+            let lead = match listed.iter().find(|m| m["state"] == "failed") {
+                Some(m) => format!("reylo migrate deploy failed: {}: {}", m["name"].as_str().unwrap_or_default(), m["error"].as_str().unwrap_or("failed")),
+                None => "reylo migrate deploy refused:".to_string(),
+            };
+            return Err(Error::stopped(&lead, &run, applied));
+        }
+        // A database ahead of the build, as after a rollback, as `migrate` in JavaScript warns of it.
+        let ahead: Vec<&str> = run.result.as_ref().and_then(|r| r["ahead"].as_array()).map(|a| a.iter().filter_map(|n| n.as_str()).collect()).unwrap_or_default();
+        if !ahead.is_empty() {
+            eprintln!("reylo: this database ran {} this code doesn't have, so nothing runs: {}", if ahead.len() == 1 { "a migration".to_string() } else { format!("{} migrations", ahead.len()) }, ahead.join(", "));
         }
         Ok(applied)
     }
@@ -77,6 +91,7 @@ impl Migrator {
                     Some("pending") => State::Pending,
                     Some("edited") => State::Edited,
                     Some("missing") => State::Missing,
+                    Some("running") => State::Running,
                     _ => State::CutOff,
                 },
                 applied_at: m["applied_at"].as_str().map(String::from),
@@ -92,6 +107,7 @@ impl Migrator {
             shadow_url: None,
             dir: home.join("migrations"),
             schema: home.join("schema.sql"),
+            declared: None,
             lock: home.join(reylo_migrate::lock::LOCK),
             cache: home.join(".cache"),
             // A relative SQLite path is the process's, as sqlx opens it.
@@ -100,7 +116,11 @@ impl Migrator {
                 files: self.files.iter().map(|(name, text)| (name.to_string(), text.to_string())).collect(),
                 lock: self.lock.map(String::from),
                 schema: self.schema.map(String::from),
+                // The macro refuses the lock's name before 0.8.0 as it compiles.
+                old_lock: false,
             })),
+            exclude: serde_json::from_str(self.exclude).unwrap_or_default(),
+            strict_checks: true,
         };
         // A run holds a session, which a transaction pooler shares out: its lock would stay on
         // whichever session the pooler gave it, and stop the next run.
@@ -111,15 +131,22 @@ impl Migrator {
         if command == Command::Deploy && DB::DIALECT != Dialect::Sqlite {
             conn.close_on_drop();
         }
-        let mut db = Db::Host(DB::session(conn));
-        let kept = keep(&mut db).await.map_err(Error::of)?;
+        // A MySQL run changes its session's settings (`keep`, and the quoting the catalog reads views
+        // with), so its connection goes back to the pool only once they are restored: a run cut
+        // short, or one whose restore failed, closes it. A SQLite connection is never closed so, since
+        // closing a pool's last one would drop an in-memory database.
+        let mysql = DB::DIALECT == Dialect::Mysql;
+        let restored = Arc::new(AtomicBool::new(!mysql));
+        let mut db = Db::Host(DB::session(conn, restored.clone()));
+        let kept = reylo_migrate::db::keep_session(&mut db).await.map_err(Error::of)?;
         let run = match command {
             Command::Deploy => reylo_migrate::deploy_on_host(&mut db, &options).await,
             Command::Status => reylo_migrate::status_on_host(&mut db, &options).await,
         };
-        let restored = restore(&mut db, kept).await;
+        let back = reylo_migrate::db::restore_session(&mut db, kept).await;
+        restored.store(back.is_ok() || !mysql, Ordering::Relaxed);
         let run = run.map_err(Error::of)?;
-        restored.map_err(Error::of)?;
+        back.map_err(Error::of)?;
         Ok(run)
     }
 }
@@ -128,39 +155,6 @@ impl Migrator {
 enum Command {
     Deploy,
     Status,
-}
-
-/// What the run changes on its connection that the app's queries on it after the run must not see:
-/// MySQL's `sql_mode` and time zone, set to the server's own for the run; SQLite's `foreign_keys`,
-/// which a migration's run turns off and on.
-enum Kept {
-    Nothing,
-    Mysql { mode: String, zone: String },
-    Sqlite { foreign_keys: String },
-}
-
-async fn keep(db: &mut Db) -> Result<Kept, reylo_migrate::Error> {
-    match db.dialect() {
-        Dialect::Postgres => Ok(Kept::Nothing),
-        Dialect::Mysql => {
-            let rows = db.rows("select @@session.sql_mode as mode, @@session.time_zone as zone").await?;
-            let row = rows.first().cloned().unwrap_or_default();
-            db.exec("set session sql_mode = @@global.sql_mode, time_zone = @@global.time_zone").await?;
-            Ok(Kept::Mysql { mode: row.text("mode").to_string(), zone: row.text("zone").to_string() })
-        }
-        Dialect::Sqlite => {
-            let rows = db.rows("pragma foreign_keys").await?;
-            Ok(Kept::Sqlite { foreign_keys: rows.first().and_then(Row::first).unwrap_or("0").to_string() })
-        }
-    }
-}
-
-async fn restore(db: &mut Db, kept: Kept) -> Result<(), reylo_migrate::Error> {
-    match kept {
-        Kept::Nothing => Ok(()),
-        Kept::Mysql { mode, zone } => db.exec_with("set session sql_mode = ?, time_zone = ?", &[&mode, &zone]).await,
-        Kept::Sqlite { foreign_keys } => db.exec(if foreign_keys == "1" { "pragma foreign_keys = on" } else { "pragma foreign_keys = off" }).await,
-    }
 }
 
 /// A database `reylo::migrate!()` runs on: Postgres, MySQL or SQLite, as `reylo`'s features of the
@@ -182,13 +176,22 @@ mod private {
             None
         }
         /// The connection, as the migrations' code runs statements on it.
-        fn session(conn: sqlx::pool::PoolConnection<Self>) -> Box<dyn Session>;
+        fn session(conn: sqlx::pool::PoolConnection<Self>, restored: Arc<AtomicBool>) -> Box<dyn Session>;
     }
 }
 
 /// One connection of the pool's, as the migrations' code runs statements on it: each as written,
-/// every value as text, as `reylo migrate` reads them through its own clients.
-struct Pooled<DB: sqlx::Database>(sqlx::pool::PoolConnection<DB>);
+/// every value as text, as `reylo migrate` reads them through its own clients. It goes back to the
+/// pool only where its flag says the run restored its session's settings.
+struct Pooled<DB: sqlx::Database>(sqlx::pool::PoolConnection<DB>, Arc<AtomicBool>);
+
+impl<DB: sqlx::Database> Drop for Pooled<DB> {
+    fn drop(&mut self) {
+        if !self.1.load(Ordering::Relaxed) {
+            self.0.close_on_drop();
+        }
+    }
+}
 
 /// A statement for sqlx, which on 0.9 takes a string it is told is safe to send: each of these is
 /// the migrations' code's own or a migration's text, run as written.
@@ -201,20 +204,55 @@ fn text(sql: &str) -> &str {
     sql
 }
 
-/// The database's message, with Postgres's detail after it, as the command line writes them.
+/// The server's code for `e`: a SQLSTATE, MySQL's error number, which sqlx's `code` gives the
+/// SQLSTATE of instead, `HY000` for most, or SQLite's code, `SQLITE_BUSY` for busy.
+fn code_of(e: &sqlx::Error) -> Option<String> {
+    let sqlx::Error::Database(d) = e else { return None };
+    #[cfg(feature = "mysql")]
+    if let Some(mysql) = d.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>() {
+        return Some(mysql.number().to_string());
+    }
+    // SQLite's busy, its primary code 5 under any extended one, which the run waits on as on a lock.
+    #[cfg(feature = "sqlite")]
+    if d.try_downcast_ref::<sqlx::sqlite::SqliteError>().is_some() {
+        return d.code().map(|c| if c.parse::<i32>().is_ok_and(|n| n & 0xff == 5) { "SQLITE_BUSY".into() } else { c.into_owned() });
+    }
+    d.code().map(|c| c.into_owned())
+}
+
+/// The database's message, with Postgres's detail and hint after it, as the command line writes them, its
+/// code, by which the run tells a lock waited for from another failure, and on Postgres the objects
+/// it names, by which the run tells which constraint a row broke.
 fn failed(e: sqlx::Error) -> reylo_migrate::Error {
-    match e {
+    let code = code_of(&e);
+    #[allow(unused_mut)]
+    let mut fields = None;
+    #[cfg(feature = "postgres")]
+    if let sqlx::Error::Database(d) = &e {
+        if let Some(p) = d.try_downcast_ref::<sqlx::postgres::PgDatabaseError>() {
+            let own = |v: Option<&str>| v.map(String::from);
+            fields = Some(Box::new(reylo_migrate::Fields { constraint: own(p.constraint()), schema: own(p.schema()), table: own(p.table()), column: own(p.column()) }));
+        }
+    }
+    let message = match e {
         sqlx::Error::Database(d) => {
             #[allow(unused_mut)]
             let mut message = d.message().to_string();
             #[cfg(feature = "postgres")]
-            if let Some(detail) = d.try_downcast_ref::<sqlx::postgres::PgDatabaseError>().and_then(|p| p.detail()) {
-                message = format!("{message} ({detail})");
+            if let Some(p) = d.try_downcast_ref::<sqlx::postgres::PgDatabaseError>() {
+                if let Some(detail) = p.detail() {
+                    message = format!("{message} ({detail})");
+                }
+                // The server's hint is often the way out, as the command line writes it.
+                if let Some(hint) = p.hint() {
+                    message = format!("{message}. {hint}");
+                }
             }
-            reylo_migrate::Error(message)
+            message
         }
-        other => reylo_migrate::Error(other.to_string()),
-    }
+        other => other.to_string(),
+    };
+    reylo_migrate::Error { message, code, fields }
 }
 
 /// A row with each of its values as `value` reads the one at an index.
@@ -241,7 +279,9 @@ macro_rules! session {
                 })
             }
             fn exec<'a>(&'a mut self, sql: &'a str) -> Answer<'a, ()> {
-                Box::pin(async move { sqlx::Executor::execute(&mut *self.0, sqlx::raw_sql(text(sql))).await.map(drop).map_err(failed) })
+                Box::pin(async move {
+                    sqlx::Executor::execute(&mut *self.0, sqlx::raw_sql(text(sql))).await.map(drop).map_err(failed)
+                })
             }
             fn exec_with<'a>(&'a mut self, sql: &'a str, params: &'a [&'a str]) -> Answer<'a, ()> {
                 Box::pin(async move {
@@ -270,8 +310,8 @@ impl private::Hosted for sqlx::Postgres {
         let shown = format!("postgres://{}:{}", o.get_host(), o.get_port());
         reylo_migrate::db::transaction_pooler_at(o.get_host(), Some(o.get_port()), &shown, "")
     }
-    fn session(conn: sqlx::pool::PoolConnection<sqlx::Postgres>) -> Box<dyn Session> {
-        Box::new(Pooled(conn))
+    fn session(conn: sqlx::pool::PoolConnection<sqlx::Postgres>, restored: Arc<AtomicBool>) -> Box<dyn Session> {
+        Box::new(Pooled(conn, restored))
     }
 }
 
@@ -287,8 +327,8 @@ impl private::Hosted for sqlx::MySql {
     fn url(o: &sqlx::mysql::MySqlConnectOptions) -> String {
         format!("mysql://{}@{}:{}/{}", o.get_username(), o.get_host(), o.get_port(), o.get_database().unwrap_or_default())
     }
-    fn session(conn: sqlx::pool::PoolConnection<sqlx::MySql>) -> Box<dyn Session> {
-        Box::new(Pooled(conn))
+    fn session(conn: sqlx::pool::PoolConnection<sqlx::MySql>, restored: Arc<AtomicBool>) -> Box<dyn Session> {
+        Box::new(Pooled(conn, restored))
     }
 }
 
@@ -315,8 +355,8 @@ impl private::Hosted for sqlx::Sqlite {
     fn url(o: &sqlx::sqlite::SqliteConnectOptions) -> String {
         format!("sqlite:{}", o.get_filename().to_string_lossy().replace('%', "%25"))
     }
-    fn session(conn: sqlx::pool::PoolConnection<sqlx::Sqlite>) -> Box<dyn Session> {
-        Box::new(Pooled(conn))
+    fn session(conn: sqlx::pool::PoolConnection<sqlx::Sqlite>, restored: Arc<AtomicBool>) -> Box<dyn Session> {
+        Box::new(Pooled(conn, restored))
     }
 }
 
@@ -379,8 +419,12 @@ pub enum State {
     /// It ran, and the build doesn't hold it.
     Missing,
     /// Its run was cut off before it finished: `reylo migrate deploy --dry-run` says whether it
-    /// landed.
+    /// landed, but on MySQL, where a truncate shows nothing either way, `.run()` refuses until
+    /// `reylo migrate history push` settles it.
     CutOff,
+    /// Its row is marked started while another run of `reylo migrate` holds the database (MySQL):
+    /// a deploy may be running it now.
+    Running,
 }
 
 /// One reason `reylo migrate` refuses, with what fixes it.
@@ -434,9 +478,9 @@ impl Error {
     fn of(e: reylo_migrate::Error) -> Error {
         Error::new(format!("reylo::migrate!(): {e}"))
     }
-    fn stopped(what: &str, run: &reylo_migrate::commands::HostRun, applied: Vec<String>) -> Error {
+    fn stopped(lead: &str, run: &reylo_migrate::commands::HostRun, applied: Vec<String>) -> Error {
         let lines: Vec<&str> = run.lines.iter().map(String::as_str).skip_while(|l| l.is_empty()).collect();
-        Error { message: format!("{what}:\n{}", lines.join("\n")), problems: problems(&run.problems), applied }
+        Error { message: format!("{lead}\n{}", lines.join("\n")), problems: problems(&run.problems), applied }
     }
     /// Each reason it refused, with its fix; none where a migration failed or the database was out
     /// of reach.

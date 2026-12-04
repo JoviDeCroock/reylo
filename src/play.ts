@@ -16,15 +16,14 @@ import { playResult, type PlayResult } from "./play-result.ts";
 
 export const PLAY_USAGE = `Usage: reylo play [--port <n>] [--no-open]
 
-Serves the playground on http://127.0.0.1: a query editor whose Params, Returns and errors are
-Reylo's analysis of the query against the project's database, at every keystroke. Nothing is run.
-The database is the project's own, the one the type check reads; with none, it says how to set it.
-It opens the page in the browser; --no-open leaves it closed, for a script or an agent.
+Serves the playground on http://127.0.0.1: a query editor that shows the Params, Returns and
+errors Reylo infers from the project's database as you type. Nothing is run. It opens the page
+in the browser; --no-open leaves it closed, for a script or an agent.
 
-  http://127.0.0.1:<port>/?q=<sql>              the page, with a query in it
-  GET  /api/analyze?q=<sql>                       a query's Params, Returns and diagnostics, as JSON
-  POST /api/analyze  {"sql": "<sql>"}             the same
-  GET  /api/schema                                the tables, their columns, functions and types`;
+  http://127.0.0.1:<port>/?q=<sql>              The page, with a query in it
+  GET  /api/analyze?q=<sql>                       A query's Params, Returns and diagnostics, as JSON
+  POST /api/analyze  {"sql": "<sql>"}             The same
+  GET  /api/schema                                The tables, their columns, functions and types`;
 
 /** What answers the page: the dialect, a line saying which database, the schema it shows, and each statement's analysis. */
 type Backend = {
@@ -59,7 +58,7 @@ export async function play(args: string[]): Promise<number> {
   }
   const { url, label, notice } = running;
   if (notice) console.log(styleText("yellow", notice));
-  console.log(`${styleText("bold", "Reylo playground")} at ${styleText("cyan", url)}\n${styleText("dim", `${label}. The API: GET ${url}api/analyze?q=<sql>. Ctrl-C stops it.`)}`);
+  console.log(`${styleText("bold", "Reylo playground")} at ${styleText("cyan", url)}\n${styleText("dim", `${label}. API: GET ${url}api/analyze?q=<sql>. Press Ctrl-C to stop.`)}`);
   if (options.open) openBrowser(url);
   await new Promise<void>((done) => {
     process.once("SIGINT", done);
@@ -75,7 +74,7 @@ export type Playground = { url: string; label: string; notice?: string; close():
 export async function startPlay(options: { port?: number | undefined; cwd?: string; env?: Record<string, string | undefined> } = {}): Promise<Playground> {
   const cwd = options.cwd ?? process.cwd();
   const page = pageDir(cwd);
-  if (!page) throw new Error("the playground's page is not in this install of reylo; reinstall reylo.");
+  if (!page) throw new Error("the playground's page is missing from this install; reinstall reylo.");
   const backend = await openBackend(cwd, options.env ?? process.env);
   const server = createServer((req, res) => {
     handle(req, res, backend, page, () => server.address()).catch((e: unknown) => send(res, 500, { error: (e as Error).message }));
@@ -83,7 +82,7 @@ export async function startPlay(options: { port?: number | undefined; cwd?: stri
   const port = await listen(server, options.port);
   if (port === undefined) {
     await backend.close();
-    throw new Error(`port ${options.port ?? DEFAULT_PORT} is in use; name another with --port.`);
+    throw new Error(`port ${options.port ?? DEFAULT_PORT} is in use; pick another with --port.`);
   }
   return {
     url: `http://127.0.0.1:${port}/`,
@@ -135,7 +134,7 @@ async function openBackend(cwd: string, env: Record<string, string | undefined>)
   const { project } = session;
   if (project.error || !project.url) {
     await session.close();
-    throw new Error(project.error ?? `${project.missingUrl} reylo play reads the project's own database; to try Reylo without one, open https://reylo.dev/play.`);
+    throw new Error(project.error ?? `${project.missingUrl} The playground reads the project's database; to try Reylo without one, open https://reylo.dev/play.`);
   }
   return databaseBackend(session);
 }
@@ -152,7 +151,7 @@ async function databaseBackend(session: Session): Promise<Backend> {
   return {
     dialect,
     ...(project.notice ? { notice: project.notice } : {}),
-    label: `${dialect === "postgres" ? "Postgres" : dialect === "mysql" ? "MySQL" : "SQLite"} at ${session.where()} (${project.urlSource})`,
+    label: `${dialect === "postgres" ? "Postgres" : dialect === "mysql" ? "MySQL" : dialect === "clickhouse" ? "ClickHouse" : dialect === "sqlserver" ? "SQL Server" : "SQLite"} at ${session.where()} (${project.urlSource})`,
     schema: (await schemaDdl(dialect, (sql) => session.query(sql))) ?? schemaText(dialect, cat),
     catalog: cat,
     async analyze(sql, width) {
@@ -172,14 +171,14 @@ async function databaseBackend(session: Session): Promise<Backend> {
 
 /**
  * The database's schema as statements that would make it, for the page's schema card: SQLite's own
- * stored statements, MySQL's \`SHOW CREATE\`, and on Postgres, which keeps no statement, one written
+ * stored statements, MySQL's and ClickHouse's \`SHOW CREATE\`, and on Postgres, which keeps no statement, one written
  * from its catalog (types, tables with their defaults and constraints, views, indexes) for the
  * schemas on the search path. Undefined where the database refuses, and the columns stand in.
  */
 async function schemaDdl(dialect: Dialect, query: (sql: string) => Promise<unknown[][]>): Promise<string | undefined> {
   try {
     if (dialect === "sqlite") {
-      const rows = await query(`select sql as ddl from sqlite_schema where sql is not null and name not like 'sqlite_%' order by case type when 'table' then 0 when 'view' then 1 when 'index' then 2 else 3 end, name`);
+      const rows = await query(`select sql as ddl from sqlite_schema where sql is not null and name not like 'sqlite\\_%' escape '\\' order by case type when 'table' then 0 when 'view' then 1 when 'index' then 2 else 3 end, name`);
       return rows.map(([ddl]) => `${String(ddl).trim()};`).join("\n\n");
     }
     if (dialect === "mysql") {
@@ -189,6 +188,15 @@ async function schemaDdl(dialect: Dialect, query: (sql: string) => Promise<unkno
         const [row] = await query(`show create ${type === "VIEW" ? "view" : "table"} \`${name.replace(/`/g, "``")}\``);
         // A table's next AUTO_INCREMENT value is its data's, not its schema's.
         out.push(`${String(row?.[1] ?? "").replace(/ AUTO_INCREMENT=\d+/, "")};`);
+      }
+      return out.join("\n\n");
+    }
+    if (dialect === "clickhouse") {
+      const tables = await query("SELECT name FROM system.tables WHERE database = currentDatabase() AND NOT is_temporary ORDER BY engine IN ('View', 'MaterializedView'), name");
+      const out: string[] = [];
+      for (const [name] of tables as [string][]) {
+        const [row] = await query(`SHOW CREATE TABLE \`${name.replace(/[\\`]/g, "\\$&")}\``);
+        out.push(`${String(row?.[0] ?? "").trim()};`);
       }
       return out.join("\n\n");
     }
@@ -238,7 +246,7 @@ select ddl from (
 
 /** The schema as the page shows it where the database refuses to give it: each table's columns, as a CREATE TABLE writes them. */
 function schemaText(dialect: Dialect, cat: Catalog): string {
-  const q = (name: string) => (/^[a-z_][a-z0-9_]*$/.test(name) ? name : dialect === "mysql" ? `\`${name}\`` : `"${name.replace(/"/g, '""')}"`);
+  const q = (name: string) => (/^[a-z_][a-z0-9_]*$/.test(name) ? name : dialect === "mysql" ? `\`${name.replace(/`/g, "``")}\`` : dialect === "clickhouse" ? `\`${name.replace(/[\\`]/g, "\\$&")}\`` : dialect === "sqlserver" ? `[${name.replace(/]/g, "]]")}]` : `"${name.replace(/"/g, '""')}"`);
   return cat.tables
     .map((t) => {
       const width = Math.max(...t.columns.map((c) => q(c.name).length));

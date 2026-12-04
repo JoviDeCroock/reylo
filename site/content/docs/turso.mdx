@@ -1,29 +1,28 @@
 ---
 title: Turso
-description: How to use Reylo with Turso. Queries on Turso Cloud through the libSQL client, migrations on Turso Cloud, the local file the type check reads, libSQL's older SQLite, libSQL's vectors, the extensions Turso Cloud loads, and Turso's own engine.
+description: Use Reylo with Turso. Covers libSQL client queries, local SQLite type checking, Turso Cloud migrations, vectors, sqlean extensions and Turso's engine.
 ---
 
 <p className="dk-subheader">Reylo on Turso Cloud and Turso's own engine</p>
 
-Turso Cloud runs libSQL, a fork of SQLite, so everything on the [SQLite](/sqlite) page holds for it.
+Turso Cloud runs libSQL, a fork of SQLite, so everything on the [SQLite](/docs/sqlite) page holds for it.
 
 | | |
 | --- | --- |
 | Dialect | SQLite |
 | The type check reads | A local SQLite file with your schema, never a `libsql://` URL |
 | Turso Cloud | `@libsql/client`, with `.run()` |
-| Turso's own engine | `@tursodatabase/database`, with `.run()`, and `.runSync()` on its compat `Database` |
-| Migrations | [`reylo migrate`](/migrate/docs), on Turso Cloud through its `libsql://` URL |
-| SQLite versions | Reylo's 3.53, and the SQLite of each driver your `package.json` lists: 3.45.1 for `@libsql/client` |
+| Turso's own engine | `@tursodatabase/database` 0.6.1 or later, with `.run()`, and `.runSync()` on its compat `Database` |
+| Migrations | [`reylo migrate`](/docs/migrate) on Turso Cloud through its `libsql://` URL, and `migrate(db)` on Turso's own engine |
+| SQLite versions | Reylo's 3.53, plus each driver your `package.json` lists: 3.45.1 for `@libsql/client` and your installed `@tursodatabase/database` |
 | libSQL's own SQL | Vector columns and indexes, the vector functions, `vector_top_k` and `alter table … alter column` ([Vectors](#vectors)) |
 | Extensions | The functions of the sqlean extensions Turso Cloud loads ([Extensions](#extensions)) |
+| Turso's own engine's SQL | Full-text search, string UUIDs and time functions ([Turso's own engine](#turso-engine)) |
 <Rust>
-| Rust | Types against the same local file; sqlx has no libSQL client, so its queries can't run on Turso Cloud |
+| Rust | Types against the same local file. Apps on Turso's own engine, the `turso` crate, aren't supported yet. Neither is Turso Cloud, since sqlx has no libSQL client |
 </Rust>
 
-The examples on this page use this schema:
-
-<Details summary="View the schema behind the examples" id="schema">
+<PageSchema>
 
 ```sql file="schema.sql" dialect="sqlite"
 create table users (
@@ -41,7 +40,7 @@ create table docs (
 create index docs_emb on docs (libsql_vector_idx(emb));
 ```
 
-</Details>
+</PageSchema>
 
 ## Turso Cloud
 
@@ -78,7 +77,8 @@ About the client:
 
 - The client answers through a promise, so use `.run()`, not `.runSync()`.
 - With the default `intMode`, libSQL throws a `RangeError` on an integer past 2^53. Set `intMode: "bigint"` to get it exact.
-- A Drizzle connection over `@libsql/client` works too ([Drizzle](/sqlite#drizzle)).
+- A Drizzle connection over `@libsql/client` works too ([Drizzle](/docs/sqlite#drizzle)).
+- Calling `.run()` with `@tursodatabase/serverless` throws a `TypeError`. Pass `@libsql/client` (or Drizzle over it) with your `libsql://` URL instead.
 
 ## Local database
 
@@ -95,22 +95,22 @@ Or run your migrations into a new file:
 for file in migrations/*.sql; do sqlite3 dev.db < "$file"; done
 ```
 
-Point [`direct_url`](/configuration#direct_url) at it:
+Point [`direct_url`](/docs/configuration#direct_url) at it:
 
 ```yaml title=".reylo.yaml"
 # the path starts at package.json
-direct_url: file:./dev.db
+direct_url: sqlite:./dev.db
 ```
 
 Why a local file:
 
-- A `DATABASE_URL` that holds your `libsql://` URL fails the type check, which reads only `file:` and `sqlite:` URLs for SQLite. A `direct_url` wins over it.
+- A `DATABASE_URL` that holds your `libsql://` URL fails the type check, which reads a `sqlite:` URL for SQLite. A `direct_url` wins over it.
 - In development, your app can open the same file: `createClient({ url: "file:dev.db" })` needs no auth token.
-- In CI, [run your migrations into the file](/deployment#sqlite) before the type check. The job needs no Turso token.
+- In CI, [run your migrations into the file](/docs/deployment#sqlite) before the type check. The job needs no Turso token.
 
 ## Migrations
 
-Run [Reylo Migrate](/migrate/docs) on Turso Cloud with your database's URL, its auth token in `authToken`:
+Run [Reylo Migrate](/docs/migrate) on Turso Cloud with your database's URL, its auth token in `authToken`:
 
 ```sh
 npx reylo migrate deploy --url "libsql://app-acme.turso.io?authToken=$TURSO_AUTH_TOKEN"
@@ -130,7 +130,8 @@ steps:
 Migrations on Turso:
 
 - Every `reylo migrate` and `reylo db` command runs on Turso Cloud and on any libSQL server. It takes the same URLs as `@libsql/client`. Add `?tls=0` to a `libsql://` URL for a server without TLS.
-- From code, pass the same URL: `migrate({ url })` ([API](/migrate/docs#api)).
+- From code, pass the same URL: `migrate({ url })` ([API](/docs/migrate/usage#api)).
+- On Turso's own engine, pass the connection: `migrate(db)` ([below](#turso-engine)).
 - Shadow databases are in memory, on libSQL's own engine as Turso Cloud runs it. That includes Turso Cloud's extra functions, such as `uuid4` and `regexp_like`.
 - Migrations can use libSQL's own SQL, such as a vector index or `alter table … alter column`. Then every command opens your local file on libSQL's engine too.
 - Tables named `__turso_internal_…` belong to Turso's engine. Reylo leaves them out of `schema.sql` and every plan, and keeps them in step when a table changes.
@@ -154,7 +155,7 @@ A query it refuses is a type error, with its own message:
 queries/user_settings.sql(1,12): error reylo6: @libsql/client runs SQLite 3.45.1, which refuses this statement: no such function: json_pretty
 ```
 
-It refuses [newer functions](/sqlite#functions), such as `json_pretty` and two-argument `iif`.
+It refuses [newer functions](/docs/sqlite#functions), such as `json_pretty` and two-argument `iif`.
 
 ## Vectors
 
@@ -189,7 +190,7 @@ About vectors:
 - A vector function fails on a `NULL` vector, where most SQLite functions return `NULL`. Leave rows without one out with `where emb is not null`.
 - A vector column is typed as a `BLOB`. It can't be in a `STRICT` table, since libSQL refuses vector types there. Calling `.run()` returns a vector as a `Uint8Array`, and `vector_extract(emb)` returns its text.
 - A driver whose SQLite has no vectors, such as `better-sqlite3`, refuses these queries in the type check. Turso's own engine can't open a schema with a vector index, so the type check skips it then.
-- `alter table … alter column` type-checks as a statement that returns nothing.
+- Statements with `alter table … alter column` type-check and return nothing.
 
 ## Extensions
 
@@ -250,5 +251,37 @@ About the compat driver:
 - The `Database` of `@tursodatabase/database/compat` is synchronous, so `.runSync()` works on it, inside its `db.transaction(fn)` as well.
 - The type check reads the same file, through `direct_url` as above.
 - With `@tursodatabase/database` in your `package.json`, the type check also runs each query on Turso's engine. It skips a schema with an FTS5 table or a vector index, which the engine can't open.
-- From 0.8 on, its errors carry no code. With [`.try()`](/typescript#try), `code` is `undefined` and only `message` names the failure.
+- From 0.8 on, its errors carry no code. With [`.try()`](/docs/typescript#try), `code` is `undefined` and only `message` names the failure.
 - An integer past 2^53 comes back exact.
+
+Run your migrations on the app's own connection, before it serves requests:
+
+```ts title="main.ts"
+import { connect } from "@tursodatabase/database";
+import { migrate } from "reylo";
+
+const db = await connect("app.db");
+const ran = await migrate(db);
+```
+
+It runs the command line's deploy, applying each pending migration with its `__reylo_migrations` row in a transaction. It runs nothing and rejects drafts, edited migrations or a database changed by hand since the last deploy. On Turso's engine it also rejects any migration that turns foreign keys on. Turso applies that pragma inside the transaction, where dropping a referenced table can cascade to other rows.
+
+Reylo types the SQL of Turso's own engine too, with `@tursodatabase/database` in your `package.json`. Index a table with `using fts`, and search it with `fts_match`:
+
+```sql
+create index docs_fts on docs using fts (title, body);
+
+select id, title, fts_score(title, body, :q) as score
+from docs
+where fts_match(title, body, :q)
+order by score desc
+```
+
+About its SQL:
+
+- The type check reads a file that has a full-text index, which SQLite can't make.
+- `schema.sql` and migrations can hold a full-text index. Reylo Migrate then runs on your file, and on its shadow databases, through your project's `@tursodatabase/database`. It loads it in the Node that runs `npx reylo`, else `node` on your `PATH`.
+- On Turso's engine, `uuid4()` and `uuid7()` return a `Uint8Array`. On Turso Cloud they return a string, so with both drivers in your `package.json` they're `unknown`. For a string on Turso's engine, call `uuid4_str()` or `uuid7_str()`.
+- A time from the time functions, as `time_now()`, is a `Uint8Array`. A duration is a number of nanoseconds.
+- Turso's engine returns `NULL` from `regexp` for a pattern it can't compile, so a match there is `boolean | null`.
+- Another driver in your `package.json`, such as `better-sqlite3`, refuses these functions in the type check.

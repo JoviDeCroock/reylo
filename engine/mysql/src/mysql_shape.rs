@@ -21,7 +21,7 @@
 //! without its subquery items; a column is NOT NULL when either prepare says so.
 
 use crate::shape::{Probe, Shape};
-use sqlparser::ast::{self, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Query, SelectItem, SetExpr, TableFactor, TableWithJoins, Value};
+use syntax::mysql::ast::{self, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Query, SelectItem, SetExpr, TableFactor, TableWithJoins, Value};
 use std::collections::{HashMap, HashSet};
 
 /// The columns of the tables a statement names, by the table's name as the statement writes it,
@@ -64,7 +64,7 @@ pub fn plan(q: &Query, columns: &Columns) -> Plan {
     // aggregate's arguments valid under its GROUP BY, which a probe of them carries ([`group_of`]).
     let groups = group_of(select).into_iter().map(|g| (0, g)).collect();
     let rolled = usize::from(crate::mysql_nulls::rolls_up(&select.group_by));
-    let mut b = Builder { stack: vec![top], columns, ctes: with_names(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), overflowed: false, booleans: Vec::new(), either: Vec::new(), digits: Vec::new(), reads: Reads::Itself, grouped, groups, in_aggregate: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), rowless: HashSet::new(), windows: select.named_window.clone() };
+    let mut b = Builder { stack: vec![top], columns, ctes: with_names(q), rebound: crate::mysql_derived::rebound(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), overflowed: false, booleans: Vec::new(), either: Vec::new(), digits: Vec::new(), reads: Reads::Itself, grouped, groups, in_aggregate: 0, in_window: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), rowless: HashSet::new(), windows: select.named_window.clone() };
     if b.may_be_rowless(select) {
         b.rowless.insert(0);
     }
@@ -268,12 +268,22 @@ fn carried(levels: &[Level]) -> Option<String> {
     Some(format!("{} ", ast::With { with_token: first.with_token.clone(), recursive, cte_tables }))
 }
 
-/// Whether a text has a word that is one of `names`, in any case, quoted or not; true where it
-/// does not tokenize.
+/// Whether a text has a word that is one of `names`, in any case, quoted or not; true where a
+/// comment in it is left open.
 fn mentions(text: &str, names: &[String]) -> bool {
-    use sqlparser::tokenizer::{Token, Tokenizer};
-    let Ok(tokens) = Tokenizer::new(&sqlparser::dialect::MySqlDialect {}, text).tokenize() else { return true };
-    tokens.iter().any(|t| matches!(t, Token::Word(w) if names.iter().any(|n| n.eq_ignore_ascii_case(&w.value))))
+    let (lexemes, _, stop) = syntax::mysql::scan::lexemes(text, syntax::mysql::Options::default());
+    if stop.is_some() {
+        return true;
+    }
+    lexemes.iter().any(|l| {
+        let token = &text[l.start as usize..l.end as usize];
+        let word = match token.strip_prefix('`').and_then(|t| t.strip_suffix('`')) {
+            Some(quoted) => quoted.replace("``", "`"),
+            None if token.starts_with(|c: char| c.is_alphabetic() || c == '_' || c == '$') => token.to_string(),
+            None => return false,
+        };
+        names.iter().any(|n| n.eq_ignore_ascii_case(&word))
+    })
 }
 
 /// The alias of the derived table [`wrapped_text`] reads its columns from.
@@ -394,6 +404,9 @@ struct Builder<'a> {
     columns: &'a Columns,
     /// The WITH queries in scope where the builder stands, whose names are no tables'.
     ctes: Vec<Cte>,
+    /// The WITH queries of the statement MySQL may read otherwise where they are read
+    /// ([`crate::mysql_derived::rebound`]), whose columns are not followed.
+    rebound: crate::mysql_derived::Rebound,
     wanted: Vec<String>,
     next_ctx: usize,
     drafts: Vec<Draft>,
@@ -411,6 +424,9 @@ struct Builder<'a> {
     groups: HashMap<usize, Vec<Expr>>,
     /// How many aggregates of the query the walk stands in it is inside the arguments of.
     in_aggregate: usize,
+    /// How many of those are window calls, whose arguments read the query's grouped rows, as the
+    /// select list does ([`Builder::reads_grouped_rows`]).
+    in_window: usize,
     /// How many of the queries in scope group WITH ROLLUP, whose super-aggregate rows hold NULL
     /// in every column they group by, which a subquery reading the row reads too: a value read
     /// outside an aggregate's arguments may be NULL there, whatever its probe says.
@@ -517,22 +533,25 @@ impl Builder<'_> {
         while let Some(factor) = factors.pop() {
             match factor {
                 TableFactor::Table { name, alias, args: None, .. } => {
-                    let table = match name.0.as_slice() {
-                        [ast::ObjectNamePart::Identifier(i)] => Some(i.value.clone()),
-                        _ => None,
+                    let (table, database) = match name.0.as_slice() {
+                        [ast::ObjectNamePart::Identifier(i)] => (Some(i.value.clone()), None),
+                        [ast::ObjectNamePart::Identifier(d), ast::ObjectNamePart::Identifier(i)] => (Some(i.value.clone()), Some(d.value.clone())),
+                        _ => (None, None),
                     };
                     let listed = alias.as_ref().is_some_and(|a| !a.columns.is_empty());
-                    let source = match &table {
-                        Some(_) if listed => Source::Unknown,
+                    let source = match (&table, &database) {
+                        (Some(_), _) if listed => Source::Unknown,
+                        // A table of a database the statement names, which no WITH query hides.
+                        (Some(t), Some(d)) => Source::Catalog(crate::mysql_names::of_database(d, t)),
                         // A WITH query hides a table of its name. Only the one named exactly as
                         // the reference names it is surely the one read: a name in another case
                         // may be a table where table names are compared as written.
-                        Some(t) => match self.ctes.iter().rev().find(|c| c.name.eq_ignore_ascii_case(t)) {
-                            Some(cte) if cte.name == *t => Source::Columns(cte.columns.clone()),
-                            Some(_) => Source::Unknown,
-                            None => Source::Catalog(t.clone()),
+                        (Some(t), None) => match crate::mysql_names::with_query(self.ctes.iter().map(|c| c.name.as_str()), t) {
+                            crate::mysql_names::Reads::With(at) if !self.rebound.has(t) => Source::Columns(self.ctes[at].columns.clone()),
+                            crate::mysql_names::Reads::With(_) | crate::mysql_names::Reads::Unknown => Source::Unknown,
+                            crate::mysql_names::Reads::Table => Source::Catalog(t.clone()),
                         },
-                        None => Source::Unknown,
+                        (None, _) => Source::Unknown,
                     };
                     if let Some(qualifier) = alias.as_ref().map(|a| a.name.value.clone()).or(table) {
                         items.push((qualifier, source));
@@ -571,10 +590,35 @@ impl Builder<'_> {
         own || (whole && reads.is_empty())
     }
 
+    /// Whether a value where the walk stands may be NULL in a super-aggregate row: a query in scope
+    /// groups WITH ROLLUP, and the walk reads that query's grouped rows, or stands in a query inside
+    /// it.
+    fn rolled_up(&self) -> bool {
+        let ctx = self.stack[self.stack.len() - 1].ctx;
+        self.stack.iter().any(|l| self.rollups.contains(&l.ctx) && (l.ctx != ctx || self.reads_grouped_rows()))
+    }
+
+    /// Whether the walk reads its query's grouped rows, a ROLLUP's super-aggregate rows among them:
+    /// outside the arguments of every aggregate but a window call's, which read the rows before they
+    /// are grouped.
+    fn reads_grouped_rows(&self) -> bool {
+        self.in_aggregate == self.in_window
+    }
+
     fn walk(&mut self, e: &Expr) -> Shape {
         if self.overflowed {
             return Shape::Unknown;
         }
+        let shape = self.build(e);
+        // A query that groups WITH ROLLUP nulls each of its keys in its super-aggregate rows, and
+        // any value the statement builds may be one: an object, a subquery, a fallback that is never
+        // NULL itself (`ifnull(…, json_array())`). The server flags every such column nullable for
+        // that reason. One that calls an aggregate or a window function of its own query can be no
+        // key.
+        if self.rolled_up() && !crate::mysql::has_aggregate(e) && !calls_window(e) { force_nullable(shape) } else { shape }
+    }
+
+    fn build(&mut self, e: &Expr) -> Shape {
         match e {
             Expr::Nested(inner) => self.walk(inner),
             Expr::Function(f) => {
@@ -588,12 +632,9 @@ impl Builder<'_> {
                         let mut fields: Vec<(String, Shape)> = Vec::with_capacity(args.len() / 2);
                         for pair in args.chunks(2) {
                             let Some(key) = string_const(pair[0]) else { return Shape::Unknown };
-                            let value = self.walk_as(pair[1], reads);
-                            // A key given twice holds the last value given for it.
-                            match fields.iter_mut().find(|(k, _)| *k == key) {
-                                Some(field) => field.1 = value,
-                                None => fields.push((key, value)),
-                            }
+                            // A key given twice stays twice, which the result's naming rules
+                            // refuse ([`crate::analysis::repeated_field`]).
+                            fields.push((key, self.walk_as(pair[1], reads)));
                         }
                         Shape::Object { fields, non_null: true }
                     }
@@ -611,9 +652,13 @@ impl Builder<'_> {
                             None => self.plain_group(),
                             Some(_) => self.stack.len() == 1 && crate::mysql_nulls::windowed(e, &self.windows) == Some(crate::mysql_nulls::Windowed::Always),
                         };
+                        // A window's argument reads the grouped rows, super-aggregate rows and all.
+                        let window = usize::from(f.over.is_some());
                         self.in_aggregate += 1;
+                        self.in_window += window;
                         let items = self.walk_as(args[0], Reads::Copy);
                         self.in_aggregate -= 1;
+                        self.in_window -= window;
                         Shape::Array { items: Box::new(items), non_null: has_a_row, distinct: false }
                     }
                     // The value is the first argument that is not NULL. A constructor that is
@@ -660,8 +705,10 @@ impl Builder<'_> {
                 self.stack.push(Level { ctx: self.next_ctx, from: select.from.clone(), with: q.with.clone() });
                 // The subquery's select list is outside its own aggregates, wherever it stands.
                 let in_aggregate = std::mem::take(&mut self.in_aggregate);
+                let in_window = std::mem::take(&mut self.in_window);
                 let shape = self.walk_as(inner, Reads::Result);
                 self.in_aggregate = in_aggregate;
+                self.in_window = in_window;
                 self.rolled -= rolls_up;
                 self.stack.pop();
                 // A scalar subquery is one row only when it is an ungrouped aggregate of its own
@@ -838,7 +885,7 @@ impl Builder<'_> {
         // super-aggregate rows null nothing of and which exist wherever it is read. A query around
         // it that rolls up nulls its columns all the same.
         let own = usize::from(self.rollups.contains(&ctx));
-        let rolled = self.rolled > own || (own > 0 && self.in_aggregate == 0);
+        let rolled = self.rolled > own || (own > 0 && self.reads_grouped_rows());
         let nulled = rolled || (self.in_aggregate == 0 && self.rowless.contains(&ctx) && crate::mysql::reads_row(e, self.columns));
         if nulled {
             Shape::Nullable(Box::new(Shape::Column { probe, index }))
@@ -1140,6 +1187,16 @@ fn subqueries<'e>(e: &'e Expr, out: &mut Vec<&'e Query>) {
     }
 }
 
+/// Whether an expression calls a window function of its own query: not inside a subquery.
+fn calls_window(e: &Expr) -> bool {
+    match e {
+        Expr::Function(f) => f.over.is_some() || args(f).is_some_and(|a| a.into_iter().any(calls_window)),
+        Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } | Expr::Cast { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) => calls_window(inner),
+        Expr::BinaryOp { left, right, .. } => calls_window(left) || calls_window(right),
+        _ => false,
+    }
+}
+
 /// An array that is empty and never NULL: `json_array()`, or the text `[]` cast to JSON.
 fn is_empty_array(e: &Expr) -> bool {
     match e {
@@ -1153,12 +1210,10 @@ fn is_empty_array(e: &Expr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sqlparser::ast::Statement;
-    use sqlparser::dialect::MySqlDialect;
-    use sqlparser::parser::Parser;
+    use syntax::mysql::ast::Statement;
 
     fn query(sql: &str) -> Query {
-        let mut v = Parser::parse_sql(&MySqlDialect {}, sql).unwrap();
+        let mut v = crate::mysql::parse_default(sql).unwrap();
         let Statement::Query(q) = v.pop().unwrap() else { panic!("not a query") };
         *q
     }
@@ -1292,9 +1347,9 @@ mod tests {
     }
 
     #[test]
-    fn a_key_given_twice_holds_its_last_value() {
+    fn a_key_given_twice_stays_twice() {
         let plan = plan(&query("select json_object('id', u.id, 'name', u.name, 'id', u.email) as o from users u"), &Columns::new());
-        let fields = vec![("id".to_string(), Shape::Column { probe: 0, index: 2 }), ("name".to_string(), Shape::Column { probe: 0, index: 1 })];
+        let fields = vec![("id".to_string(), Shape::Column { probe: 0, index: 0 }), ("name".to_string(), Shape::Column { probe: 0, index: 1 }), ("id".to_string(), Shape::Column { probe: 0, index: 2 })];
         assert_eq!(plan.columns, vec![("o".to_string(), Shape::Object { fields, non_null: true })]);
     }
 
@@ -1370,7 +1425,6 @@ mod tests {
             "select (select count(u.name) from (select title from posts) p) as n from users u",
             "with Recent as (select name from posts) select (select count(name) from recent) as n from users u",
             "select (select count(title) from app.posts) as n from users u",
-            "select (select count(title) from posts p (a, b, c)) as n from users u",
             // A part of the call this does not read.
             "select (select count(case when title is null then 1 end) from posts) as n from users u",
             "select (select group_concat(name order by title) from posts) as n from users u",

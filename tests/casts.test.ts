@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { sqlModule } from "../src/loader.ts";
-import { DRIVERS, mysqlLive, INDEX, closeSessions, plain, mysqlDatabase } from "./helpers.ts";
+import { DRIVERS, mysqlLive, INDEX, MODULE, closeSessions, plain, mysqlDatabase } from "./helpers.ts";
 
 // A parameter's `::type` on MySQL and SQLite, which have no `::`: the build writes the dialect's
 // own cast, and the run time checks the value against the type, since both databases' casts turn
@@ -31,7 +31,7 @@ async function built(root: string, url: string, name: string, sql: string) {
   writeFileSync(join(root, ".env"), `DATABASE_URL=${url}\n`);
   const { code } = await sqlModule(file, sql);
   const out = join(root, `${name}.mjs`);
-  writeFileSync(out, code.replace(`from "reylo"`, `from ${JSON.stringify(INDEX)}`));
+  writeFileSync(out, code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
   const module = await import(pathToFileURL(out).href);
   const text = module.default.sql as string;
   const comment = `/*file='${name}.sql'*/`;
@@ -66,7 +66,10 @@ test("SQLite: a cast is SQLite's own, a date's to TEXT, JSON's through json(), a
     assert.deepEqual({ ...(await doc.query.run(db, { doc: { a: 5 }, inner: [1], text: "[1]" })) }, { a: 5, d: { d: [1], s: "[1]" } });
     const short = await built(root, url, "short", "select :s::varchar(3) as s, :x::real * 2 as x");
     await assert.rejects(short.query.run(db, { s: "abcd", x: 1 }), /Parameter "s" is varchar\(3\), at most 3 characters; got 4/);
-    await assert.rejects(short.query.run(db, { s: "abc", x: "2" }), /Parameter "x" is real, a finite number; got "2"/);
+    await assert.rejects(short.query.run(db, { s: "abc", x: "2" }), /Parameter "x" is real, a number other than NaN; got "2"/);
+    // A REAL holds the infinities, and SQLite stores NaN as NULL.
+    assert.deepEqual({ ...(await short.query.run(db, { s: "abc", x: -Infinity })) }, { s: "abc", x: -Infinity });
+    await assert.rejects(short.query.run(db, { s: "abc", x: NaN }), /Parameter "x" is real, a number other than NaN; got NaN/);
     assert.deepEqual({ ...(await short.query.run(db, { s: "abc", x: 1.25 })) }, { s: "abc", x: 2.5 });
     await assert.rejects(built(root, url, "flag", "select :b::boolean as b"), /SQLite has no boolean type/);
   } finally {
@@ -113,10 +116,10 @@ test("MySQL: a cast is MySQL's own, LIMIT and a text cast take the bare placehol
     const prefix = await built(root, url.href, "prefix", "select name from people where name like concat(:prefix::text, '%') and code <> :code::char(3) and uid <> :uid::uuid order by id");
     assert.equal(prefix.text, "select name from people where name like concat(?, '%') and code <> ? and uid <> ? order by id");
     // MySQL types the bare placeholder as a string, and the parameter keeps its cast.
-    assert.match(prefix.code, /"prefix":\{"type":\{"kind":"text","label":"varchar"\},"cast":"text","nullable":false\}/);
+    assert.match(prefix.code, /"prefix":\{"type":\{"kind":"text","label":"varchar"\},"kind":"text","cast":"text","nullable":false\}/);
     const alone = await built(root, url.href, "alone", "select :p::varchar(5) as p");
     assert.equal(alone.text, "select ? as p");
-    assert.match(alone.code, /"p":\{"type":\{"kind":"text","label":"varchar"\},"cast":"varchar\(5\)","nullable":false\}/);
+    assert.match(alone.code, /"p":\{"type":\{"kind":"text","label":"varchar"\},"kind":"text","cast":"varchar\(5\)","nullable":false\}/);
     assert.deepEqual({ ...(await alone.query.run(db, { p: "abc" })) }, { p: "abc" });
     assert.deepEqual(plain(await prefix.query.run(db, { prefix: "A", code: "ALN", uid: "c3d4e5f6-a7b8-4c9d-8e0f-1a2b3c4d5e03" })), [{ name: "Ada" }]);
     // The run time still checks the value against the cast.

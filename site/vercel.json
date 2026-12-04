@@ -57,7 +57,7 @@
         {
           "type": "header",
           "key": "accept",
-          "value": "^(?!.*text/html.*text/(?:x-)?markdown).*text/(?:x-)?markdown.*$"
+          "value": "^(?:(?!(?:^|,)\\s*text/html(?![^,]*;\\s*[qQ]\\s*=\\s*0(?:\\.0*)?(?=\\s*(?:;|,|$)))(?=\\s*(?:;|,|$))).)*(?:^|,)\\s*text/(?:x-)?markdown(?![^,]*;\\s*[qQ]\\s*=\\s*0(?:\\.0*)?(?=\\s*(?:;|,|$)))(?=\\s*(?:;|,|$)).*$"
         }
       ],
       "dest": "/play/api.md",
@@ -111,52 +111,329 @@
       }
     },
     {
-      "src": "^/$",
+      "src": "^/(?:docs/?)?$",
       "has": [
         {
           "type": "header",
           "key": "accept",
-          "value": "^(?!.*text/html.*text/(?:x-)?markdown).*text/(?:x-)?markdown.*$"
+          "value": "^(?:(?!(?:^|,)\\s*text/html(?![^,]*;\\s*[qQ]\\s*=\\s*0(?:\\.0*)?(?=\\s*(?:;|,|$)))(?=\\s*(?:;|,|$))).)*(?:^|,)\\s*text/(?:x-)?markdown(?![^,]*;\\s*[qQ]\\s*=\\s*0(?:\\.0*)?(?=\\s*(?:;|,|$)))(?=\\s*(?:;|,|$)).*$"
         }
       ],
-      "dest": "/index.md",
+      "dest": "/docs.md",
       "headers": {
         "Content-Type": "text/markdown; charset=utf-8",
         "Vary": "Accept"
       }
     },
     {
-      "src": "^/(typescript|rust|inference|configuration|compare|faq|postgres|mysql|sqlite|prisma)$",
+      "src": "^/docs/(typescript|rust|inference|configuration|compare|faq|cli|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|typedefs|migrate)/?$",
       "has": [
         {
           "type": "header",
           "key": "accept",
-          "value": "^(?!.*text/html.*text/(?:x-)?markdown).*text/(?:x-)?markdown.*$"
+          "value": "^(?:(?!(?:^|,)\\s*text/html(?![^,]*;\\s*[qQ]\\s*=\\s*0(?:\\.0*)?(?=\\s*(?:;|,|$)))(?=\\s*(?:;|,|$))).)*(?:^|,)\\s*text/(?:x-)?markdown(?![^,]*;\\s*[qQ]\\s*=\\s*0(?:\\.0*)?(?=\\s*(?:;|,|$)))(?=\\s*(?:;|,|$)).*$"
         }
       ],
-      "dest": "/$1.md",
+      "dest": "/docs/$1.md",
       "headers": {
         "Content-Type": "text/markdown; charset=utf-8",
         "Vary": "Accept"
       }
     },
     {
-      "src": "^/migrate/docs$",
+      "src": "^/docs/reylo/(cli)/?$",
       "has": [
         {
           "type": "header",
           "key": "accept",
-          "value": "^(?!.*text/html.*text/(?:x-)?markdown).*text/(?:x-)?markdown.*$"
+          "value": "^(?:(?!(?:^|,)\\s*text/html(?![^,]*;\\s*[qQ]\\s*=\\s*0(?:\\.0*)?(?=\\s*(?:;|,|$)))(?=\\s*(?:;|,|$))).)*(?:^|,)\\s*text/(?:x-)?markdown(?![^,]*;\\s*[qQ]\\s*=\\s*0(?:\\.0*)?(?=\\s*(?:;|,|$)))(?=\\s*(?:;|,|$)).*$"
         }
       ],
-      "dest": "/migrate.md",
+      "dest": "/docs/reylo/$1.md",
       "headers": {
         "Content-Type": "text/markdown; charset=utf-8",
         "Vary": "Accept"
+      }
+    },
+    {
+      "src": "^/docs/migrate/(usage|cli|compare)/?$",
+      "has": [
+        {
+          "type": "header",
+          "key": "accept",
+          "value": "^(?:(?!(?:^|,)\\s*text/html(?![^,]*;\\s*[qQ]\\s*=\\s*0(?:\\.0*)?(?=\\s*(?:;|,|$)))(?=\\s*(?:;|,|$))).)*(?:^|,)\\s*text/(?:x-)?markdown(?![^,]*;\\s*[qQ]\\s*=\\s*0(?:\\.0*)?(?=\\s*(?:;|,|$)))(?=\\s*(?:;|,|$)).*$"
+        }
+      ],
+      "dest": "/docs/migrate/$1.md",
+      "headers": {
+        "Content-Type": "text/markdown; charset=utf-8",
+        "Vary": "Accept"
+      }
+    },
+    {
+      "src": "^/migrate/?$",
+      "has": [
+        {
+          "type": "header",
+          "key": "accept",
+          "value": "^(?:(?!(?:^|,)\\s*text/html(?![^,]*;\\s*[qQ]\\s*=\\s*0(?:\\.0*)?(?=\\s*(?:;|,|$)))(?=\\s*(?:;|,|$))).)*(?:^|,)\\s*text/(?:x-)?markdown(?![^,]*;\\s*[qQ]\\s*=\\s*0(?:\\.0*)?(?=\\s*(?:;|,|$)))(?=\\s*(?:;|,|$)).*$"
+        }
+      ],
+      "dest": "/docs/migrate.md",
+      "headers": {
+        "Content-Type": "text/markdown; charset=utf-8",
+        "Vary": "Accept"
+      }
+    },
+    {
+      "src": "^/blog/?$",
+      "has": [
+        {
+          "type": "header",
+          "key": "accept",
+          "value": "^(?:(?!(?:^|,)\\s*text/html(?![^,]*;\\s*[qQ]\\s*=\\s*0(?:\\.0*)?(?=\\s*(?:;|,|$)))(?=\\s*(?:;|,|$))).)*(?:^|,)\\s*text/(?:x-)?markdown(?![^,]*;\\s*[qQ]\\s*=\\s*0(?:\\.0*)?(?=\\s*(?:;|,|$)))(?=\\s*(?:;|,|$)).*$"
+        }
+      ],
+      "dest": "/blog.md",
+      "headers": {
+        "Content-Type": "text/markdown; charset=utf-8",
+        "Vary": "Accept"
+      }
+    },
+    {
+      "src": "^/blog/([a-z0-9-]+)/?$",
+      "has": [
+        {
+          "type": "header",
+          "key": "accept",
+          "value": "^(?:(?!(?:^|,)\\s*text/html(?![^,]*;\\s*[qQ]\\s*=\\s*0(?:\\.0*)?(?=\\s*(?:;|,|$)))(?=\\s*(?:;|,|$))).)*(?:^|,)\\s*text/(?:x-)?markdown(?![^,]*;\\s*[qQ]\\s*=\\s*0(?:\\.0*)?(?=\\s*(?:;|,|$)))(?=\\s*(?:;|,|$)).*$"
+        }
+      ],
+      "dest": "/blog/$1.md",
+      "headers": {
+        "Content-Type": "text/markdown; charset=utf-8",
+        "Vary": "Accept"
+      }
+    },
+    {
+      "src": "^/(typescript|rust|inference|configuration|compare|faq|cli|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|typedefs)(?:/|/index\\.html)$",
+      "status": 308,
+      "headers": {
+        "Location": "/docs/$1"
+      }
+    },
+    {
+      "src": "^/migrate/docs(?:/|/index\\.html)$",
+      "status": 308,
+      "headers": {
+        "Location": "/docs/migrate"
+      }
+    },
+    {
+      "src": "^/migrate/(usage|cli|compare)(?:/|/index\\.html)$",
+      "status": 308,
+      "headers": {
+        "Location": "/docs/migrate/$1"
+      }
+    },
+    {
+      "src": "^/index\\.md/$",
+      "status": 308,
+      "headers": {
+        "Location": "/docs.md"
+      }
+    },
+    {
+      "src": "^/migrate-(usage|cli|compare)\\.md/$",
+      "status": 308,
+      "headers": {
+        "Location": "/docs/migrate/$1.md"
+      }
+    },
+    {
+      "src": "^/(typescript|rust|inference|configuration|compare|faq|cli|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|typedefs|migrate)\\.md/$",
+      "status": 308,
+      "headers": {
+        "Location": "/docs/$1.md"
       }
     }
   ],
   "redirects": [
+    {
+      "source": "/typescript",
+      "destination": "/docs/typescript",
+      "permanent": true
+    },
+    {
+      "source": "/rust",
+      "destination": "/docs/rust",
+      "permanent": true
+    },
+    {
+      "source": "/inference",
+      "destination": "/docs/inference",
+      "permanent": true
+    },
+    {
+      "source": "/compare",
+      "destination": "/docs/compare",
+      "permanent": true
+    },
+    {
+      "source": "/faq",
+      "destination": "/docs/faq",
+      "permanent": true
+    },
+    {
+      "source": "/migrate/docs",
+      "destination": "/docs/migrate",
+      "permanent": true
+    },
+    {
+      "source": "/migrate/usage",
+      "destination": "/docs/migrate/usage",
+      "permanent": true
+    },
+    {
+      "source": "/migrate/cli",
+      "destination": "/docs/migrate/cli",
+      "permanent": true
+    },
+    {
+      "source": "/migrate/compare",
+      "destination": "/docs/migrate/compare",
+      "permanent": true
+    },
+    {
+      "source": "/neon",
+      "destination": "/docs/neon",
+      "permanent": true
+    },
+    {
+      "source": "/supabase",
+      "destination": "/docs/supabase",
+      "permanent": true
+    },
+    {
+      "source": "/durable-objects",
+      "destination": "/docs/durable-objects",
+      "permanent": true
+    },
+    {
+      "source": "/planetscale",
+      "destination": "/docs/planetscale",
+      "permanent": true
+    },
+    {
+      "source": "/d1",
+      "destination": "/docs/d1",
+      "permanent": true
+    },
+    {
+      "source": "/turso",
+      "destination": "/docs/turso",
+      "permanent": true
+    },
+    {
+      "source": "/hyperdrive",
+      "destination": "/docs/hyperdrive",
+      "permanent": true
+    },
+    {
+      "source": "/vercel",
+      "destination": "/docs/vercel",
+      "permanent": true
+    },
+    {
+      "source": "/render",
+      "destination": "/docs/render",
+      "permanent": true
+    },
+    {
+      "source": "/kubernetes",
+      "destination": "/docs/kubernetes",
+      "permanent": true
+    },
+    {
+      "source": "/railway",
+      "destination": "/docs/railway",
+      "permanent": true
+    },
+    {
+      "source": "/fly",
+      "destination": "/docs/fly",
+      "permanent": true
+    },
+    {
+      "source": "/nextjs",
+      "destination": "/docs/nextjs",
+      "permanent": true
+    },
+    {
+      "source": "/deployment",
+      "destination": "/docs/deployment",
+      "permanent": true
+    },
+    {
+      "source": "/configuration",
+      "destination": "/docs/configuration",
+      "permanent": true
+    },
+    {
+      "source": "/cli",
+      "destination": "/docs/cli",
+      "permanent": true
+    },
+    {
+      "source": "/postgres",
+      "destination": "/docs/postgres",
+      "permanent": true
+    },
+    {
+      "source": "/mysql",
+      "destination": "/docs/mysql",
+      "permanent": true
+    },
+    {
+      "source": "/sqlite",
+      "destination": "/docs/sqlite",
+      "permanent": true
+    },
+    {
+      "source": "/clickhouse",
+      "destination": "/docs/clickhouse",
+      "permanent": true
+    },
+    {
+      "source": "/prisma",
+      "destination": "/docs/prisma",
+      "permanent": true
+    },
+    {
+      "source": "/drizzle",
+      "destination": "/docs/drizzle",
+      "permanent": true
+    },
+    {
+      "source": "/typedefs",
+      "destination": "/docs/typedefs",
+      "permanent": true
+    },
+    {
+      "source": "/index.md",
+      "destination": "/docs.md",
+      "permanent": true
+    },
+    {
+      "source": "/migrate-:sub(usage|cli|compare).md",
+      "destination": "/docs/migrate/:sub.md",
+      "permanent": true
+    },
+    {
+      "source": "/:page(typescript|rust|inference|configuration|compare|faq|cli|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|typedefs|migrate).md",
+      "destination": "/docs/:page.md",
+      "permanent": true
+    },
     {
       "source": "/duckdb",
       "destination": "/",
@@ -164,38 +441,139 @@
     },
     {
       "source": "/schema-changes",
-      "destination": "/typescript#when-the-schema-changes",
+      "destination": "/docs/typescript",
       "permanent": true
     },
     {
       "source": "/migrations",
-      "destination": "/migrate/docs",
+      "destination": "/docs/migrate",
       "permanent": true
     },
     {
       "source": "/cloudflare",
-      "destination": "/d1",
+      "destination": "/docs/d1",
       "permanent": true
     },
     {
       "source": "/usage",
-      "destination": "/typescript",
+      "destination": "/docs/typescript",
       "permanent": true
     },
     {
       "source": "/observability",
-      "destination": "/typescript#observability",
+      "destination": "/docs/typescript#observability",
       "permanent": true
     },
     {
       "source": "/opengraph-image",
       "destination": "/opengraph-image.png",
       "permanent": true
+    },
+    {
+      "source": "/ci",
+      "destination": "/docs/deployment",
+      "permanent": true
+    },
+    {
+      "source": "/hosted",
+      "destination": "/docs/neon",
+      "permanent": true
+    },
+    {
+      "source": "/rtd",
+      "destination": "/docs/typedefs",
+      "permanent": true
+    },
+    {
+      "source": "/details",
+      "destination": "/docs/configuration",
+      "permanent": true
     }
   ],
   "headers": [
     {
-      "source": "/:page(|postgres|mysql|sqlite|play)",
+      "source": "/:page(|docs|migrate|blog|play)",
+      "headers": [
+        {
+          "key": "Vary",
+          "value": "Accept"
+        }
+      ]
+    },
+    {
+      "source": "/:page(docs|migrate|blog)/",
+      "headers": [
+        {
+          "key": "Vary",
+          "value": "Accept"
+        }
+      ]
+    },
+    {
+      "source": "/docs/:page(typescript|rust|inference|configuration|compare|faq|cli|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|typedefs|migrate)",
+      "headers": [
+        {
+          "key": "Vary",
+          "value": "Accept"
+        }
+      ]
+    },
+    {
+      "source": "/docs/:page(typescript|rust|inference|configuration|compare|faq|cli|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|typedefs|migrate)/",
+      "headers": [
+        {
+          "key": "Vary",
+          "value": "Accept"
+        }
+      ]
+    },
+    {
+      "source": "/docs/reylo/:sub(cli)",
+      "headers": [
+        {
+          "key": "Vary",
+          "value": "Accept"
+        }
+      ]
+    },
+    {
+      "source": "/docs/reylo/:sub(cli)/",
+      "headers": [
+        {
+          "key": "Vary",
+          "value": "Accept"
+        }
+      ]
+    },
+    {
+      "source": "/docs/migrate/:sub(usage|cli|compare)",
+      "headers": [
+        {
+          "key": "Vary",
+          "value": "Accept"
+        }
+      ]
+    },
+    {
+      "source": "/docs/migrate/:sub(usage|cli|compare)/",
+      "headers": [
+        {
+          "key": "Vary",
+          "value": "Accept"
+        }
+      ]
+    },
+    {
+      "source": "/blog/:slug",
+      "headers": [
+        {
+          "key": "Vary",
+          "value": "Accept"
+        }
+      ]
+    },
+    {
+      "source": "/blog/:slug/",
       "headers": [
         {
           "key": "Vary",

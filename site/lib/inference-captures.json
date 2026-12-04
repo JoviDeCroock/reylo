@@ -1,6 +1,53 @@
 {
   "$comment": "Written by `nub run capture` (scripts/capture-types.ts): each inference card statement's type descriptor and Rust types. Read by lib/remark-mapper.ts. Never edit by hand.",
   "postgres": {
+    "active_authors.sql": {
+      "bafeebf9018db1f5": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "min",
+              "type": {
+                "kind": "integer",
+                "bits": 32,
+                "label": "int4"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "name",
+                "type": {
+                  "kind": "text",
+                  "code_points": [
+                    [
+                      1,
+                      1114111
+                    ]
+                  ],
+                  "label": "text"
+                }
+              },
+              {
+                "name": "post_count",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int4"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "Query { min: i32 }",
+          "returns": "Vec<{ name: String, post_count: i32 }>"
+        }
+      }
+    },
     "author_with_posts.sql": {
       "50aaf89d157a1a17": {
         "descriptor": {
@@ -101,6 +148,50 @@
         "rust": {
           "params": "Query { id: &'a str }",
           "returns": "Option<{\n    id: String,\n    name: Option<String>,\n    posts: Json<Vec<PostsItem>>,\n}>\n\npub struct PostsItem {\n    pub id: String,\n    pub title: String,\n}"
+        }
+      }
+    },
+    "create_user.sql": {
+      "028c112d0158d82c": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "name",
+              "type": {
+                "kind": "text",
+                "code_points": [
+                  [
+                    1,
+                    1114111
+                  ]
+                ],
+                "label": "text"
+              }
+            },
+            {
+              "name": "email",
+              "type": {
+                "kind": "text",
+                "code_points": [
+                  [
+                    1,
+                    1114111
+                  ]
+                ],
+                "label": "text"
+              },
+              "nullable": true
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "none",
+            "columns": []
+          }
+        },
+        "rust": {
+          "params": "Query { name: &'a str, email: Option<&'a str> }",
+          "returns": "u64"
         }
       }
     },
@@ -296,6 +387,459 @@
         }
       }
     },
+    "drizzle_dashboard_counts.sql": {
+      "d42fd1dfcb3b7788": {
+        "descriptor": {
+          "params": [],
+          "result": {
+            "kind": "table",
+            "cardinality": "one",
+            "columns": [
+              {
+                "name": "users",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int4"
+                }
+              },
+              {
+                "name": "published",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int4"
+                }
+              },
+              {
+                "name": "drafts",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int4"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "pub struct Query;",
+          "returns": "{ users: i32, published: i32, drafts: i32 }"
+        }
+      }
+    },
+    "drizzle_get_user.sql": {
+      "9251caaaaca67d16": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "id",
+              "type": {
+                "kind": "text",
+                "code_points": [
+                  [
+                    1,
+                    1114111
+                  ]
+                ],
+                "label": "text"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "at_most_one",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "text",
+                  "code_points": [
+                    [
+                      1,
+                      1114111
+                    ]
+                  ],
+                  "label": "text"
+                }
+              },
+              {
+                "name": "email",
+                "type": {
+                  "kind": "text",
+                  "code_points": [
+                    [
+                      1,
+                      1114111
+                    ]
+                  ],
+                  "label": "text"
+                }
+              },
+              {
+                "name": "name",
+                "type": {
+                  "kind": "text",
+                  "code_points": [
+                    [
+                      1,
+                      1114111
+                    ]
+                  ],
+                  "label": "text"
+                },
+                "nullable": true
+              },
+              {
+                "name": "role",
+                "type": {
+                  "kind": "enum",
+                  "type": {
+                    "kind": "text"
+                  },
+                  "values": [
+                    {
+                      "value": "admin"
+                    },
+                    {
+                      "value": "member"
+                    }
+                  ],
+                  "label": "public.role"
+                }
+              },
+              {
+                "name": "status",
+                "type": {
+                  "kind": "enum",
+                  "type": {
+                    "kind": "text",
+                    "code_points": [
+                      [
+                        1,
+                        1114111
+                      ]
+                    ],
+                    "label": "text"
+                  },
+                  "values": [
+                    {
+                      "value": "active"
+                    },
+                    {
+                      "value": "banned"
+                    }
+                  ]
+                }
+              },
+              {
+                "name": "settings",
+                "type": {
+                  "kind": "json",
+                  "schema": {
+                    "type": "object",
+                    "properties": {
+                      "theme": {
+                        "enum": [
+                          "dark",
+                          "light"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "theme"
+                    ],
+                    "additionalProperties": false,
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
+                  },
+                  "label": "jsonb"
+                },
+                "nullable": true
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "Query { id: &'a str }",
+          "returns": "Option<{\n    id: String,\n    email: String,\n    name: Option<String>,\n    role: Role,\n    status: Status,\n    settings: Option<Json<Settings>>,\n}>\n\npub enum Role {\n    Admin,\n    Member,\n}\n\npub enum Status {\n    Active,\n    Banned,\n}\n\npub struct Settings {\n    pub theme: String,\n}"
+        }
+      }
+    },
+    "drizzle_insert_posts.sql": {
+      "4fe152d5cd453d92": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "posts",
+              "type": {
+                "kind": "json",
+                "label": "jsonb"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "uuid",
+                  "label": "uuid"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "Query { posts: serde_json::Value }",
+          "returns": "Vec<{ id: uuid::Uuid }>"
+        }
+      }
+    },
+    "drizzle_insert_user_if_new.sql": {
+      "b936d818eaf1e495": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "email",
+              "type": {
+                "kind": "text",
+                "code_points": [
+                  [
+                    1,
+                    1114111
+                  ]
+                ],
+                "label": "text"
+              }
+            },
+            {
+              "name": "name",
+              "type": {
+                "kind": "text",
+                "code_points": [
+                  [
+                    1,
+                    1114111
+                  ]
+                ],
+                "label": "text"
+              },
+              "nullable": true
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "at_most_one",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "text",
+                  "code_points": [
+                    [
+                      1,
+                      1114111
+                    ]
+                  ],
+                  "label": "text"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "Query { email: &'a str, name: Option<&'a str> }",
+          "returns": "Option<{ id: String }>"
+        }
+      }
+    },
+    "drizzle_search_users.sql": {
+      "5c6fb906a8cc63fd": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "filters",
+              "type": {
+                "kind": "json",
+                "label": "jsonb"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "text",
+                  "code_points": [
+                    [
+                      1,
+                      1114111
+                    ]
+                  ],
+                  "label": "text"
+                }
+              },
+              {
+                "name": "email",
+                "type": {
+                  "kind": "text",
+                  "code_points": [
+                    [
+                      1,
+                      1114111
+                    ]
+                  ],
+                  "label": "text"
+                }
+              },
+              {
+                "name": "role",
+                "type": {
+                  "kind": "enum",
+                  "type": {
+                    "kind": "text"
+                  },
+                  "values": [
+                    {
+                      "value": "admin"
+                    },
+                    {
+                      "value": "member"
+                    }
+                  ],
+                  "label": "public.role"
+                }
+              }
+            ],
+            "unique": [
+              [
+                "id"
+              ],
+              [
+                "email"
+              ]
+            ]
+          }
+        },
+        "rust": {
+          "params": "Query { filters: serde_json::Value }",
+          "returns": "Vec<{ id: String, email: String, role: Role }>\n\npub enum Role {\n    Admin,\n    Member,\n}"
+        }
+      }
+    },
+    "drizzle_user_with_posts.sql": {
+      "2d591742456ce733": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "id",
+              "type": {
+                "kind": "text",
+                "code_points": [
+                  [
+                    1,
+                    1114111
+                  ]
+                ],
+                "label": "text"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "at_most_one",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "text",
+                  "code_points": [
+                    [
+                      1,
+                      1114111
+                    ]
+                  ],
+                  "label": "text"
+                }
+              },
+              {
+                "name": "name",
+                "type": {
+                  "kind": "text",
+                  "code_points": [
+                    [
+                      1,
+                      1114111
+                    ]
+                  ],
+                  "label": "text"
+                },
+                "nullable": true
+              },
+              {
+                "name": "posts",
+                "type": {
+                  "kind": "json",
+                  "content": {
+                    "type": {
+                      "kind": "array",
+                      "element": {
+                        "type": {
+                          "kind": "struct",
+                          "fields": [
+                            {
+                              "name": "id",
+                              "type": {
+                                "kind": "uuid",
+                                "label": "uuid"
+                              }
+                            },
+                            {
+                              "name": "title",
+                              "type": {
+                                "kind": "text",
+                                "code_points": [
+                                  [
+                                    1,
+                                    1114111
+                                  ]
+                                ],
+                                "label": "text"
+                              }
+                            },
+                            {
+                              "name": "createdAt",
+                              "type": {
+                                "kind": "instant",
+                                "tick": "1/1000000",
+                                "min": "-4713-11-24T00:00:00Z",
+                                "max": "+294276-12-31T23:59:59.999999Z",
+                                "infinity": true,
+                                "label": "timestamptz"
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  },
+                  "label": "jsonb"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "Query { id: &'a str }",
+          "returns": "Option<{\n    id: String,\n    name: Option<String>,\n    posts: Json<Vec<PostsItem>>,\n}>\n\npub struct PostsItem {\n    pub id: String,\n    pub title: String,\n    pub createdAt: String,\n}"
+        }
+      }
+    },
     "get_user.sql": {
       "d20ef17d86b8b9ce": {
         "descriptor": {
@@ -358,7 +902,7 @@
       }
     },
     "inferred_create_user.sql": {
-      "64c49fd060c7b41a": {
+      "faee5b8be92dd75a": {
         "descriptor": {
           "params": [
             {
@@ -386,18 +930,42 @@
                   "bits": 32,
                   "label": "int4"
                 }
+              },
+              {
+                "name": "name",
+                "type": {
+                  "kind": "text",
+                  "code_points": [
+                    [
+                      1,
+                      1114111
+                    ]
+                  ],
+                  "label": "text"
+                }
+              },
+              {
+                "name": "created_at",
+                "type": {
+                  "kind": "instant",
+                  "tick": "1/1000000",
+                  "min": "-4713-11-24T00:00:00Z",
+                  "max": "+294276-12-31T23:59:59.999999Z",
+                  "infinity": true,
+                  "label": "timestamptz"
+                }
               }
             ]
           }
         },
         "rust": {
           "params": "Query { name: &'a str }",
-          "returns": "{ id: i32 }"
+          "returns": "{\n    id: i32,\n    name: String,\n    created_at: chrono::DateTime<chrono::Utc>,\n}"
         }
       }
     },
     "inferred_event_kinds.sql": {
-      "0555e510293dd913": {
+      "7f2ec0dab6b0fa00": {
         "descriptor": {
           "params": [
             {
@@ -436,8 +1004,12 @@
                     "label": "text"
                   },
                   "values": [
-                    "click",
-                    "key"
+                    {
+                      "value": "click"
+                    },
+                    {
+                      "value": "key"
+                    }
                   ]
                 }
               }
@@ -463,7 +1035,7 @@
       }
     },
     "inferred_event_payloads_union.sql": {
-      "062e21fffc127b32": {
+      "9f5105fc912c52af": {
         "descriptor": {
           "params": [
             {
@@ -549,7 +1121,7 @@
       }
     },
     "inferred_event_payloads.sql": {
-      "bb1da72df4824bb5": {
+      "ec009d7ed61c2d8c": {
         "descriptor": {
           "params": [
             {
@@ -629,8 +1201,12 @@
                     "label": "text"
                   },
                   "values": [
-                    "user",
-                    "post"
+                    {
+                      "value": "user"
+                    },
+                    {
+                      "value": "post"
+                    }
                   ]
                 }
               },
@@ -748,61 +1324,6 @@
         "rust": {
           "params": "Query { user_id: Option<i32> }",
           "returns": "Vec<{ id: i32, title: String }>"
-        }
-      }
-    },
-    "inferred_published_titles.sql": {
-      "4f81e9d36bf72c73": {
-        "descriptor": {
-          "params": [
-            {
-              "name": "since",
-              "type": {
-                "kind": "instant",
-                "tick": "1/1000000",
-                "min": "-4713-11-24T00:00:00Z",
-                "max": "+294276-12-31T23:59:59.999999Z",
-                "infinity": true,
-                "label": "timestamptz"
-              }
-            }
-          ],
-          "result": {
-            "kind": "table",
-            "cardinality": "many",
-            "columns": [
-              {
-                "name": "name",
-                "type": {
-                  "kind": "text",
-                  "code_points": [
-                    [
-                      1,
-                      1114111
-                    ]
-                  ],
-                  "label": "text"
-                }
-              },
-              {
-                "name": "title",
-                "type": {
-                  "kind": "text",
-                  "code_points": [
-                    [
-                      1,
-                      1114111
-                    ]
-                  ],
-                  "label": "text"
-                }
-              }
-            ]
-          }
-        },
-        "rust": {
-          "params": "Query { since: chrono::DateTime<chrono::Utc> }",
-          "returns": "Vec<{ name: String, title: String }>"
         }
       }
     },
@@ -1006,8 +1527,12 @@
                   "kind": "text"
                 },
                 "values": [
-                  "admin",
-                  "member"
+                  {
+                    "value": "admin"
+                  },
+                  {
+                    "value": "member"
+                  }
                 ],
                 "label": "public.user_role"
               }
@@ -1141,59 +1666,6 @@
         }
       }
     },
-    "inferred_user_titles.sql": {
-      "9856e2a2e6b47666": {
-        "descriptor": {
-          "params": [
-            {
-              "name": "user_id",
-              "type": {
-                "kind": "integer",
-                "bits": 32,
-                "label": "int4"
-              }
-            }
-          ],
-          "result": {
-            "kind": "table",
-            "cardinality": "many",
-            "columns": [
-              {
-                "name": "name",
-                "type": {
-                  "kind": "text",
-                  "code_points": [
-                    [
-                      1,
-                      1114111
-                    ]
-                  ],
-                  "label": "text"
-                }
-              },
-              {
-                "name": "title",
-                "type": {
-                  "kind": "text",
-                  "code_points": [
-                    [
-                      1,
-                      1114111
-                    ]
-                  ],
-                  "label": "text"
-                },
-                "nullable": true
-              }
-            ]
-          }
-        },
-        "rust": {
-          "params": "Query { user_id: i32 }",
-          "returns": "Vec<{ name: String, title: Option<String> }>"
-        }
-      }
-    },
     "inferred_users.sql": {
       "9eaf2b67e1d7bd12": {
         "descriptor": {
@@ -1206,8 +1678,12 @@
                   "kind": "text"
                 },
                 "values": [
-                  "admin",
-                  "member"
+                  {
+                    "value": "admin"
+                  },
+                  {
+                    "value": "member"
+                  }
                 ],
                 "label": "public.user_role"
               }
@@ -1249,62 +1725,6 @@
         "rust": {
           "params": "Query { role: UserRole }\n\npub enum UserRole {\n    Admin,\n    Member,\n}",
           "returns": "Vec<{ id: i32, name: String }>"
-        }
-      }
-    },
-    "lateral_joins.sql": {
-      "f1f394fc0df8a2f0": {
-        "descriptor": {
-          "params": [],
-          "result": {
-            "kind": "table",
-            "cardinality": "many",
-            "columns": [
-              {
-                "name": "name",
-                "type": {
-                  "kind": "text",
-                  "code_points": [
-                    [
-                      1,
-                      1114111
-                    ]
-                  ],
-                  "label": "text"
-                }
-              },
-              {
-                "name": "title",
-                "type": {
-                  "kind": "text",
-                  "code_points": [
-                    [
-                      1,
-                      1114111
-                    ]
-                  ],
-                  "label": "text"
-                },
-                "nullable": true
-              },
-              {
-                "name": "published_at",
-                "type": {
-                  "kind": "instant",
-                  "tick": "1/1000000",
-                  "min": "-4713-11-24T00:00:00Z",
-                  "max": "+294276-12-31T23:59:59.999999Z",
-                  "infinity": true,
-                  "label": "timestamptz"
-                },
-                "nullable": true
-              }
-            ]
-          }
-        },
-        "rust": {
-          "params": "pub struct Query;",
-          "returns": "Vec<{\n    name: String,\n    title: Option<String>,\n    published_at: Option<\n        chrono::DateTime<chrono::Utc>,\n    >,\n}>"
         }
       }
     },
@@ -1587,8 +2007,12 @@
                     "label": "text"
                   },
                   "values": [
-                    "click",
-                    "key"
+                    {
+                      "value": "click"
+                    },
+                    {
+                      "value": "key"
+                    }
                   ]
                 }
               },
@@ -1632,8 +2056,12 @@
                   "label": "text"
                 },
                 "values": [
-                  "click",
-                  "key"
+                  {
+                    "value": "click"
+                  },
+                  {
+                    "value": "key"
+                  }
                 ]
               }
             },
@@ -1855,8 +2283,12 @@
                   "kind": "text"
                 },
                 "values": [
-                  "admin",
-                  "member"
+                  {
+                    "value": "admin"
+                  },
+                  {
+                    "value": "member"
+                  }
                 ],
                 "label": "public.user_role"
               },
@@ -1902,6 +2334,45 @@
         }
       }
     },
+    "post_counts.sql": {
+      "2844e34985b558c4": {
+        "descriptor": {
+          "params": [],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "name",
+                "type": {
+                  "kind": "text",
+                  "code_points": [
+                    [
+                      1,
+                      1114111
+                    ]
+                  ],
+                  "label": "text"
+                }
+              },
+              {
+                "name": "post_count",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int4"
+                },
+                "nullable": true
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "pub struct Query;",
+          "returns": "Vec<{ name: String, post_count: Option<i32> }>"
+        }
+      }
+    },
     "post_total.sql": {
       "42b8e0b1487300ef": {
         "descriptor": {
@@ -1933,6 +2404,79 @@
         "rust": {
           "params": "Query { user_id: i32 }",
           "returns": "{ count: i32 }"
+        }
+      }
+    },
+    "prisma_search_users.sql": {
+      "8df784e02ab7054b": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "filters",
+              "type": {
+                "kind": "json",
+                "label": "jsonb"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "text",
+                  "code_points": [
+                    [
+                      1,
+                      1114111
+                    ]
+                  ],
+                  "label": "text"
+                }
+              },
+              {
+                "name": "email",
+                "type": {
+                  "kind": "text",
+                  "code_points": [
+                    [
+                      1,
+                      1114111
+                    ]
+                  ],
+                  "label": "text"
+                }
+              },
+              {
+                "name": "name",
+                "type": {
+                  "kind": "text",
+                  "code_points": [
+                    [
+                      1,
+                      1114111
+                    ]
+                  ],
+                  "label": "text"
+                },
+                "nullable": true
+              }
+            ],
+            "unique": [
+              [
+                "id"
+              ],
+              [
+                "email"
+              ]
+            ]
+          }
+        },
+        "rust": {
+          "params": "Query { filters: serde_json::Value }",
+          "returns": "Vec<{\n    id: String,\n    email: String,\n    name: Option<String>,\n}>"
         }
       }
     },
@@ -2001,29 +2545,13 @@
       }
     },
     "record_order.sql": {
-      "9f504f6de8295fd6": {
+      "a68247b944bf5697": {
         "descriptor": {
           "params": [
             {
               "name": "order",
               "type": {
                 "kind": "json",
-                "schema": {
-                  "type": "object",
-                  "properties": {
-                    "x": {
-                      "type": "integer"
-                    },
-                    "y": {
-                      "type": "integer"
-                    },
-                    "code": {
-                      "type": "string"
-                    }
-                  },
-                  "additionalProperties": true,
-                  "$schema": "https://json-schema.org/draft/2020-12/schema"
-                },
                 "label": "json"
               }
             }
@@ -2035,7 +2563,7 @@
           }
         },
         "rust": {
-          "params": "Query { order: Json<Order> }\n\npub struct Order {\n    pub x: Option<i64>,\n    pub y: Option<i64>,\n    pub code: Option<String>,\n    pub additional_properties: serde_json::Map<\n        String,\n        serde_json::Value,\n    >,\n}",
+          "params": "Query { order: serde_json::Value }",
           "returns": "u64"
         }
       }
@@ -2098,22 +2626,9 @@
       }
     },
     "returned_values.sql": {
-      "685d2c74e7d2c4c2": {
+      "5ff6ebcd6a8e2da0": {
         "descriptor": {
           "params": [
-            {
-              "name": "email",
-              "type": {
-                "kind": "text",
-                "code_points": [
-                  [
-                    1,
-                    1114111
-                  ]
-                ],
-                "label": "text"
-              }
-            },
             {
               "name": "id",
               "type": {
@@ -2128,24 +2643,30 @@
             "cardinality": "at_most_one",
             "columns": [
               {
-                "name": "email",
+                "name": "id",
                 "type": {
-                  "kind": "text",
-                  "code_points": [
-                    [
-                      1,
-                      1114111
-                    ]
-                  ],
-                  "label": "text"
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int4"
+                }
+              },
+              {
+                "name": "published_at",
+                "type": {
+                  "kind": "instant",
+                  "tick": "1/1000000",
+                  "min": "-4713-11-24T00:00:00Z",
+                  "max": "+294276-12-31T23:59:59.999999Z",
+                  "infinity": true,
+                  "label": "timestamptz"
                 }
               }
             ]
           }
         },
         "rust": {
-          "params": "Query { email: &'a str, id: i32 }",
-          "returns": "Option<{ email: String }>"
+          "params": "Query { id: i32 }",
+          "returns": "Option<{\n    id: i32,\n    published_at: chrono::DateTime<chrono::Utc>,\n}>"
         }
       }
     },
@@ -2190,7 +2711,7 @@
       }
     },
     "search_posts.sql": {
-      "ae23b3ca05dde291": {
+      "47007910993484e3": {
         "descriptor": {
           "params": [
             {
@@ -2389,7 +2910,7 @@
       }
     },
     "upserts.sql": {
-      "dabc9c36caed9bf9": {
+      "ec978ac8b58e25f3": {
         "descriptor": {
           "params": [
             {
@@ -2453,6 +2974,56 @@
         }
       }
     },
+    "user_stats.sql": {
+      "745c6498bbc8c764": {
+        "descriptor": {
+          "params": [],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "name",
+                "type": {
+                  "kind": "text",
+                  "code_points": [
+                    [
+                      1,
+                      1114111
+                    ]
+                  ],
+                  "label": "text"
+                }
+              },
+              {
+                "name": "post_count",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int4"
+                }
+              },
+              {
+                "name": "last_posted_at",
+                "type": {
+                  "kind": "instant",
+                  "tick": "1/1000000",
+                  "min": "-4713-11-24T00:00:00Z",
+                  "max": "+294276-12-31T23:59:59.999999Z",
+                  "infinity": true,
+                  "label": "timestamptz"
+                },
+                "nullable": true
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "pub struct Query;",
+          "returns": "Vec<{\n    name: String,\n    post_count: i32,\n    last_posted_at: Option<\n        chrono::DateTime<chrono::Utc>,\n    >,\n}>"
+        }
+      }
+    },
     "users_by_ids.sql": {
       "c1c1e44e4105bbf6": {
         "descriptor": {
@@ -2507,7 +3078,7 @@
           }
         },
         "rust": {
-          "params": "Query { ids: Vec<Option<i32>> }",
+          "params": "Query { ids: Vec<i32> }",
           "returns": "Vec<{ id: i32, name: String }>"
         }
       }
@@ -2696,7 +3267,7 @@
       }
     },
     "window_functions.sql": {
-      "2af3718689994aa3": {
+      "9150c2eaa1f79984": {
         "descriptor": {
           "params": [],
           "result": {
@@ -2733,7 +3304,7 @@
                 }
               },
               {
-                "name": "prev",
+                "name": "prev_title",
                 "type": {
                   "kind": "text",
                   "code_points": [
@@ -2756,12 +3327,95 @@
         },
         "rust": {
           "params": "pub struct Query;",
-          "returns": "Vec<{\n    id: i32,\n    title: String,\n    n: i64,\n    prev: Option<String>,\n}>"
+          "returns": "Vec<{\n    id: i32,\n    title: String,\n    n: i64,\n    prev_title: Option<String>,\n}>"
         }
       }
     }
   },
   "mysql": {
+    "active_authors.sql": {
+      "3cb7c72071af185b": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "min",
+              "type": {
+                "kind": "integer",
+                "bits": 32
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "name",
+                "type": {
+                  "kind": "text",
+                  "size": {
+                    "max": 65535
+                  },
+                  "label": "text"
+                }
+              },
+              {
+                "name": "post_count",
+                "type": {
+                  "kind": "integer",
+                  "bits": 64,
+                  "label": "bigint"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "Query { min: i32 }",
+          "returns": "Vec<{ name: String, post_count: i64 }>"
+        }
+      }
+    },
+    "create_user.sql": {
+      "028c112d0158d82c": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "name",
+              "type": {
+                "kind": "text",
+                "encoding": "UTF-8",
+                "size": {
+                  "unit": "byte",
+                  "max": 65535
+                },
+                "label": "text"
+              }
+            },
+            {
+              "name": "email",
+              "type": {
+                "kind": "text",
+                "size": {
+                  "max": 255
+                },
+                "label": "varchar"
+              },
+              "nullable": true
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "none",
+            "columns": []
+          }
+        },
+        "rust": {
+          "params": "Query { name: &'a str, email: Option<&'a str> }",
+          "returns": "u64"
+        }
+      }
+    },
     "create_users.sql": {
       "05b19db9ee7b07a7": {
         "descriptor": {
@@ -2921,7 +3575,7 @@
       }
     },
     "inferred_event_payloads_union.sql": {
-      "e7414869b46dd28a": {
+      "43a1cc6b7f0d887e": {
         "descriptor": {
           "params": [
             {
@@ -3006,7 +3660,7 @@
       }
     },
     "inferred_event_payloads.sql": {
-      "2c56b1677cb4d487": {
+      "2b4e2a10109417ca": {
         "descriptor": {
           "params": [
             {
@@ -3079,8 +3733,12 @@
                     "label": "varchar"
                   },
                   "values": [
-                    "user",
-                    "post"
+                    {
+                      "value": "user"
+                    },
+                    {
+                      "value": "post"
+                    }
                   ]
                 }
               },
@@ -3193,57 +3851,6 @@
         "rust": {
           "params": "Query { user_id: Option<i32> }",
           "returns": "Vec<{ id: i32, title: String }>"
-        }
-      }
-    },
-    "inferred_published_titles.sql": {
-      "4f81e9d36bf72c73": {
-        "descriptor": {
-          "params": [
-            {
-              "name": "since",
-              "type": {
-                "kind": "datetime",
-                "tick": "1/1000000",
-                "min": "0000-01-01T00:00:00",
-                "label": "datetime"
-              }
-            }
-          ],
-          "result": {
-            "kind": "table",
-            "cardinality": "many",
-            "columns": [
-              {
-                "name": "name",
-                "type": {
-                  "kind": "text",
-                  "encoding": "UTF-8",
-                  "size": {
-                    "unit": "byte",
-                    "max": 65535
-                  },
-                  "label": "text"
-                }
-              },
-              {
-                "name": "title",
-                "type": {
-                  "kind": "text",
-                  "encoding": "UTF-8",
-                  "size": {
-                    "unit": "byte",
-                    "max": 65535
-                  },
-                  "label": "text"
-                }
-              }
-            ]
-          }
-        },
-        "rust": {
-          "params": "Query { since: chrono::NaiveDateTime }",
-          "returns": "Vec<{ name: String, title: String }>"
         }
       }
     },
@@ -3385,8 +3992,12 @@
                   "kind": "text"
                 },
                 "values": [
-                  "admin",
-                  "member"
+                  {
+                    "value": "admin"
+                  },
+                  {
+                    "value": "member"
+                  }
                 ],
                 "label": "enum"
               }
@@ -3506,56 +4117,6 @@
         }
       }
     },
-    "inferred_user_titles.sql": {
-      "9856e2a2e6b47666": {
-        "descriptor": {
-          "params": [
-            {
-              "name": "user_id",
-              "type": {
-                "kind": "integer",
-                "bits": 32
-              }
-            }
-          ],
-          "result": {
-            "kind": "table",
-            "cardinality": "many",
-            "columns": [
-              {
-                "name": "name",
-                "type": {
-                  "kind": "text",
-                  "encoding": "UTF-8",
-                  "size": {
-                    "unit": "byte",
-                    "max": 65535
-                  },
-                  "label": "text"
-                }
-              },
-              {
-                "name": "title",
-                "type": {
-                  "kind": "text",
-                  "encoding": "UTF-8",
-                  "size": {
-                    "unit": "byte",
-                    "max": 65535
-                  },
-                  "label": "text"
-                },
-                "nullable": true
-              }
-            ]
-          }
-        },
-        "rust": {
-          "params": "Query { user_id: i32 }",
-          "returns": "Vec<{ name: String, title: Option<String> }>"
-        }
-      }
-    },
     "inferred_users.sql": {
       "9eaf2b67e1d7bd12": {
         "descriptor": {
@@ -3568,8 +4129,12 @@
                   "kind": "text"
                 },
                 "values": [
-                  "admin",
-                  "member"
+                  {
+                    "value": "admin"
+                  },
+                  {
+                    "value": "member"
+                  }
                 ],
                 "label": "enum"
               }
@@ -3605,54 +4170,6 @@
         "rust": {
           "params": "Query { role: Role }\n\npub enum Role {\n    Admin,\n    Member,\n}",
           "returns": "Vec<{ id: i32, name: String }>"
-        }
-      }
-    },
-    "lateral_joins.sql": {
-      "1d21787bcc020fee": {
-        "descriptor": {
-          "params": [],
-          "result": {
-            "kind": "table",
-            "cardinality": "many",
-            "columns": [
-              {
-                "name": "name",
-                "type": {
-                  "kind": "text",
-                  "size": {
-                    "max": 65535
-                  },
-                  "label": "text"
-                }
-              },
-              {
-                "name": "title",
-                "type": {
-                  "kind": "text",
-                  "size": {
-                    "max": 65535
-                  },
-                  "label": "text"
-                },
-                "nullable": true
-              },
-              {
-                "name": "published_at",
-                "type": {
-                  "kind": "datetime",
-                  "tick": "1",
-                  "min": "0000-01-01T00:00:00",
-                  "label": "datetime"
-                },
-                "nullable": true
-              }
-            ]
-          }
-        },
-        "rust": {
-          "params": "pub struct Query;",
-          "returns": "Vec<{\n    name: String,\n    title: Option<String>,\n    published_at: Option<chrono::NaiveDateTime>,\n}>"
         }
       }
     },
@@ -3892,6 +4409,42 @@
         }
       }
     },
+    "post_counts.sql": {
+      "efaa7eb28b711555": {
+        "descriptor": {
+          "params": [],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "name",
+                "type": {
+                  "kind": "text",
+                  "size": {
+                    "max": 65535
+                  },
+                  "label": "text"
+                }
+              },
+              {
+                "name": "post_count",
+                "type": {
+                  "kind": "integer",
+                  "bits": 64,
+                  "label": "bigint"
+                },
+                "nullable": true
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "pub struct Query;",
+          "returns": "Vec<{ name: String, post_count: Option<i64> }>"
+        }
+      }
+    },
     "post_total.sql": {
       "d8d4f2d808db4b46": {
         "descriptor": {
@@ -3973,7 +4526,7 @@
       }
     },
     "record_order.sql": {
-      "9f504f6de8295fd6": {
+      "ac5a2fdda2b33a49": {
         "descriptor": {
           "params": [
             {
@@ -4040,7 +4593,7 @@
       }
     },
     "search_posts.sql": {
-      "136e6b52ddb89cb5": {
+      "7c0f1168c1ce278d": {
         "descriptor": {
           "params": [
             {
@@ -4132,6 +4685,53 @@
         "rust": {
           "params": "Query { sort: &'a str }",
           "returns": "Vec<{ id: i32, name: String }>"
+        }
+      }
+    },
+    "user_stats.sql": {
+      "bc864e60941b0bc8": {
+        "descriptor": {
+          "params": [],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "name",
+                "type": {
+                  "kind": "text",
+                  "encoding": "UTF-8",
+                  "size": {
+                    "unit": "byte",
+                    "max": 65535
+                  },
+                  "label": "text"
+                }
+              },
+              {
+                "name": "post_count",
+                "type": {
+                  "kind": "integer",
+                  "bits": 64,
+                  "label": "bigint"
+                }
+              },
+              {
+                "name": "last_posted_at",
+                "type": {
+                  "kind": "datetime",
+                  "tick": "1/1000000",
+                  "min": "0000-01-01T00:00:00",
+                  "label": "datetime"
+                },
+                "nullable": true
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "pub struct Query;",
+          "returns": "Vec<{\n    name: String,\n    post_count: i64,\n    last_posted_at: Option<chrono::NaiveDateTime>,\n}>"
         }
       }
     },
@@ -4294,7 +4894,7 @@
       }
     },
     "window_functions.sql": {
-      "2af3718689994aa3": {
+      "9150c2eaa1f79984": {
         "descriptor": {
           "params": [],
           "result": {
@@ -4331,7 +4931,7 @@
                 }
               },
               {
-                "name": "prev",
+                "name": "prev_title",
                 "type": {
                   "kind": "text",
                   "label": "text"
@@ -4343,12 +4943,87 @@
         },
         "rust": {
           "params": "pub struct Query;",
-          "returns": "Vec<{\n    id: i32,\n    title: String,\n    n: u64,\n    prev: Option<String>,\n}>"
+          "returns": "Vec<{\n    id: i32,\n    title: String,\n    n: u64,\n    prev_title: Option<String>,\n}>"
         }
       }
     }
   },
   "sqlite": {
+    "active_authors.sql": {
+      "3cb7c72071af185b": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "min",
+              "type": {
+                "kind": "integer",
+                "bits": 64
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "name",
+                "type": {
+                  "kind": "text",
+                  "encoding": "UTF-8",
+                  "ill_formed": true,
+                  "label": "TEXT"
+                }
+              },
+              {
+                "name": "post_count",
+                "type": {
+                  "kind": "integer",
+                  "bits": 64
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "Query { min: i64 }",
+          "returns": "Vec<{ name: String, post_count: i64 }>"
+        }
+      }
+    },
+    "create_user.sql": {
+      "028c112d0158d82c": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "name",
+              "type": {
+                "kind": "text",
+                "encoding": "UTF-8",
+                "ill_formed": true
+              }
+            },
+            {
+              "name": "email",
+              "type": {
+                "kind": "text",
+                "encoding": "UTF-8",
+                "ill_formed": true
+              },
+              "nullable": true
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "none",
+            "columns": []
+          }
+        },
+        "rust": {
+          "params": "Query { name: &'a str, email: Option<&'a str> }",
+          "returns": "u64"
+        }
+      }
+    },
     "create_users.sql": {
       "8304e463c82bd1a0": {
         "descriptor": {
@@ -4505,7 +5180,7 @@
       }
     },
     "inferred_create_user.sql": {
-      "64c49fd060c7b41a": {
+      "faee5b8be92dd75a": {
         "descriptor": {
           "params": [
             {
@@ -4528,13 +5203,31 @@
                   "bits": 64,
                   "label": "INTEGER"
                 }
+              },
+              {
+                "name": "name",
+                "type": {
+                  "kind": "text",
+                  "encoding": "UTF-8",
+                  "ill_formed": true,
+                  "label": "TEXT"
+                }
+              },
+              {
+                "name": "created_at",
+                "type": {
+                  "kind": "text",
+                  "encoding": "UTF-8",
+                  "ill_formed": true,
+                  "label": "TEXT"
+                }
               }
             ]
           }
         },
         "rust": {
           "params": "Query { name: &'a str }",
-          "returns": "{ id: i64 }"
+          "returns": "{ id: i64, name: String, created_at: String }"
         }
       }
     },
@@ -4556,8 +5249,12 @@
                     "ill_formed": true
                   },
                   "values": [
-                    "user",
-                    "post"
+                    {
+                      "value": "user"
+                    },
+                    {
+                      "value": "post"
+                    }
                   ]
                 }
               },
@@ -4659,50 +5356,6 @@
         "rust": {
           "params": "Query { user_id: Option<i64> }",
           "returns": "Vec<{ id: i64, title: String }>"
-        }
-      }
-    },
-    "inferred_published_titles.sql": {
-      "4f81e9d36bf72c73": {
-        "descriptor": {
-          "params": [
-            {
-              "name": "since",
-              "type": {
-                "kind": "text",
-                "encoding": "UTF-8",
-                "ill_formed": true
-              }
-            }
-          ],
-          "result": {
-            "kind": "table",
-            "cardinality": "many",
-            "columns": [
-              {
-                "name": "name",
-                "type": {
-                  "kind": "text",
-                  "encoding": "UTF-8",
-                  "ill_formed": true,
-                  "label": "TEXT"
-                }
-              },
-              {
-                "name": "title",
-                "type": {
-                  "kind": "text",
-                  "encoding": "UTF-8",
-                  "ill_formed": true,
-                  "label": "TEXT"
-                }
-              }
-            ]
-          }
-        },
-        "rust": {
-          "params": "Query { since: &'a str }",
-          "returns": "Vec<{ name: String, title: String }>"
         }
       }
     },
@@ -4938,50 +5591,6 @@
         "rust": {
           "params": "Query { since: &'a str }",
           "returns": "Vec<{ name: String, posts: Json<Vec<PostsItem>> }>\n\npub struct PostsItem {\n    pub id: i64,\n    pub title: String,\n}"
-        }
-      }
-    },
-    "inferred_user_titles.sql": {
-      "9856e2a2e6b47666": {
-        "descriptor": {
-          "params": [
-            {
-              "name": "user_id",
-              "type": {
-                "kind": "integer",
-                "bits": 64
-              }
-            }
-          ],
-          "result": {
-            "kind": "table",
-            "cardinality": "many",
-            "columns": [
-              {
-                "name": "name",
-                "type": {
-                  "kind": "text",
-                  "encoding": "UTF-8",
-                  "ill_formed": true,
-                  "label": "TEXT"
-                }
-              },
-              {
-                "name": "title",
-                "type": {
-                  "kind": "text",
-                  "encoding": "UTF-8",
-                  "ill_formed": true,
-                  "label": "TEXT"
-                },
-                "nullable": true
-              }
-            ]
-          }
-        },
-        "rust": {
-          "params": "Query { user_id: i64 }",
-          "returns": "Vec<{ name: String, title: Option<String> }>"
         }
       }
     },
@@ -5274,6 +5883,40 @@
         }
       }
     },
+    "post_counts.sql": {
+      "efaa7eb28b711555": {
+        "descriptor": {
+          "params": [],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "name",
+                "type": {
+                  "kind": "text",
+                  "encoding": "UTF-8",
+                  "ill_formed": true,
+                  "label": "TEXT"
+                }
+              },
+              {
+                "name": "post_count",
+                "type": {
+                  "kind": "integer",
+                  "bits": 64
+                },
+                "nullable": true
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "pub struct Query;",
+          "returns": "Vec<{ name: String, post_count: Option<i64> }>"
+        }
+      }
+    },
     "post_total.sql": {
       "d8d4f2d808db4b46": {
         "descriptor": {
@@ -5353,7 +5996,7 @@
       }
     },
     "record_order.sql": {
-      "9f504f6de8295fd6": {
+      "1e4e0c279a7d3857": {
         "descriptor": {
           "params": [
             {
@@ -5378,17 +6021,9 @@
       }
     },
     "returned_values.sql": {
-      "685d2c74e7d2c4c2": {
+      "8525b56829ebf681": {
         "descriptor": {
           "params": [
-            {
-              "name": "email",
-              "type": {
-                "kind": "text",
-                "encoding": "UTF-8",
-                "ill_formed": true
-              }
-            },
             {
               "name": "id",
               "type": {
@@ -5402,7 +6037,15 @@
             "cardinality": "at_most_one",
             "columns": [
               {
-                "name": "email",
+                "name": "id",
+                "type": {
+                  "kind": "integer",
+                  "bits": 64,
+                  "label": "INTEGER"
+                }
+              },
+              {
+                "name": "published_at",
                 "type": {
                   "kind": "text",
                   "encoding": "UTF-8",
@@ -5414,13 +6057,13 @@
           }
         },
         "rust": {
-          "params": "Query { email: &'a str, id: i64 }",
-          "returns": "Option<{ email: String }>"
+          "params": "Query { id: i64 }",
+          "returns": "Option<{ id: i64, published_at: String }>"
         }
       }
     },
     "search_posts.sql": {
-      "659d274b42ff57db": {
+      "5fabbe3b543873ad": {
         "descriptor": {
           "params": [
             {
@@ -5512,7 +6155,7 @@
       }
     },
     "upserts.sql": {
-      "dabc9c36caed9bf9": {
+      "ec978ac8b58e25f3": {
         "descriptor": {
           "params": [
             {
@@ -5559,6 +6202,48 @@
         "rust": {
           "params": "Query { name: &'a str, email: &'a str }",
           "returns": "{ id: i64, name: String }"
+        }
+      }
+    },
+    "user_stats.sql": {
+      "bc864e60941b0bc8": {
+        "descriptor": {
+          "params": [],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "name",
+                "type": {
+                  "kind": "text",
+                  "encoding": "UTF-8",
+                  "ill_formed": true,
+                  "label": "TEXT"
+                }
+              },
+              {
+                "name": "post_count",
+                "type": {
+                  "kind": "integer",
+                  "bits": 64
+                }
+              },
+              {
+                "name": "last_posted_at",
+                "type": {
+                  "kind": "text",
+                  "encoding": "UTF-8",
+                  "ill_formed": true
+                },
+                "nullable": true
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "pub struct Query;",
+          "returns": "Vec<{\n    name: String,\n    post_count: i64,\n    last_posted_at: Option<String>,\n}>"
         }
       }
     },
@@ -5707,7 +6392,7 @@
       }
     },
     "window_functions.sql": {
-      "2af3718689994aa3": {
+      "9150c2eaa1f79984": {
         "descriptor": {
           "params": [],
           "result": {
@@ -5739,7 +6424,7 @@
                 }
               },
               {
-                "name": "prev",
+                "name": "prev_title",
                 "type": {
                   "kind": "text",
                   "encoding": "UTF-8",
@@ -5752,7 +6437,1547 @@
         },
         "rust": {
           "params": "pub struct Query;",
-          "returns": "Vec<{\n    id: i64,\n    title: String,\n    n: i64,\n    prev: Option<String>,\n}>"
+          "returns": "Vec<{\n    id: i64,\n    title: String,\n    n: i64,\n    prev_title: Option<String>,\n}>"
+        }
+      }
+    }
+  },
+  "clickhouse": {
+    "create_user.sql": {
+      "cafa6cbd74b2cfb7": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "id",
+              "type": {
+                "kind": "integer",
+                "bits": 32,
+                "unsigned": true,
+                "label": "UInt32"
+              }
+            },
+            {
+              "name": "name",
+              "type": {
+                "kind": "text",
+                "encoding": "UTF-8",
+                "ill_formed": true,
+                "label": "String"
+              }
+            },
+            {
+              "name": "email",
+              "type": {
+                "kind": "text",
+                "encoding": "UTF-8",
+                "ill_formed": true,
+                "label": "String"
+              },
+              "nullable": true
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "none",
+            "columns": []
+          }
+        },
+        "rust": {
+          "error": "The Rust crate has no ClickHouse support yet: sqlx has no ClickHouse driver."
+        }
+      }
+    },
+    "get_user.sql": {
+      "93f8e7928d0434c8": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "id",
+              "type": {
+                "kind": "integer",
+                "bits": 32,
+                "unsigned": true,
+                "label": "UInt32"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "at_most_one",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "unsigned": true,
+                  "label": "UInt32"
+                }
+              },
+              {
+                "name": "name",
+                "type": {
+                  "kind": "text",
+                  "encoding": "UTF-8",
+                  "ill_formed": true,
+                  "label": "String"
+                }
+              },
+              {
+                "name": "email",
+                "type": {
+                  "kind": "text",
+                  "encoding": "UTF-8",
+                  "ill_formed": true,
+                  "label": "String"
+                },
+                "nullable": true
+              }
+            ]
+          }
+        },
+        "rust": {
+          "error": "The Rust crate has no ClickHouse support yet: sqlx has no ClickHouse driver."
+        }
+      }
+    }
+  },
+  "sqlserver": {
+    "active_authors.sql": {
+      "3b20229fcff03f7e": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "min",
+              "type": {
+                "kind": "integer",
+                "bits": 32,
+                "label": "int"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "name",
+                "type": {
+                  "kind": "text",
+                  "encoding": "UTF-16",
+                  "ill_formed": true,
+                  "size": {
+                    "unit": "code_unit",
+                    "max": 100
+                  },
+                  "label": "nvarchar"
+                }
+              },
+              {
+                "name": "post_count",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+        }
+      }
+    },
+    "create_user.sql": {
+      "3140332faf13ca41": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "name",
+              "type": {
+                "kind": "text",
+                "encoding": "UTF-16",
+                "ill_formed": true,
+                "size": {
+                  "unit": "code_unit",
+                  "max": 100
+                },
+                "label": "nvarchar"
+              }
+            },
+            {
+              "name": "email",
+              "type": {
+                "kind": "text",
+                "encoding": "UTF-16",
+                "ill_formed": true,
+                "size": {
+                  "unit": "code_unit",
+                  "max": 255
+                },
+                "label": "nvarchar"
+              },
+              "nullable": true
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "none",
+            "columns": []
+          }
+        },
+        "rust": {
+          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+        }
+      }
+    },
+    "create_users.sql": {
+      "74f5ab5f2b96eacf": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "users",
+              "type": {
+                "kind": "json",
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      },
+                      "email": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "name"
+                    ],
+                    "additionalProperties": true
+                  },
+                  "$schema": "https://json-schema.org/draft/2020-12/schema"
+                },
+                "label": "json"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+        }
+      }
+    },
+    "dashboard.sql": {
+      "b7cccbd1fdcce127": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "limit",
+              "type": {
+                "kind": "integer",
+                "bits": 32,
+                "label": "int"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "one",
+            "columns": [
+              {
+                "name": "user_count",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int"
+                }
+              },
+              {
+                "name": "post_count",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int"
+                }
+              },
+              {
+                "name": "recent_posts",
+                "type": {
+                  "kind": "json",
+                  "content": {
+                    "type": {
+                      "kind": "array",
+                      "element": {
+                        "type": {
+                          "kind": "struct",
+                          "fields": [
+                            {
+                              "name": "id",
+                              "type": {
+                                "kind": "integer",
+                                "bits": 32,
+                                "label": "int"
+                              }
+                            },
+                            {
+                              "name": "title",
+                              "type": {
+                                "kind": "text",
+                                "encoding": "UTF-16",
+                                "ill_formed": true,
+                                "size": {
+                                  "unit": "code_unit",
+                                  "max": 200
+                                },
+                                "label": "nvarchar"
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+        }
+      }
+    },
+    "get_user.sql": {
+      "9d03a7135789222d": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "id",
+              "type": {
+                "kind": "integer",
+                "bits": 32,
+                "label": "int"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "at_most_one",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int"
+                }
+              },
+              {
+                "name": "name",
+                "type": {
+                  "kind": "text",
+                  "encoding": "UTF-16",
+                  "ill_formed": true,
+                  "size": {
+                    "unit": "code_unit",
+                    "max": 100
+                  },
+                  "label": "nvarchar"
+                }
+              },
+              {
+                "name": "email",
+                "type": {
+                  "kind": "text",
+                  "encoding": "UTF-16",
+                  "ill_formed": true,
+                  "size": {
+                    "unit": "code_unit",
+                    "max": 255
+                  },
+                  "label": "nvarchar"
+                },
+                "nullable": true
+              }
+            ]
+          }
+        },
+        "rust": {
+          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+        }
+      }
+    },
+    "inferred_create_user.sql": {
+      "0f3dbd1fc997c008": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "name",
+              "type": {
+                "kind": "text",
+                "encoding": "UTF-16",
+                "ill_formed": true,
+                "size": {
+                  "unit": "code_unit",
+                  "max": 100
+                },
+                "label": "nvarchar"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "one",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int"
+                }
+              },
+              {
+                "name": "name",
+                "type": {
+                  "kind": "text",
+                  "encoding": "UTF-16",
+                  "ill_formed": true,
+                  "size": {
+                    "unit": "code_unit",
+                    "max": 100
+                  },
+                  "label": "nvarchar"
+                }
+              },
+              {
+                "name": "created_at",
+                "type": {
+                  "kind": "zoned_datetime",
+                  "tick": "1/1000",
+                  "offset_only": true,
+                  "label": "datetimeoffset"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+        }
+      }
+    },
+    "inferred_post_count.sql": {
+      "17b098b89924254c": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "user_id",
+              "type": {
+                "kind": "integer",
+                "bits": 32,
+                "label": "int"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "one",
+            "columns": [
+              {
+                "name": "posts",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+        }
+      }
+    },
+    "inferred_posts_by_user.sql": {
+      "4733fccdab91299e": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "user_id",
+              "type": {
+                "kind": "integer",
+                "bits": 32,
+                "label": "int"
+              },
+              "nullable": true
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int"
+                }
+              },
+              {
+                "name": "title",
+                "type": {
+                  "kind": "text",
+                  "encoding": "UTF-16",
+                  "ill_formed": true,
+                  "size": {
+                    "unit": "code_unit",
+                    "max": 200
+                  },
+                  "label": "nvarchar"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+        }
+      }
+    },
+    "inferred_rename_user.sql": {
+      "2c710d52afa4d371": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "name",
+              "type": {
+                "kind": "text",
+                "encoding": "UTF-16",
+                "ill_formed": true,
+                "size": {
+                  "unit": "code_unit",
+                  "max": 100
+                },
+                "label": "nvarchar"
+              }
+            },
+            {
+              "name": "id",
+              "type": {
+                "kind": "integer",
+                "bits": 32,
+                "label": "int"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "none",
+            "columns": []
+          }
+        },
+        "rust": {
+          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+        }
+      }
+    },
+    "inferred_search_users.sql": {
+      "df62f75ff6ffd13f": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "q",
+              "type": {
+                "kind": "text",
+                "encoding": "UTF-16",
+                "ill_formed": true,
+                "label": "nvarchar"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int"
+                }
+              },
+              {
+                "name": "name",
+                "type": {
+                  "kind": "text",
+                  "encoding": "UTF-16",
+                  "ill_formed": true,
+                  "size": {
+                    "unit": "code_unit",
+                    "max": 100
+                  },
+                  "label": "nvarchar"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+        }
+      }
+    },
+    "inferred_user_by_email.sql": {
+      "19550320f6addf3f": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "email",
+              "type": {
+                "kind": "text",
+                "encoding": "UTF-16",
+                "ill_formed": true,
+                "label": "nvarchar"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "at_most_one",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int"
+                }
+              },
+              {
+                "name": "name",
+                "type": {
+                  "kind": "text",
+                  "encoding": "UTF-16",
+                  "ill_formed": true,
+                  "size": {
+                    "unit": "code_unit",
+                    "max": 100
+                  },
+                  "label": "nvarchar"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+        }
+      }
+    },
+    "inferred_user_flags.sql": {
+      "05ec67ee254c5288": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "role",
+              "type": {
+                "kind": "text",
+                "encoding": "windows-1252",
+                "size": {
+                  "unit": "byte",
+                  "max": 10
+                },
+                "label": "varchar"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "name",
+                "type": {
+                  "kind": "text",
+                  "encoding": "UTF-16",
+                  "ill_formed": true,
+                  "size": {
+                    "unit": "code_unit",
+                    "max": 100
+                  },
+                  "label": "nvarchar"
+                }
+              },
+              {
+                "name": "email",
+                "type": {
+                  "kind": "text",
+                  "encoding": "UTF-16",
+                  "ill_formed": true,
+                  "size": {
+                    "unit": "code_unit",
+                    "max": 255
+                  },
+                  "label": "nvarchar"
+                }
+              },
+              {
+                "name": "has_posts",
+                "type": {
+                  "kind": "boolean",
+                  "label": "bit"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+        }
+      }
+    },
+    "inferred_user_posts.sql": {
+      "32444824d386905d": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "since",
+              "type": {
+                "kind": "zoned_datetime",
+                "tick": "1/1000",
+                "offset_only": true,
+                "label": "datetimeoffset"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "name",
+                "type": {
+                  "kind": "text",
+                  "encoding": "UTF-16",
+                  "ill_formed": true,
+                  "size": {
+                    "unit": "code_unit",
+                    "max": 100
+                  },
+                  "label": "nvarchar"
+                }
+              },
+              {
+                "name": "posts",
+                "type": {
+                  "kind": "json",
+                  "content": {
+                    "type": {
+                      "kind": "array",
+                      "element": {
+                        "type": {
+                          "kind": "struct",
+                          "fields": [
+                            {
+                              "name": "id",
+                              "type": {
+                                "kind": "integer",
+                                "bits": 32,
+                                "label": "int"
+                              }
+                            },
+                            {
+                              "name": "title",
+                              "type": {
+                                "kind": "text",
+                                "encoding": "UTF-16",
+                                "ill_formed": true,
+                                "size": {
+                                  "unit": "code_unit",
+                                  "max": 200
+                                },
+                                "label": "nvarchar"
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+        }
+      }
+    },
+    "inferred_users.sql": {
+      "e3d2a9535f381777": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "role",
+              "type": {
+                "kind": "text",
+                "encoding": "windows-1252",
+                "size": {
+                  "unit": "byte",
+                  "max": 10
+                },
+                "label": "varchar"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int"
+                }
+              },
+              {
+                "name": "name",
+                "type": {
+                  "kind": "text",
+                  "encoding": "UTF-16",
+                  "ill_formed": true,
+                  "size": {
+                    "unit": "code_unit",
+                    "max": 100
+                  },
+                  "label": "nvarchar"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+        }
+      }
+    },
+    "post_counts.sql": {
+      "efaa7eb28b711555": {
+        "descriptor": {
+          "params": [],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "name",
+                "type": {
+                  "kind": "text",
+                  "encoding": "UTF-16",
+                  "ill_formed": true,
+                  "size": {
+                    "unit": "code_unit",
+                    "max": 100
+                  },
+                  "label": "nvarchar"
+                }
+              },
+              {
+                "name": "post_count",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int"
+                },
+                "nullable": true
+              }
+            ]
+          }
+        },
+        "rust": {
+          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+        }
+      }
+    },
+    "post_total.sql": {
+      "5f02df84293e7b54": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "user_id",
+              "type": {
+                "kind": "integer",
+                "bits": 32,
+                "label": "int"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "one",
+            "columns": [
+              {
+                "name": "",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+        }
+      }
+    },
+    "record_click.sql": {
+      "6b5ff1ad636d53fe": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "payload",
+              "type": {
+                "kind": "json",
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "x": {
+                      "type": "integer"
+                    },
+                    "y": {
+                      "type": "integer"
+                    },
+                    "button": {
+                      "enum": [
+                        "left",
+                        "right"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "x",
+                    "y"
+                  ],
+                  "additionalProperties": true,
+                  "$schema": "https://json-schema.org/draft/2020-12/schema"
+                },
+                "label": "json"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "none",
+            "columns": []
+          }
+        },
+        "rust": {
+          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+        }
+      }
+    },
+    "record_events.sql": {
+      "ee7c7faedca006a3": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "events",
+              "type": {
+                "kind": "json",
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "kind": {
+                            "enum": [
+                              "click"
+                            ]
+                          },
+                          "x": {
+                            "type": "integer"
+                          },
+                          "y": {
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "x",
+                          "y"
+                        ],
+                        "additionalProperties": true
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "kind": {
+                            "enum": [
+                              "key"
+                            ]
+                          },
+                          "code": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "code"
+                        ],
+                        "additionalProperties": true
+                      }
+                    ]
+                  },
+                  "$schema": "https://json-schema.org/draft/2020-12/schema"
+                },
+                "label": "json"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "none",
+            "columns": []
+          }
+        },
+        "rust": {
+          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+        }
+      }
+    },
+    "record_order.sql": {
+      "178b38d99f4cedb1": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "order",
+              "type": {
+                "kind": "json",
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "customer": {
+                      "type": "string"
+                    },
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "sku": {
+                            "type": "string"
+                          },
+                          "qty": {
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "sku",
+                          "qty"
+                        ],
+                        "additionalProperties": true
+                      },
+                      "minItems": 1
+                    },
+                    "shipping": {
+                      "enum": [
+                        "standard",
+                        "express"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "customer",
+                    "items"
+                  ],
+                  "additionalProperties": true,
+                  "$schema": "https://json-schema.org/draft/2020-12/schema"
+                },
+                "label": "json"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "none",
+            "columns": []
+          }
+        },
+        "rust": {
+          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+        }
+      }
+    },
+    "rollups.sql": {
+      "77581083bec65a2f": {
+        "descriptor": {
+          "params": [],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "user_id",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int"
+                },
+                "nullable": true
+              },
+              {
+                "name": "posts",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+        }
+      }
+    },
+    "search_posts.sql": {
+      "a179260593b7c882": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "filters",
+              "type": {
+                "kind": "json",
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "q": {
+                      "type": "string"
+                    },
+                    "author_id": {
+                      "type": "integer"
+                    },
+                    "status": {
+                      "enum": [
+                        "published",
+                        "draft",
+                        "all"
+                      ]
+                    },
+                    "sort": {
+                      "enum": [
+                        "newest",
+                        "oldest",
+                        "title"
+                      ]
+                    }
+                  },
+                  "additionalProperties": false,
+                  "$schema": "https://json-schema.org/draft/2020-12/schema"
+                },
+                "label": "json"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int"
+                }
+              },
+              {
+                "name": "title",
+                "type": {
+                  "kind": "text",
+                  "encoding": "UTF-16",
+                  "ill_formed": true,
+                  "size": {
+                    "unit": "code_unit",
+                    "max": 200
+                  },
+                  "label": "nvarchar"
+                }
+              },
+              {
+                "name": "author",
+                "type": {
+                  "kind": "text",
+                  "encoding": "UTF-16",
+                  "ill_formed": true,
+                  "size": {
+                    "unit": "code_unit",
+                    "max": 100
+                  },
+                  "label": "nvarchar"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+        }
+      }
+    },
+    "sort_users.sql": {
+      "4fd373f305f651cb": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "sort",
+              "type": {
+                "kind": "text",
+                "encoding": "UTF-16",
+                "ill_formed": true,
+                "label": "nvarchar"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int"
+                }
+              },
+              {
+                "name": "name",
+                "type": {
+                  "kind": "text",
+                  "encoding": "UTF-16",
+                  "ill_formed": true,
+                  "size": {
+                    "unit": "code_unit",
+                    "max": 100
+                  },
+                  "label": "nvarchar"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+        }
+      }
+    },
+    "user_stats.sql": {
+      "bc864e60941b0bc8": {
+        "descriptor": {
+          "params": [],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "name",
+                "type": {
+                  "kind": "text",
+                  "encoding": "UTF-16",
+                  "ill_formed": true,
+                  "size": {
+                    "unit": "code_unit",
+                    "max": 100
+                  },
+                  "label": "nvarchar"
+                }
+              },
+              {
+                "name": "post_count",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int"
+                }
+              },
+              {
+                "name": "last_posted_at",
+                "type": {
+                  "kind": "zoned_datetime",
+                  "tick": "1/1000",
+                  "offset_only": true,
+                  "label": "datetimeoffset"
+                },
+                "nullable": true
+              }
+            ]
+          }
+        },
+        "rust": {
+          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+        }
+      }
+    },
+    "users_by_ids.sql": {
+      "653ee610c6075376": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "ids",
+              "type": {
+                "kind": "json",
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer"
+                  },
+                  "$schema": "https://json-schema.org/draft/2020-12/schema"
+                },
+                "label": "json"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int"
+                }
+              },
+              {
+                "name": "name",
+                "type": {
+                  "kind": "text",
+                  "encoding": "UTF-16",
+                  "ill_formed": true,
+                  "size": {
+                    "unit": "code_unit",
+                    "max": 100
+                  },
+                  "label": "nvarchar"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+        }
+      }
+    },
+    "users_with_posts.sql": {
+      "18ded8abd43e4415": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "id",
+              "type": {
+                "kind": "integer",
+                "bits": 32,
+                "label": "int"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "at_most_one",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int"
+                }
+              },
+              {
+                "name": "name",
+                "type": {
+                  "kind": "text",
+                  "encoding": "UTF-16",
+                  "ill_formed": true,
+                  "size": {
+                    "unit": "code_unit",
+                    "max": 100
+                  },
+                  "label": "nvarchar"
+                }
+              },
+              {
+                "name": "posts",
+                "type": {
+                  "kind": "json",
+                  "content": {
+                    "type": {
+                      "kind": "array",
+                      "element": {
+                        "type": {
+                          "kind": "struct",
+                          "fields": [
+                            {
+                              "name": "id",
+                              "type": {
+                                "kind": "integer",
+                                "bits": 32,
+                                "label": "int"
+                              }
+                            },
+                            {
+                              "name": "title",
+                              "type": {
+                                "kind": "text",
+                                "encoding": "UTF-16",
+                                "ill_formed": true,
+                                "size": {
+                                  "unit": "code_unit",
+                                  "max": 200
+                                },
+                                "label": "nvarchar"
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "name": "latest_post",
+                "type": {
+                  "kind": "json",
+                  "content": {
+                    "type": {
+                      "kind": "struct",
+                      "fields": [
+                        {
+                          "name": "id",
+                          "type": {
+                            "kind": "integer",
+                            "bits": 32,
+                            "label": "int"
+                          }
+                        },
+                        {
+                          "name": "title",
+                          "type": {
+                            "kind": "text",
+                            "encoding": "UTF-16",
+                            "ill_formed": true,
+                            "size": {
+                              "unit": "code_unit",
+                              "max": 200
+                            },
+                            "label": "nvarchar"
+                          }
+                        }
+                      ]
+                    }
+                  }
+                },
+                "nullable": true
+              }
+            ]
+          }
+        },
+        "rust": {
+          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+        }
+      }
+    },
+    "window_functions.sql": {
+      "9150c2eaa1f79984": {
+        "descriptor": {
+          "params": [],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int"
+                }
+              },
+              {
+                "name": "title",
+                "type": {
+                  "kind": "text",
+                  "encoding": "UTF-16",
+                  "ill_formed": true,
+                  "size": {
+                    "unit": "code_unit",
+                    "max": 200
+                  },
+                  "label": "nvarchar"
+                }
+              },
+              {
+                "name": "n",
+                "type": {
+                  "kind": "integer",
+                  "bits": 64,
+                  "label": "bigint"
+                }
+              },
+              {
+                "name": "prev_title",
+                "type": {
+                  "kind": "text",
+                  "encoding": "UTF-16",
+                  "ill_formed": true,
+                  "size": {
+                    "unit": "code_unit",
+                    "max": 200
+                  },
+                  "label": "nvarchar"
+                },
+                "nullable": true
+              }
+            ]
+          }
+        },
+        "rust": {
+          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
         }
       }
     }

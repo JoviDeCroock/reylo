@@ -1,6 +1,11 @@
 coalesced.sql: at_most_one (nickname: text(¬NUL)?, email: text(¬NUL)?, id: int4) -> { nickname: text(¬NUL)?, email: text(¬NUL)? }
+generated_case.sql: none (id: int4, a: int4, b: int4, c: int4?, d: int4) -> {  }
+generated_insert.sql: none (id: int4, a: int4, b: int4, c: int4?, s: text(¬NUL), l: text(¬NUL)?) -> {  }
+generated_update.sql: none (b: int4, c: int4?, s: text(¬NUL), id: int4) -> {  }
 insert_select.sql: one (id: int4, email: public.required_email(¬NUL), nickname: text(¬NUL), note: text(¬NUL)?, tag: public.present_text(¬NUL)) -> { id: int4 }
 insert_values.sql: one (id: int4, email: public.required_email(¬NUL), nickname: text(¬NUL), tag: public.present_text(¬NUL)) -> { id: int4 }
 row_value.sql: at_most_one (email: public.required_email(¬NUL), nickname: text(¬NUL), id: int4) -> { id: int4 }
 update_set.sql: at_most_one (email: public.required_email(¬NUL), nickname: text(¬NUL), tag: public.present_text(¬NUL), note: text(¬NUL), id: int4) -> { email: text(¬NUL), nickname: text(¬NUL) }
 upsert.sql: one (id: int4, email: text(¬NUL), nickname: text(¬NUL), tag: text(¬NUL), note: text(¬NUL)?) -> { id: int4 }
+view_nullable_cast.sql: none (id: int4, n: int4?) -> {  }
+where_case.sql: many () -> { id: int4, c: int4 } key (id)

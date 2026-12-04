@@ -1,7 +1,7 @@
 /**
  * Examples of Reylo Type Defs, the type descriptor format (`index.ts`), database by database: each a statement, the schema it reads, and what introspecting it gives, whole or the part the example is about. `nub run typecheck` checks each against the types, and `tests/typedefs.test.ts` against the JSON Schema.
  *
- * Those of Postgres, MySQL and SQLite are what Reylo's engine writes: `tests/spec-examples.test.ts` runs each one's setup and statement on its database and compares every field the example shows, all but the server's version. Reylo runs no SQL Server, Oracle or DuckDB, so those are written by hand. `nub run typedefs` copies every example into `examples.json`, which the engine's own tests read.
+ * Those of Postgres, MySQL, SQLite and SQL Server are what Reylo's engine writes: `tests/spec-examples.test.ts` runs each one's setup and statement on its database and compares every field the example shows, all but the server's version. Reylo runs no Oracle or DuckDB, so those are written by hand. `nub run typedefs` copies every example into `examples.json`, which the engine's own tests read.
  */
 
 import type { FloatType, InstantType, IntegerType, StructType, StatementDescriptor, TextType } from "./index.ts";
@@ -109,7 +109,7 @@ export const postgres_columns: Example = {
         { name: "at", nullable: true, type: timestamptz },
         { name: "day", nullable: true, type: { kind: "date", min: "-4713-11-24", max: "+5874897-12-31", infinity: true, label: "date" } },
         { name: "span", nullable: true, type: { kind: "duration", max: "P2147483648M2147483648DT2562047788H54.775808S", tick: "1/1000000", infinity: true, label: "interval" } },
-        { name: "m", nullable: true, type: { kind: "enum", type: { kind: "text" }, values: ["sad", "ok", "happy"], label: "public.mood" } },
+        { name: "m", nullable: true, type: { kind: "enum", type: { kind: "text" }, values: [{ value: "sad" }, { value: "ok" }, { value: "happy" }], label: "public.mood" } },
         { name: "e", nullable: true, type: { kind: "text", code_points: [[1, 1114111]], size: { max: 255 }, pattern: "(.|\\n|\\r)*@(.|\\n|\\r)*", label: "varchar" } },
         { name: "tags", nullable: true, type: { kind: "array", label: "_varchar", element: { nullable: true, type: { kind: "text", code_points: [[1, 1114111]], size: { max: 20 }, label: "varchar" } } } },
         { name: "flags", nullable: true, type: { kind: "array", size: { exact: 7 }, label: "bit", element: { type: { kind: "boolean" } } } },
@@ -174,9 +174,9 @@ export const literal_columns: Example = {
       cardinality: "many",
       columns: [
         { name: "id", type: int8 },
-        { name: "kind", type: { kind: "enum", type: pg_text, values: ["user"] } },
-        { name: "status", type: { kind: "enum", type: pg_text, values: ["banned", "active"] } },
-        { name: "version", type: { kind: "enum", type: { kind: "integer", bits: 32, label: "int4" }, values: ["1"] } },
+        { name: "kind", type: { kind: "enum", type: pg_text, values: [{ value: "user" }] } },
+        { name: "status", type: { kind: "enum", type: pg_text, values: [{ value: "banned" }, { value: "active" }] } },
+        { name: "version", type: { kind: "enum", type: { kind: "integer", bits: 32, label: "int4" }, values: [{ value: "1" }] } },
       ],
       unique: [["id"]],
     },
@@ -215,18 +215,18 @@ export const mysql_columns: Example = {
         { name: "id", type: { kind: "integer", bits: 64, unsigned: true, label: "bigint" } },
         { name: "flag", type: { kind: "integer", bits: 8, label: "tinyint(1)" } },
         { name: "at", nullable: true, type: { kind: "instant", tick: "1/1000", min: "1970-01-01T00:00:01Z", max: "2038-01-19T03:14:07.999Z", label: "timestamp" } },
-        { name: "status", type: { kind: "enum", type: { kind: "text" }, values: ["b", "a"], label: "enum" } },
+        { name: "status", type: { kind: "enum", type: { kind: "text" }, values: [{ value: "b" }, { value: "a" }], label: "enum" } },
         { name: "born", nullable: true, type: { kind: "date", min: "0000-01-01", label: "date" } },
         { name: "name", nullable: true, type: { kind: "text", size: { max: 100 }, label: "varchar" } },
         { name: "body", nullable: true, type: { kind: "text", encoding: "UTF-8", size: { unit: "byte", max: 65535 }, label: "text" } },
-        { name: "tags", nullable: true, type: { kind: "array", label: "set", distinct: true, element: { type: { kind: "enum", type: { kind: "text" }, values: ["a", "b"] } } } },
+        { name: "tags", nullable: true, type: { kind: "array", label: "set", distinct: true, element: { type: { kind: "enum", type: { kind: "text" }, values: [{ value: "a" }, { value: "b" }] } } } },
         { name: "next", nullable: true, type: { kind: "union", members: [{ ...int64, label: "bigint" }, { kind: "float", exponent_bits: 11, mantissa_bits: 52, label: "double" }, { kind: "decimal", label: "decimal" }] } },
       ],
     },
   },
 };
 
-/** SQL Server, written by hand. `at` keeps the offset each value was written with, and `label` may hold a lone surrogate, counted in UTF-16 units. */
+/** SQL Server. `at` keeps the offset each value was written with, and `label` may hold a lone surrogate, counted in UTF-16 units. */
 export const sqlserver_columns: Example = {
   database: "sqlserver",
   setup: "create table s (at datetimeoffset(3), label nvarchar(10))",

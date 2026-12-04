@@ -32,6 +32,16 @@ test("comments are read as the dialect reads them", () => {
   assert.deepEqual(read("--1\nselect 1", "mysql"), ["", "--1\nselect 1"]);
   assert.deepEqual(read("/*!40101 set names utf8 */", "mysql"), ["", "/*!40101 set names utf8 */"]);
   assert.deepEqual(read("# One.\nselect 1", "postgres"), ["", "# One.\nselect 1"]);
+  // Postgres ends a `--` comment at a carriage return as at a line feed; SQLite reads on to the line feed.
+  assert.deepEqual(read("-- One user,\r--   by id.\rselect 1", "postgres"), ["One user,\n  by id.", "select 1"]);
+  assert.deepEqual(read("-- a\r\r-- b\rselect 1", "postgres"), ["a\n\nb", "select 1"]);
+  assert.deepEqual(read("-- a\r\n-- b\r\n\r\n-- c\r\nselect 1", "postgres"), ["a\nb\n\nc", "select 1"]);
+  assert.deepEqual(read("-- a\rselect 1\nselect 2", "sqlite"), ["a\rselect 1", "select 2"]);
+  // On ClickHouse `#` starts a comment before a space or a `!`, and a block comment nests.
+  assert.deepEqual(read("# One.\n# Two.\nSELECT 1", "clickhouse"), ["One.\nTwo.", "SELECT 1"]);
+  assert.deepEqual(read("#! One.\nSELECT 1", "clickhouse"), ["! One.", "SELECT 1"]);
+  assert.deepEqual(read("#One.\nSELECT 1", "clickhouse"), ["", "#One.\nSELECT 1"]);
+  assert.deepEqual(read("/* One /* inside */ still. */ SELECT 1", "clickhouse"), ["One /* inside */ still.", "SELECT 1"]);
 });
 
 test("the doc comment holds the prose, the statement in a sql block and the note, and nothing ends it early", () => {
@@ -46,4 +56,27 @@ test("the doc comment holds the prose, the statement in a sql block and the note
   // The fence is longer than any run of backticks in the statement, and a fence the prose opens is closed.
   assert.match(docComment("", "select '```' as a, '````' as b"), /^ \* `````sql$[\s\S]*^ \* `````$/m);
   assert.equal(docComment("See:\n```ts\nrun()", "select 1"), ["/**", " * See:", " * ```ts", " * run()", " * ```", " *", " * ```sql", " * select 1", " * ```", " */", ""].join("\n"));
+});
+
+test("the leading comment reads the corpus each scanner of the engine reads", async () => {
+  // engine/core/tests/lexical.json holds inputs with each dialect's reading, which the engine's own readers run too.
+  const { readFile } = await import("node:fs/promises");
+  const corpus = JSON.parse(await readFile(new URL("../engine/core/tests/lexical.json", import.meta.url), "utf8")) as { cases: { about: string; text: string; readings: Partial<Record<Dialect, { prose?: string }>> }[] };
+  let checked = 0;
+  for (const { about, text, readings } of corpus.cases) {
+    for (const [dialect, reading] of Object.entries(readings) as [Dialect, { prose?: string }][]) {
+      if (reading.prose === undefined) continue;
+      assert.equal(leadingComment(text, dialect).prose, reading.prose, `${dialect}, ${about}: ${JSON.stringify(text)}`);
+      checked++;
+    }
+  }
+  assert.ok(checked > 10);
+});
+
+test("the statement after its comment keeps a no-break space it ends with, which is its last name's", () => {
+  assert.deepEqual(read("-- One.\nselect 1 as x\u00a0\n", "postgres"), ["One.", "select 1 as x\u00a0"]);
+  assert.deepEqual(read("\u00a0-- One.\nselect 1", "postgres"), ["", "\u00a0-- One.\nselect 1"]);
+  assert.deepEqual(read("\u00a0-- One.\nSELECT 1", "clickhouse"), ["One.", "SELECT 1"]);
+  // A block comment's lines end at a bare carriage return too.
+  assert.deepEqual(read("/**\r * One user.\r * By id.\r */\rselect 1", "sqlite"), ["One user.\nBy id.", "select 1"]);
 });

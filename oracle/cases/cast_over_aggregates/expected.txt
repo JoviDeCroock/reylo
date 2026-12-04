@@ -1,0 +1,7 @@
+filtered.sql: many () -> { k: int4, m: int8, b: bool } key (k)
+jsonb_operand.sql: many () -> { a: int4?, b: int4? }
+no_rows.sql: one () -> { mn: int8, b: bool, s: numeric }
+string_agg.sql: one () -> { digits: numeric, filtered: numeric }
+subquery_column.sql: one () -> { b: bool, k: int4, m: int8 }
+ungrouped.sql: one () -> { mn: int8, mx: int4, s: int8, a: numeric, b: bool, ba: bool, e: bool, bo: int2, f: float8, av: float4 }
+window_frame.sql: many () -> { m: int8 }

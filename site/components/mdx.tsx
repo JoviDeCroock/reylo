@@ -1,6 +1,7 @@
-import { AgentPrompt, docsMdxComponents } from 'docs-kit/components';
+import { AgentPrompt, CodeBlockTabsTrigger, docsMdxComponents } from 'darjeeling/components';
 import type { MDXComponents } from 'mdx/types';
-import type { ReactNode } from 'react';
+import type { ComponentProps, ReactNode } from 'react';
+import { DIALECT_BADGES, type DialectName } from '@/lib/dialects';
 import { CompareTable } from './compare-table';
 import { Completion } from './completion';
 import { Dialect, DialectSwitch, DialectTabs } from './dialect-tabs';
@@ -8,28 +9,38 @@ import { Step, Steps } from './steps';
 import { HeroActions, HeroDemo } from './hero';
 import { HowItWorksDiagram } from './how-it-works-diagram';
 import { MigrationsDiagram } from './migrations-diagram';
-import { SchemaQuery } from './schema-query';
 import { InferenceCard, InferenceCardPlay, InferenceCardRow, InferenceCardTypes, InferenceLanguage, InferenceLanguages, LanguagePanel, LanguagePanels, LanguageSwitch } from './inference-card';
 import { Pairs, Rules } from './value-pairs';
 
 /**
- * docs-kit's components (headings with the link icon and the copy-as-Markdown button, accordions,
+ * Darjeeling's components (headings with the link icon and the copy-as-Markdown button, accordions,
  * tabs, `<Details>`, code tabs with the file name in the strip, Twoslash's popups) and Reylo's own.
  */
 export function getMDXComponents(components?: MDXComponents) {
   return docsMdxComponents({
-    // The setup instructions for a coding agent at the top of Setup.
-    AgentPrompt: ({ children }: { children: ReactNode }) => <AgentPrompt title="Set up Reylo with an agent">{children}</AgentPrompt>,
+    // The setup instructions for a coding agent: Reylo's in Setup, Reylo Migrate's on its intro, which names its own title.
+    AgentPrompt: ({ children, title = 'Set up Reylo with an agent' }: { children: ReactNode; title?: string }) => <AgentPrompt title={title}>{children}</AgentPrompt>,
+    // A page's schema.sql blocks, which the capture analyzes the page's statements against and each
+    // table's hover shows (lib/table-hovers.ts), and which the page itself doesn't show.
+    PageSchema: () => null,
     // The figure under How it works (components/how-it-works-diagram.tsx).
     HowItWorksDiagram,
     // The records and commands of Reylo Migrate, at the top of the Reylo Migrate page (components/migrations-diagram.tsx).
     MigrationsDiagram,
-    // A query's code block with its schema folded inside it (components/schema-query.tsx).
-    SchemaQuery,
     // The badges and "Copy agent prompt" under the main page's subheader (components/hero.tsx).
     HeroActions,
     // The looping editor recording under them (components/hero.tsx).
     HeroDemo,
+    // Inline dialect code-tab strips carry the same preview pill as <DialectTabs>.
+    CodeBlockTabsTrigger: ({ value, children, ...props }: ComponentProps<typeof CodeBlockTabsTrigger>) => {
+      const badge = DIALECT_BADGES[value as DialectName];
+      return (
+        <CodeBlockTabsTrigger value={value} {...props}>
+          {children}
+          {badge ? <span className="dk-tab-badge">{badge}</span> : null}
+        </CodeBlockTabsTrigger>
+      );
+    },
     // One dialect choice for the page: <DialectTabs> with a strip, <DialectTabs follow> without,
     // each holding <Dialect value="Postgres|MySQL|SQLite"> panels, in step with the code tabs
     // marked tab-group="dialect" (components/dialect-tabs.tsx).

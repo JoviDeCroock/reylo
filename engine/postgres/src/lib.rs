@@ -1,5 +1,5 @@
 //! Reylo's analysis engine for Postgres, over the core every database shares
-//! ([`reylo_engine_core`]): Postgres's parse tree (`reylo-engine-syntax`), the type
+//! ([`reylo_engine_core`]): Postgres's parse tree (`reylo-sql`), the type
 //! registry read from `pg_type`, the expression rules ([`infer`]), the row-count proof
 //! ([`cardinality`]), the nested JSON shapes ([`jsonshape`]) and the handshake with a server-side extension
 //! ([`extension`]).
@@ -27,6 +27,8 @@ pub mod pgtypes;
 pub mod postgres;
 pub mod resolution;
 pub mod returning;
+mod row_comparisons;
+pub mod schema_fingerprint;
 pub mod stack;
 pub mod types;
 
@@ -52,8 +54,8 @@ mod tests {
         let hashed: Vec<&str> = list.split(',').map(|entry| entry.trim().trim_matches('"')).filter(|entry| !entry.is_empty()).collect();
         for entry in std::fs::read_dir(root).unwrap().flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            // `Cargo.toml` is always hashed, and `examples/` builds no part of the engine.
-            if name.starts_with('.') || name == "Cargo.toml" || name == "examples" {
+            // `Cargo.toml` is always hashed, and `examples/` and `tests/` build no part of the engine.
+            if name.starts_with('.') || name == "Cargo.toml" || name == "examples" || name == "tests" {
                 continue;
             }
             assert!(hashed.contains(&name.as_str()), "{name}/ is not in the fingerprint");

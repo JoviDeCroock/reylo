@@ -5,9 +5,10 @@
 // over the native engine.
 import { Unreachable } from "./connection.ts";
 import type { EngineType } from "./engine-type.ts";
+import { statementError } from "./server-errors.ts";
 
 export type { EngineType } from "./engine-type.ts";
-export type Dialect = "postgres" | "sqlite" | "mysql";
+export type Dialect = "postgres" | "sqlite" | "mysql" | "clickhouse" | "sqlserver";
 
 /** A diagnostic as Reylo's own tools read it: its place in UTF-8 bytes, Reylo's code, and the database's own code where the database raised it (`server_code`). */
 export type Diagnostic = { message: string; start: number; length: number; code: number; server_code?: string };
@@ -27,7 +28,7 @@ export const DIAGNOSTIC = {
   noDatabase: 4,
   /** The database cannot be reached, or its schema cannot be read (src/analyze.ts). */
   unreachable: 5,
-  /** The database refused the statement, at the place its error names, or an app's own SQLite driver did (each database's engine; src/analyze.ts). */
+  /** The database refused the statement, at the place its error names, or an app's own SQLite driver did, or the engine did where the result would depend on the connection's collation (each database's engine; engine/mysql/src/mysql_json_collation.rs; src/analyze.ts). */
   refused: 6,
   /** The content mapper has no project for the file (src/mapper-server.ts). */
   noProject: 9,
@@ -61,7 +62,8 @@ export type Analysis = {
   /** `cast`: a `::type` written on MySQL or SQLite, which the run time checks a value against (src/rows.ts). `members`: a structured parameter's column list as written, by field. `delimiter`: what separates an array's elements in its text, where it is not a comma. */
   /** `comment`: the comment the database keeps on the column a parameter is written to (or, on MySQL, compared with), and on the table column a result column reads as it is; the declaration prints it as the field's doc comment. */
   params: { name: string; type: EngineType; nullable?: boolean; optional?: boolean; comment?: string; schema?: import("./engine-type.ts").JsonSchema; cast?: string; delimiter?: string; members?: { written: string; schema?: import("./engine-type.ts").JsonSchema }[] }[];
-  columns: { name: string; type: EngineType; nullable?: boolean; comment?: string; delimiter?: string }[];
+  /** `described`: a ClickHouse column's type as the server names it, which the run time holds each result's against (src/decode-clickhouse.ts). `folded`: the column is computed from a scalar subquery the server folded in, so where that type is a `Nullable` a result may carry it without the `Nullable`. */
+  columns: { name: string; type: EngineType; nullable?: boolean; comment?: string; delimiter?: string; described?: string; folded?: true }[];
   cardinality: "one" | "at_most_one" | "many" | "none";
   /** What running the statement may do, an upper bound (spec/index.ts, `Capabilities`); absent where nothing is said. */
   capabilities?: import("../spec/index.ts").Capabilities;
@@ -78,7 +80,7 @@ export type Analysis = {
   order?: { column: string; desc?: true; nulls: "first" | "last" }[];
   /** Whether the statement's ORDER BY orders its rows totally: no two rows of a result tie on every sort key, so the order is the same on every run. Only for a result that can hold more than one row, as `key` is (engine/core/src/api.rs). */
   ordered?: true;
-  /** `inserted`: text the engine added that the statement as written does not hold, as `[original offset, start, end]` (the collation MySQL's own text needs). */
+  /** `inserted`: text the engine added that the statement as written does not hold, as `[original offset, start, end]` (the space written between a name and the placeholder right after it). */
   rewritten: { sql: string; order: string[]; spans: [number, number, number, number][]; inserted?: [number, number, number][] };
   /** How the MySQL session the statement was read on reads strings and double quotes, by its `sql_mode`, where another mode would read the statement otherwise: its placeholders hold only for a session that reads it so. Absent where every mode reads it alike (engine/core/src/api.rs). */
   sqlMode?: SqlMode;
@@ -192,13 +194,25 @@ export class EngineCore {
       const r = await this.ask({ op: "analyze", sql, dialect, answers });
       if (r.status === "analysis") return r.analysis;
       if (r.status !== "need") throw new Error(r.status === "error" ? r.message : `unexpected ${r.status}`);
-      await Promise.all(r.needs.map(async (need) => { answers[need.id] = await cache.get(need, () => fulfil(need, io)); }));
+      // Every need settles before a failure ends the analysis, so none is left waiting on a connection the next analysis uses.
+      const settled = await Promise.allSettled(r.needs.map(async (need) => { answers[need.id] = await cache.get(need, () => fulfil(need, dialect, io)); }));
+      // A lost connection is said first, since the session drops it on that alone.
+      const failed = settled.find((s) => s.status === "rejected" && s.reason instanceof Unreachable) ?? settled.find((s) => s.status === "rejected");
+      if (failed) throw (failed as PromiseRejectedResult).reason;
     }
     throw new Error("the analysis engine did not converge");
   }
 }
 
-async function fulfil(need: Need, io: EngineIo): Promise<Answer> {
+/** The shape of each database's own error code: Postgres's SQLSTATE (whose class never opens with E, as a socket's EPIPE does), MySQL's and ClickHouse's number, SQLite's result code's name. */
+const SERVER_CODE: Record<Dialect, RegExp> = { postgres: /^[0-9A-DF-Z][0-9A-Z]{4}$/, mysql: /^\d+$/, clickhouse: /^\d+$/, sqlserver: /^\d+$/, sqlite: /^SQLITE_\w+$/ };
+
+/**
+ * A need's answer. A database's error is one only where it is the statement's (src/server-errors.ts):
+ * any other, as a deadlock or a cancel, fails the analysis, so the engine never reads it as the
+ * statement's answer, as the engine's own hosts do.
+ */
+async function fulfil(need: Need, dialect: Dialect, io: EngineIo): Promise<Answer> {
   try {
     if (need.kind === "describe") {
       const d = await io.describe(need.sql);
@@ -208,9 +222,15 @@ async function fulfil(need: Need, io: EngineIo): Promise<Answer> {
     return { rows: await io.query(need.sql, need.params) };
   } catch (e) {
     if (e instanceof Unreachable) throw e;
-    const err = e as Error & { code?: string; position?: string | number };
+    const err = e as Error & { code?: string | number; errno?: number; sqlState?: string; position?: string | number };
+    // The database's own code, as the engine reads it: MySQL's number is mysql2's `errno`, its `code`
+    // being the error's name. A driver's code of its own, as postgres.js's `CONNECTION_CLOSED` or a
+    // socket's `ECONNRESET`, is none of the server's.
+    const given = dialect === "mysql" && typeof err.errno === "number" && err.errno > 0 ? String(err.errno) : err.code === undefined ? undefined : String(err.code);
+    const code = given !== undefined && SERVER_CODE[dialect].test(given) ? given : undefined;
+    if (!statementError(dialect, code, err.sqlState, err.message)) throw new Error(code === undefined ? `The analysis of this statement failed, so run it again: ${err.message}` : `The server failed the analysis of this statement for a reason of its own, so run it again: ${err.message} (${code})`);
     const error: DbError = { message: err.message };
-    if (err.code) error.code = err.code;
+    if (code) error.code = code;
     if (err.position !== undefined) error.position = Number(err.position);
     return { error };
   }

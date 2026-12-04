@@ -1,9 +1,8 @@
 // How Reylo represents a SQL value in JavaScript: one table, which the type renderer
-// (src/render.ts), the JSON Schema writer (src/schema.ts) and the run time's decoders
-// (src/decode.ts, src/decode-mysql.ts, src/decode-sqlite.ts) all read, so that the type a module
-// declares and the value `run` returns cannot drift apart. Reylo sets
-// every value's type itself, on every driver, whatever the app configured its driver to return:
-// one representation per SQL type.
+// (src/render.ts) and the run time's decoders (src/decode.ts, src/decode-mysql.ts,
+// src/decode-sqlite.ts) all read, so that the type a module declares and the value `run` returns
+// cannot drift apart. Reylo sets every value's type itself, on every driver, whatever the app
+// configured its driver to return: one representation per SQL type.
 //
 // A value's representation is its kind, which the build writes into the module for each output
 // column (`columns`, as `[name, kind]`): `bool` is a boolean; `int` and `float` a number; `int8` a
@@ -20,15 +19,19 @@
 // `line`, `lseg`, `box`, `path`, `polygon` and `circle` Postgres's geometric types as objects of
 // their fields, as the type descriptor gives them; and `range:k` and `multirange:k` a range of `k`
 // as an object of its bounds and a multirange as an array of them. `k[]` is an array of `k`, a NULL
-// element `null`, and `a|b` either (a MySQL expression whose type the bound value decides). No kind
+// element `null`; `{k}` one whole array of kind `k` standing as an element of another, which
+// Postgres writes as its own quoted text (an array of a domain over an array type, `{int[]}[]`);
+// and `a|b` either (a MySQL expression whose type the bound value decides). No kind
 // is a JavaScript Date. An array's text separates its elements with a comma, or with its element
 // type's own delimiter (`:` for PostGIS's `geometry`), which a column carries beside its kind.
 //
 // This module runs in every generated module's process, so it names no Node type: a Buffer is
 // reached through `globalThis` where one exists.
-import { bareName, isMysqlSet, type EngineType } from "./engine-type.ts";
+import { bareName, holdsWholeArrays, isMysqlSet, type EngineType } from "./engine-type.ts";
+import type { AnyClient, QueryModule } from "./execute.ts";
+import { lastOfEach } from "./row.ts";
 
-export type Dialect = "postgres" | "mysql" | "sqlite";
+export type Dialect = "postgres" | "mysql" | "sqlite" | "clickhouse" | "sqlserver";
 
 /** A scalar value's representation. */
 export type ScalarKind = "bool" | "int" | "float" | "int8" | "decimal" | "money" | "text" | "date" | "timestamp" | "timestamptz" | "interval" | "json" | "bytes" | "vector" | "hstore" | Geometric | "enum" | "set" | "geometry" | "unknown";
@@ -45,19 +48,26 @@ export function given(from: Record<string, unknown>, name: string): unknown {
   return v !== undefined && (typeof v === "function" || name === "__proto__") && !Object.hasOwn(from, name) ? undefined : v;
 }
 
-/** A column's kind as a module carries it: a scalar kind, `k[]` for an array of `k`, `a|b` for either, `(…)` for a Postgres row value of the fields it lists, `range:k` and `multirange:k` for a range of `k` and a multirange. */
+/** A column's kind as a module carries it: a scalar kind, `k[]` for an array of `k`, `{k}` for a whole array of kind `k` standing as an element, `a|b` for either, `(…)` for a Postgres row value of the fields it lists, `range:k` and `multirange:k` for a range of `k` and a multirange. */
 export type Kind = string;
-/** The output columns a module carries, in the statement's order; an array's `delimiter` where it is not a comma. */
-export type Columns = readonly (readonly [name: string, kind: Kind, delimiter?: string])[];
+/** The output columns a module carries, in the statement's order; an array's `delimiter` where it is not a comma, or on ClickHouse, which has none, the column's type as the server names it. */
+export type Columns = readonly (readonly [name: string, kind: Kind, delimiter?: string, folded?: true])[];
 
 /**
- * What the run time reads inside a Postgres document (src/render.ts, `jsonNumbers`): where it holds
- * a float or a decimal that may be NaN or an infinity, which Postgres writes there as text, `true`
- * for such a value; for an array, `items` for its elements (`false` where they need nothing),
- * through nested arrays where `deep`, and `flat` where it is a Postgres array held to one level;
- * and `keys` for an object's fields.
+ * What the run time reads inside a document a statement builds (src/render.ts, `jsonNumbers`):
+ * where it holds a float or a decimal that may be NaN or an infinity, which Postgres writes there
+ * as text, `true` for such a value; where it holds an integer wider than a double holds exactly,
+ * `"integer"`, or `"unsigned"` for an unsigned one; for an array, `items` for its elements (`false` where they need nothing), the first
+ * of them by place in `elements` where they differ, through nested arrays where `deep`, and `flat`
+ * where it is a Postgres array held to one level; and `keys` for an object's fields, `others` for
+ * every key they don't name.
  */
-export type JsonNumbers = true | { readonly items: JsonNumbers | false; readonly deep?: true; readonly flat?: true } | { readonly keys: readonly (readonly [key: string, at: JsonNumbers])[] };
+export type JsonNumbers =
+  | true
+  | "integer"
+  | "unsigned"
+  | { readonly items: JsonNumbers | false; readonly elements?: readonly (JsonNumbers | null)[]; readonly deep?: true; readonly flat?: true }
+  | { readonly keys: readonly (readonly [key: string, at: JsonNumbers])[]; readonly others?: JsonNumbers };
 
 /**
  * The JSON columns of a row whose non-finite numbers `.run()` gives as numbers: each name's last
@@ -69,44 +79,212 @@ export function rowMasks(columns: Columns, nonFinite: readonly (JsonNumbers | nu
   return [...last].flatMap(([name, at]) => (at === null ? [] : [[name, at] as const]));
 }
 
+/** An integer inside a document that JSON.parse may have rounded, and where it stands, built up as the walk returns. */
+class Rounded {
+  readonly value: number;
+  readonly path: string[] = [];
+  constructor(value: number) {
+    this.value = value;
+  }
+}
+
+/**
+ * The widest value a signed and an unsigned 64-bit integer hold, as doubles: a number past it inside
+ * a document is a float, which JSON.parse reads exactly, as a non-STRICT SQLite INTEGER column may
+ * store one.
+ */
+const SIGNED_64 = 2 ** 63;
+const UNSIGNED_64 = 2 ** 64;
+
 /**
  * A parsed JSON value with the text Postgres writes for each non-finite float or decimal at
  * `at`, `"NaN"`, `"Infinity"` or `"-Infinity"`, as that number, in place: JSON has no number for
  * one, and a float outside a document is one already. A Postgres array there is written with as
  * many levels as its value has, which Postgres doesn't hold to the one its type has, so one of
- * more is refused, naming `column`, as `withinDimensions` refuses a column's.
+ * more is refused, naming `column`, as `withinDimensions` refuses a column's. So is a number past
+ * 2^53 - 1 where a 64-bit integer stands, which JSON.parse may already have rounded to it: a column
+ * of the integer is an exact BigInt, and a number refuses such a value rather than round it.
  */
 export function numbersInJson(v: unknown, at: JsonNumbers, column = ""): unknown {
+  try {
+    return read(v, at, column);
+  } catch (e) {
+    if (!(e instanceof Rounded)) throw e;
+    const where = e.path.length ? ` at /${e.path.reverse().join("/")}` : "";
+    throw new DecodeError(`Column "${column}" holds, inside its JSON${where}, the integer ${BigInt(e.value)}, which is ${e.value < 0 ? "below -(2^53 - 1)" : "past 2^53 - 1"}, where JSON.parse rounds a number, so it may have been another one. Write it into the document as text and read that with BigInt().`);
+  }
+}
+
+function read(v: unknown, at: JsonNumbers, column: string): unknown {
   if (at === true) return v === "NaN" ? NaN : v === "Infinity" ? Infinity : v === "-Infinity" ? -Infinity : v;
+  if (at === "integer" || at === "unsigned") {
+    if (typeof v === "number" && Math.abs(v) > Number.MAX_SAFE_INTEGER && Math.abs(v) <= (at === "integer" ? SIGNED_64 : UNSIGNED_64)) throw new Rounded(v);
+    return v;
+  }
   if (v === null || typeof v !== "object") return v;
   if ("items" in at) {
     if (!Array.isArray(v)) return v;
     if (at.flat === true && v.some(Array.isArray)) {
       throw new DecodeError(`Column "${column}" holds, inside its JSON, a Postgres array of more than one dimension, and its type has one: Reylo types a Postgres array with one dimension, which Postgres doesn't enforce. Write to_jsonb(<the array>) into the document to read it as JSON, or set allow_nested_arrays: true in .reylo.yaml to type it at any depth.`);
     }
-    const items = at.items;
-    if (items === false) return v;
+    const { items, elements = [] } = at;
+    if (items === false && !elements.length) return v;
     // A Postgres array nests to any depth, each level an array; where its element is a JSON array
     // as well, an array is read as the element, since the two cannot be told apart.
     const nested = at.deep === true && !(typeof items === "object" && "items" in items);
-    for (let i = 0; i < v.length; i++) v[i] = nested && Array.isArray(v[i]) ? numbersInJson(v[i], at, column) : numbersInJson(v[i], items, column);
+    for (let i = 0; i < v.length; i++) {
+      const inner = i < elements.length ? elements[i]! : items;
+      if (inner === null || inner === false) continue;
+      try {
+        v[i] = nested && Array.isArray(v[i]) ? read(v[i], at, column) : read(v[i], inner, column);
+      } catch (e) {
+        if (e instanceof Rounded) e.path.push(String(i));
+        throw e;
+      }
+    }
     return v;
   }
   const o = v as Record<string, unknown>;
-  for (const [key, inner] of at.keys) {
-    if (!Object.prototype.hasOwnProperty.call(o, key)) continue;
-    const value = numbersInJson(o[key], inner, column);
+  const named = new Set<string>();
+  const each = (key: string, inner: JsonNumbers) => {
+    let value: unknown;
+    try {
+      value = read(o[key], inner, column);
+    } catch (e) {
+      if (e instanceof Rounded) e.path.push(key.replace(/~/g, "~0").replace(/\//g, "~1"));
+      throw e;
+    }
     // `__proto__` is an own key JSON.parse made, which an assignment would not reach.
     if (key === "__proto__") Object.defineProperty(o, key, { value, writable: true, enumerable: true, configurable: true });
     else o[key] = value;
+  };
+  for (const [key, inner] of at.keys) {
+    named.add(key);
+    if (Object.prototype.hasOwnProperty.call(o, key)) each(key, inner);
   }
+  if (at.others !== undefined) for (const key of Object.keys(o)) if (!named.has(key)) each(key, at.others);
   return v;
 }
 
-const POINT = "{ x: number; y: number }";
+/** JSON text the writer puts in as it is (src/rows.ts: a 64-bit integer's digits, a float's -0 or infinity). */
+export class RawJson {
+  readonly text: string;
+  constructor(text: string) {
+    this.text = text;
+  }
+}
+
+/**
+ * A value as the JSON text the database reads, written as JSON.stringify writes it (each value's
+ * `toJSON()` read, a key whose value is undefined left out) but for the numbers JSON.stringify
+ * writes as null or 0, the inverse of `numbersInJson`. -0 keeps its sign: `-0` on Postgres, which a
+ * `json` value keeps as written (`jsonb` holds no -0), and `-0e0` on MySQL and SQLite, whose JSON
+ * reads `-0` as the integer 0. An infinity goes in on SQLite as a number past a double's range, as
+ * SQLite writes one. NaN, and an infinity on Postgres and MySQL, whose JSON holds no number for
+ * one, are refused through `fail`, with the place in the value where each stands (`at /n`, after
+ * `at`), rather than stored as null.
+ */
+export function writeJson(v: unknown, dialect: Dialect, fail: (message: string) => never, at = ""): string | undefined {
+  const special = (n: unknown): n is number => typeof n === "number" && (!Number.isFinite(n) || Object.is(n, -0));
+  // One pass of JSON.stringify, each such number written as its own text with JSON.rawJSON, so that
+  // each value's `toJSON()` and getters are read once. The replacer sees a value after its
+  // `toJSON()` and before a boxed number is unboxed, and each object's place is kept for a refusal.
+  // An app's `BigInt.prototype.toJSON` runs before any replacer sees the BigInt it turns into text
+  // or a rounded number, so then the value is written by the algorithm below, which reads each
+  // property once and a BigInt before its toJSON().
+  // Found by its property, its own or one it inherits, whose getter runs only when JSON.stringify reads it.
+  const bigintHook = "toJSON" in BigInt.prototype;
+  if (rawJson !== undefined && !bigintHook) {
+    const places = new WeakMap<object, string>();
+    return JSON.stringify(v, function (this: object, key: string, x: unknown) {
+      const parent = places.get(this);
+      const place = parent === undefined ? at : `${parent}/${key.replace(/~/g, "~0").replace(/\//g, "~1")}`;
+      // A BigInt as its digits, as it stands or as a value's own toJSON() returns it.
+      if (typeof x === "bigint") return rawJson(bigintText(x, place, dialect, fail));
+      if (x !== null && typeof x === "object") places.set(x, place);
+      // JSON.rawJSON takes a primitive's text alone, so a document's is read back, each number and
+      // string as its own text.
+      if (x instanceof RawJson) return JSON.parse(x.text, (_k, y: unknown, context?: { source?: string }) => ((typeof y === "number" || typeof y === "string") && context?.source !== undefined ? rawJson(context.source) : typeof y === "number" ? rawJson(String(y)) : y));
+      const n = x instanceof Number ? Number(x) : x;
+      return special(n) ? rawJson(jsonNumber(n, place, dialect, fail)) : x;
+    });
+  }
+  // Without JSON.rawJSON, JSON.stringify's own text where no such number is in the value; else the
+  // value written again by its algorithm, which reads each `toJSON()` a second time.
+  let found = bigintHook;
+  const plain = found
+    ? undefined
+    : JSON.stringify(v, (_key: string, x: unknown) => {
+        if (typeof x === "bigint") {
+          found = true;
+          return null;
+        }
+        if (x instanceof RawJson || special(x instanceof Number ? Number(x) : x)) found = true;
+        return x;
+      });
+  return found ? jsonOf("", v, at, (n, place) => (typeof n === "bigint" ? bigintText(n, place, dialect, fail) : jsonNumber(n, place, dialect, fail))) : plain;
+}
+
+/** The 64-bit integers MySQL and SQLite read from JSON as integers: SQLite's signed ones, and MySQL's signed and unsigned ones. */
+const JSON_INTEGERS: Partial<Record<Dialect, readonly [bigint, bigint]>> = {
+  sqlite: [-(BigInt(2) ** BigInt(63)), BigInt(2) ** BigInt(63) - BigInt(1)],
+  mysql: [-(BigInt(2) ** BigInt(63)), BigInt(2) ** BigInt(64) - BigInt(1)],
+};
+
+/** A BigInt inside a document as its digits (`writeJson`), which a schema's `integer` takes (src/json-schema.ts); on MySQL and SQLite, one their JSON reads as a float is refused through `fail`. */
+function bigintText(n: bigint, at: string, dialect: Dialect, fail: (message: string) => never): string {
+  const range = JSON_INTEGERS[dialect];
+  if (range !== undefined && (n < range[0] || n > range[1])) return fail(`${at ? `at ${at} ` : ""}is the BigInt ${n}, which ${dialect === "sqlite" ? "SQLite" : "MySQL"} reads from JSON as a float: its 64-bit integers run from ${range[0]} to ${range[1]}.`);
+  return String(n);
+}
+
+/** JSON.rawJSON, which JSON.stringify writes as its text, where the runtime has it (Node 21 and later, Bun, Deno, workerd). */
+const rawJson = (JSON as { rawJSON?: (text: string) => unknown }).rawJSON;
+
+/** A number inside a document as the database reads it (`writeJson`). */
+function jsonNumber(n: number, at: string, dialect: Dialect, fail: (message: string) => never): string {
+  if (Object.is(n, -0)) return dialect === "postgres" ? "-0" : "-0e0";
+  if (Number.isFinite(n)) return String(n);
+  if (dialect === "sqlite" && !Number.isNaN(n)) return n > 0 ? "9e999" : "-9e999";
+  return fail(`${at ? `at ${at} ` : ""}is ${n}, which ${dialect === "mysql" ? "MySQL holds no value" : dialect === "sqlite" ? "SQLite holds no value" : "JSON holds no number"} for: write null or a string in its place.`);
+}
+
+/**
+ * JSON.stringify's algorithm (SerializeJSONProperty), each number and BigInt written by `number` and each
+ * place named by its JSON Pointer, `at`, for a runtime without JSON.rawJSON. It runs on a value
+ * JSON.stringify has written once already (`writeJson`), which has thrown on a BigInt or a cycle.
+ */
+function jsonOf(key: string, value: unknown, at: string, number: (n: number | bigint, at: string) => string): string | undefined {
+  if (value !== null && (typeof value === "object" || typeof value === "function")) {
+    const toJSON = (value as { toJSON?: unknown }).toJSON;
+    if (typeof toJSON === "function") value = Reflect.apply(toJSON, value, [key]);
+  }
+  if (value instanceof RawJson) return value.text;
+  if (value instanceof Number) value = Number(value);
+  else if (value instanceof String) value = String(value);
+  // A boxed boolean is the one it holds, as JSON.stringify reads it, whatever its valueOf() says.
+  else if (value instanceof Boolean) value = Boolean.prototype.valueOf.call(value);
+  else if (isRawJson(value)) return value.rawJSON;
+  if (typeof value === "number" || typeof value === "bigint") return number(value, at);
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  const o = value as Record<string, unknown>;
+  if (Array.isArray(value)) return `[${Array.from({ length: value.length }, (_, i) => jsonOf(String(i), o[i], `${at}/${i}`, number) ?? "null").join(",")}]`;
+  return `{${Object.keys(o)
+    .flatMap((k) => {
+      const text = jsonOf(k, o[k], `${at}/${k.replace(/~/g, "~0").replace(/\//g, "~1")}`, number);
+      return text === undefined ? [] : [`${JSON.stringify(k)}:${text}`];
+    })
+    .join(",")}}`;
+}
+
+/** A value `JSON.rawJSON()` made, which JSON.stringify writes as its text. */
+function isRawJson(v: unknown): v is { rawJSON: string } {
+  const is = (JSON as { isRawJSON?: (v: unknown) => boolean }).isRawJSON;
+  return typeof is === "function" && is(v);
+}
 
 /** The TypeScript type of each scalar kind: what a value of that kind is at run time. */
-export const TS_TYPE: Readonly<Record<ScalarKind, string>> = {
+const TS_TYPE: Readonly<Record<ScalarKind, string>> = {
   bool: "boolean",
   int: "number",
   float: "number",
@@ -124,13 +302,13 @@ export const TS_TYPE: Readonly<Record<ScalarKind, string>> = {
   vector: "number[]",
   hstore: "Record<string, string | null>",
   // The geometric types' fields, as the type descriptor names them (engine/postgres pgtypes.rs).
-  point: POINT,
+  point: "{ x: number; y: number }",
   line: "{ a: number; b: number; c: number }",
-  lseg: `${POINT}[]`,
-  box: `{ high: ${POINT}; low: ${POINT} }`,
-  path: `{ closed: boolean; points: ${POINT}[] }`,
-  polygon: `${POINT}[]`,
-  circle: `{ center: ${POINT}; radius: number }`,
+  lseg: "{ x: number; y: number }[]",
+  box: "{ high: { x: number; y: number }; low: { x: number; y: number } }",
+  path: "{ closed: boolean; points: { x: number; y: number }[] }",
+  polygon: "{ x: number; y: number }[]",
+  circle: "{ center: { x: number; y: number }; radius: number }",
   // A MySQL ENUM's label, whose union its descriptor says (src/render.ts).
   enum: "string",
   // A MySQL SET's members, which MySQL keeps once each, in the order the column declares them.
@@ -186,13 +364,13 @@ export function scalarKind(name: string): Kind {
 }
 
 /** Whether a SQLite declared type names a 64-bit integer: `BIGINT`, `INT8` or `UNSIGNED BIG INT`, a size after it ignored (engine/sqlite `is_int8_declared`). */
-export function sqliteWide(declared: string): boolean {
+function sqliteWide(declared: string): boolean {
   const base = declared.split("(")[0]!.trim().toLowerCase().split(/\s+/).join(" ");
   return base === "bigint" || base === "int8" || base === "unsigned big int";
 }
 
 /** SQLite's affinity of a declared type, by its five rules (engine/sqlite `affinity`). */
-export function sqliteAffinity(declared: string): "integer" | "text" | "blob" | "real" | "numeric" {
+function sqliteAffinity(declared: string): "integer" | "text" | "blob" | "real" | "numeric" {
   const d = declared.toUpperCase();
   if (d.includes("INT")) return "integer";
   if (d.includes("CHAR") || d.includes("CLOB") || d.includes("TEXT")) return "text";
@@ -224,18 +402,30 @@ const GEOMETRIC: ReadonlySet<string> = new Set<Geometric>(["point", "line", "lse
 /** The geometric type a descriptor is, by its whole name: a created type of the same name is named with its schema. */
 const geometric = (t: EngineType): Geometric | undefined => ("label" in t && t.label !== undefined && GEOMETRIC.has(t.label) ? (t.label as Geometric) : undefined);
 
-/** A Postgres row value's kind: `(…)`, each field `[name, kind]`, and an array field's delimiter third where it is not a comma. */
+/**
+ * A Postgres row value's kind: `(…)`, each field `[name, kind]`, and an array field's delimiter third
+ * where it is not a comma, after the type's name, its label, where it has one (`"public.users"`).
+ */
 export const isRowKind = (kind: Kind): boolean => kind.startsWith("(");
-const rowFieldsCache = new Map<Kind, Columns>();
+const rowFieldsCache = new Map<Kind, { label: string | undefined; fields: Columns }>();
+const parsedRow = (kind: Kind) => {
+  let row = rowFieldsCache.get(kind);
+  if (row === undefined) {
+    const entries = JSON.parse(`[${kind.slice(1, -1)}]`) as (string | Columns[number])[];
+    rowFieldsCache.set(kind, (row = typeof entries[0] === "string" ? { label: entries[0], fields: entries.slice(1) as Columns } : { label: undefined, fields: entries as Columns }));
+  }
+  return row;
+};
 /** The fields a row value's kind lists, in order. */
-export function rowFields(kind: Kind): Columns {
-  let fields = rowFieldsCache.get(kind);
-  if (fields === undefined) rowFieldsCache.set(kind, (fields = JSON.parse(`[${kind.slice(1, -1)}]`) as Columns));
-  return fields;
-}
+export const rowFields = (kind: Kind): Columns => parsedRow(kind).fields;
+/** The name of a row value's type, as its kind carries it: `public.users`, or `record` for a row the statement builds. */
+export const rowLabel = (kind: Kind): string | undefined => parsedRow(kind).label;
+/** A row value's kind of `fields`, under `label`. */
+export const rowKind = (label: string | undefined, fields: readonly (readonly [string, Kind, (string | undefined)?])[]): Kind =>
+  `(${[...(label === undefined ? [] : [JSON.stringify(label)]), ...fields.map(([name, kind, delim]) => JSON.stringify(delim === undefined ? [name, kind] : [name, kind, delim]))].join(",")})`;
 
 /** What separates the elements of an array of `element` in Postgres's text: its type's `typdelim`, `;` for a box and `:` for PostGIS's types. */
-function delimiterOf(element: EngineType): string | undefined {
+export function delimiterOf(element: EngineType): string | undefined {
   if (geometric(element) === "box") return ";";
   return element.kind === "geometry" && (bareName(element) === "geometry" || bareName(element) === "geography") ? ":" : undefined;
 }
@@ -282,6 +472,12 @@ export function columnKind(t: EngineType, dialect: Dialect): Kind {
         // An array of row values whose fields are not known is the text Postgres prints.
         const element = t.element.type;
         if (element.kind === "opaque" && bareName(element) === "record") return "text";
+        // An array of whole arrays holds each as its own; one whose elements' elements another
+        // delimiter separates (a domain over `box[]`) is the text Postgres prints.
+        if (holdsWholeArrays(t)) {
+          const inner = columnKind(element, dialect);
+          return inner.endsWith("[]") && element.kind === "array" && delimiterOf(element.element.type) === undefined ? `{${inner}}[]` : "text";
+        }
       }
       if (dialect === "mysql" && name === "bit") return t.size?.exact === 1 ? "bool" : "bytes";
       return `${columnKind(t.element.type, dialect)}[]`;
@@ -301,7 +497,8 @@ export function columnKind(t: EngineType, dialect: Dialect): Kind {
     case "map":
       return dialect === "postgres" && name === "hstore" ? "hstore" : "unknown";
     case "union":
-      if (dialect === "sqlite") return "label" in t && t.label !== undefined ? sqliteDeclaredKind(t.label) : "unknown";
+      // SQLite: what a declared column stores, or a number SQLite computes as an INTEGER or a REAL.
+      if (dialect === "sqlite" && "label" in t && t.label !== undefined) return sqliteDeclaredKind(t.label);
       if (dialect === "postgres" && (name === "inet" || name === "cidr")) return "text";
       return either(t.members.map((m) => columnKind(m, dialect)));
     case "tagged_union":
@@ -312,18 +509,19 @@ export function columnKind(t: EngineType, dialect: Dialect): Kind {
       // its type is.
       const shape = geometric(t);
       if (shape !== undefined) return shape;
-      return `(${t.fields.map((f) => {
+      // Its type's name, by which the run time reads the order of its fields in the live database (src/decode.ts, `liveRowKind`).
+      return rowKind("label" in t ? t.label : undefined, t.fields.map((f) => {
         const kind = columnKind(f.type, dialect);
         const delim = f.type.kind === "array" && kind.endsWith("[]") ? delimiterOf(f.type.element.type) : undefined;
-        return JSON.stringify(delim === undefined ? [f.name, kind] : [f.name, kind, delim]);
-      }).join(",")})`;
+        return [f.name, kind, delim] as const;
+      }));
     }
     case "text":
       return "text";
     // One of a few values of its type: a MySQL ENUM of known labels holds one of them or `''`,
     // which the run time refuses, and any other is its type's.
     case "enum":
-      return dialect === "mysql" && name === "enum" && t.type.kind === "text" && !t.values.includes("") ? "enum" : columnKind(t.type, dialect);
+      return dialect === "mysql" && name === "enum" && t.type.kind === "text" && !t.values.some((v) => v.value === "") ? "enum" : columnKind(t.type, dialect);
     case "range":
     case "multirange":
       // A Postgres range is an object of its bounds, each decoded from its text as its subtype is.
@@ -344,6 +542,12 @@ export function columnKind(t: EngineType, dialect: Dialect): Kind {
     default:
       return "text";
   }
+}
+
+/** Each parameter with its kind beside its type (`columnKind`), as a build step writes it, for a query defined by hand. */
+export function withKinds<I extends Readonly<Record<string, { readonly type: EngineType; readonly kind?: Kind }>>>(inputs: I | undefined, dialect: Dialect): I | undefined {
+  if (inputs === undefined) return undefined;
+  return Object.fromEntries(Object.entries(inputs).map(([name, input]) => [name, input.kind === undefined ? { ...input, kind: columnKind(input.type, dialect) } : input])) as unknown as I;
 }
 
 /** The TypeScript type of a scalar kind, `a|b` as the union of both; `unknown` where any part is. */
@@ -421,12 +625,13 @@ export function sixDigits(x: string): string {
 const micros = (fraction: string) => (fraction === "" ? ".000000" : fraction.padEnd(7, "0"));
 
 // timestamptz in DateStyle ISO: `2026-10-20 03:03:00.123456-07`, offsets with seconds before
-// standard time (`-07:52:58`), years past 9999, ` BC`. `new Date(text)`, which postgres.js and
+// standard time (`-07:52:58`), of three digits of hours under a POSIX zone (`XXX-100` writes
+// `+100`), years past 9999, ` BC`. `new Date(text)`, which postgres.js and
 // PGlite use, returns Invalid Date for the last three and reads year 0001 as 2001
 // (wiki/driver-decoding/spike/postgres.md); and a Date holds milliseconds, not the server's
 // microseconds. So Reylo moves the wall-clock time to UTC itself, in whole seconds on a day count,
 // and keeps the fraction as the server wrote it.
-const TSTZ = /^(\d{4,})-(\d\d)-(\d\d) (\d\d):(\d\d):(\d\d)(\.\d{1,6})?([+-])(\d\d)(?::(\d\d))?(?::(\d\d))?( BC)?$/;
+const TSTZ = /^(\d{4,})-(\d\d)-(\d\d) (\d\d):(\d\d):(\d\d)(\.\d{1,6})?([+-])(\d\d|1\d\d)(?::(\d\d))?(?::(\d\d))?( BC)?$/;
 
 /** Days from 1970-01-01 to a date of the proleptic Gregorian calendar, year 0 being 1 BC (Howard Hinnant's days_from_civil). */
 function daysFromCivil(y: number, m: number, d: number): number {
@@ -609,12 +814,12 @@ type BufferClass = { from(data: string, encoding: string): Uint8Array; isBuffer(
 const NodeBuffer = (globalThis as { Buffer?: BufferClass }).Buffer;
 // TextDecoder is a global in every runtime Reylo supports; it is typed here rather than through
 // the DOM lib or Node's, which a project that type-checks Reylo's sources need not have.
-const Utf8 = (globalThis as unknown as { TextDecoder: new (label?: string) => { decode(bytes: Uint8Array): string } }).TextDecoder;
-const utf8Decoder = new Utf8("utf-8");
+const Utf8 = (globalThis as unknown as { TextDecoder: new (label?: string, options?: { ignoreBOM?: boolean }) => { decode(bytes: Uint8Array): string } }).TextDecoder;
+let utf8Decoder: { decode(bytes: Uint8Array): string } | undefined;
 
-/** UTF-8 bytes as text: a Buffer's own toString where the bytes are one. */
+/** UTF-8 bytes as text: a Buffer's own toString where the bytes are one, and either way a leading U+FEFF is the value's, kept. */
 export function utf8(bytes: Uint8Array): string {
-  return NodeBuffer?.isBuffer(bytes) ? (bytes as Uint8Array & { toString(encoding: string): string }).toString("utf8") : utf8Decoder.decode(bytes);
+  return NodeBuffer?.isBuffer(bytes) ? (bytes as Uint8Array & { toString(encoding: string): string }).toString("utf8") : (utf8Decoder ??= new Utf8("utf-8", { ignoreBOM: true })).decode(bytes);
 }
 const fromHex = (Uint8Array as unknown as { fromHex?: (hex: string) => Uint8Array }).fromHex;
 
@@ -697,21 +902,6 @@ export function hstoreText(v: object, fail: (message: string) => never): string 
 type Point = { x: number; y: number };
 const POINTS = /\(([^,()]+),([^,()]+)\)/g;
 const points = (x: string): Point[] => Array.from(x.matchAll(POINTS), (m) => ({ x: +m[1]!, y: +m[2]! }));
-const GEOMETRIC_DECODERS: Readonly<Record<Geometric, Decoder>> = {
-  point: (x) => points(x)[0],
-  line: (x) => {
-    const [a, b, c] = x.slice(1, -1).split(",").map(Number);
-    return { a, b, c };
-  },
-  lseg: points,
-  box: (x) => {
-    const [high, low] = points(x);
-    return { high, low };
-  },
-  path: (x) => ({ closed: x[0] === "(", points: points(x) }),
-  polygon: points,
-  circle: (x) => ({ center: points(x)[0], radius: +x.slice(x.lastIndexOf(",") + 1, -1) }),
-};
 
 /**
  * The text of each field of a Postgres row value, `(1,"a b",,"x""y")` (record_out), null where a
@@ -763,6 +953,38 @@ export const isRangeKind = (kind: Kind): boolean => kind.startsWith("range:");
 export const isMultirangeKind = (kind: Kind): boolean => kind.startsWith("multirange:");
 /** Whether one value of `kind` is itself a JavaScript array (a vector, a segment, a polygon, a multirange), so that an array of them is no deeper dimension. */
 export const isArrayValued = (kind: Kind): boolean => kind === "vector" || kind === "lseg" || kind === "polygon" || isMultirangeKind(kind);
+
+/**
+ * Whether a JavaScript array standing where an element of `element` goes is a level of the array
+ * around it rather than one element: the one rule `.run()` counts a Postgres array's dimensions by
+ * and a parameter writes them by. A value of most types is no array, so an array there is a level.
+ * One that is an array itself (`isArrayValued`) holds neither an array nor a null (a vector its
+ * numbers, a segment and a polygon their points, a multirange its ranges), so an array holding
+ * either, or a hole, is a level and any other is one value, `[]` an empty multirange. A JSON value may be any
+ * array, so an array there is one JSON value.
+ */
+export function isLevel(element: Kind, a: readonly unknown[]): boolean {
+  if (element === "json") return false;
+  if (!isArrayValued(element)) return true;
+  // A hole is an undefined too, which `some` would skip.
+  for (let i = 0; i < a.length; i++) if (!(i in a) || a[i] === null || a[i] === undefined || Array.isArray(a[i])) return true;
+  return false;
+}
+/** The kind of a whole array standing as an element, `int[]` of `{int[]}`; undefined for any other kind. */
+export const wholeArrayKind = (kind: Kind): Kind | undefined => (kind.startsWith("{") && kind.endsWith("}") ? kind.slice(1, -1) : undefined);
+
+/**
+ * The dimensions of each array of whole arrays, and of each whole array in it, as its text had them,
+ * a `{` for each before its first element (after any bounds, `[0:1]=`), or as a driver's own arrays
+ * of each element's text nest: its value alone can't tell its own levels from its elements'
+ * (`[[null]]` is one level of an element `{NULL}`, or two of NULL elements), which
+ * `withinDimensions` reads here.
+ */
+const wholeDepths = new WeakMap<unknown[], number>();
+function recordDepth(text: string, v: unknown): unknown {
+  if (Array.isArray(v)) wholeDepths.set(v, /^(?:\[[^=]*=)?(\{*)/.exec(text)![1]!.length);
+  return v;
+}
 const subtypeKind = (kind: Kind): Kind => kind.slice(kind.indexOf(":") + 1);
 
 /** A range from its text, each bound by `bound`. */
@@ -861,6 +1083,8 @@ function setKey(row: Record<string, unknown>, name: string, v: unknown): void {
 
 /** A number as float8's input reads it: `Infinity`, `-Infinity` and `NaN` as JavaScript writes them, and -0 with its sign. */
 const floatText = (n: number): string => (Object.is(n, -0) ? "-0" : String(n));
+/** A vector's finite floats as the text pgvector's input and a MySQL VECTOR's `to_vector` read: JSON's, but -0 as `-0`, whose sign JSON.stringify drops and both keep. */
+export const vectorText = (v: readonly number[]): string => (v.some((n) => Object.is(n, -0)) ? `[${v.map(floatText).join(",")}]` : JSON.stringify(v));
 const isObject = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v) && !(v instanceof Uint8Array);
 /** Whether `v` is an object of exactly the keys `keys`. */
 const hasKeys = (v: unknown, keys: readonly string[]): v is Record<string, unknown> => isObject(v) && Object.keys(v).length === keys.length && keys.every((k) => k in v);
@@ -928,12 +1152,6 @@ function rangeText(t: Extract<EngineType, { kind: "range" | "multirange" }>, v: 
 /** A value inside an array's or a row value's text: quoted, with each quote and backslash escaped. */
 const quoted = (text: string) => `"${text.replace(/["\\]/g, "\\$&")}"`;
 
-/** Whether a value of `t` may itself be a JavaScript array, which is then one element, never a dimension: a vector, a segment, a polygon, a multirange (`isArrayValued`), and a JSON value. */
-const arrayValued = (t: EngineType) => {
-  const kind = columnKind(t, "postgres");
-  return isArrayValued(kind) || kind === "json";
-};
-
 /**
  * A value of the Postgres type `t` as the text its input function reads: a row value from an
  * object of its fields, a geometric type from its object, and each part of either as a parameter
@@ -967,13 +1185,13 @@ export function postgresLiteral(t: EngineType, v: unknown, fail: (message: strin
     const delim = delimiterOf(element) ?? ",";
     const write = (a: unknown): string => {
       if (!Array.isArray(a)) return fail(`an array; got ${describe(a)}.`);
-      return `{${a.map((e) => (e === null || e === undefined ? "NULL" : Array.isArray(e) && !arrayValued(element) ? write(e) : quoted(postgresLiteral(element, e, fail)))).join(delim)}}`;
+      return `{${a.map((e) => (e === null || e === undefined ? "NULL" : Array.isArray(e) && !holdsWholeArrays(t) && isLevel(columnKind(element, "postgres"), e) ? write(e) : quoted(postgresLiteral(element, e, fail)))).join(delim)}}`;
     };
     return write(v);
   }
-  if (t.kind === "json") return JSON.stringify(v);
+  if (t.kind === "json") return writeJson(v, "postgres", fail) as string;
   if (kind === "hstore" && isObject(v)) return hstoreText(v, (message) => fail(message.replace(/^is /, "")));
-  if (kind === "vector" && Array.isArray(v) && v.every((n) => typeof n === "number" && Number.isFinite(n))) return JSON.stringify(v);
+  if (kind === "vector" && Array.isArray(v) && v.every((n) => typeof n === "number" && Number.isFinite(n))) return vectorText(v);
   if (v instanceof Uint8Array) {
     let hex = "\\x";
     for (const byte of v) hex += (byte < 16 ? "0" : "") + byte.toString(16);
@@ -996,28 +1214,81 @@ export function postgresLiteral(t: EngineType, v: unknown, fail: (message: strin
 /** A MySQL SET from its text, its members joined by commas (`a,c`), none for an empty one. */
 const members = (x: string): Set<string> => new Set(x === "" ? [] : x.split(","));
 
-const TEXT_DECODERS: Readonly<Record<ScalarKind, Decoder>> = {
-  bool: (x) => x === "t",
-  int: number,
-  float: number,
-  int8: (x) => BigInt(x),
-  decimal: identity,
+/** Postgres's readers of the kinds whose text is not the value itself, each its own export, so that a module imports the ones its columns read (src/loader.ts, `moduleReaders`). */
+export const readBool: Decoder = (x) => x === "t";
+export const readNumber: Decoder = number;
+export const readInt8: Decoder = (x) => BigInt(x);
+export const readDate: Decoder = date;
+export const readTimestamp: Decoder = timestamp;
+export const readTimestamptz: Decoder = instant;
+export const readInterval: Decoder = duration;
+export const readJson: Decoder = (x) => JSON.parse(x);
+export const readBytes: Decoder = bytea;
+// pgvector prints the shortest text of each float, `[1,2.5,1e-07]`, which JSON reads exactly.
+export const readVector: Decoder = (x) => JSON.parse(x);
+export const readSet: Decoder = (x) => members(x);
+
+/** The kinds whose text is not the value itself, each read by its own reader (`allReaders`). */
+export const READ_KINDS = /^(?:bool|int|float|int8|date|timestamp|timestamptz|interval|json|bytes|vector|set)$/;
+
+/** Readers by kind: each kind whose text is not its value, with its reader. A kind left out is read as its text. */
+export type Readers = Readonly<Partial<Record<Kind, Decoder>>>;
+
+/** Every reader, by kind, which `defineQuery` passes and a module that reads none of them never names. */
+export const allReaders: Readers = { bool: readBool, int: readNumber, float: readNumber, int8: readInt8, date: readDate, timestamp: readTimestamp, timestamptz: readTimestamptz, interval: readInterval, json: readJson, bytes: readBytes, vector: readVector, set: readSet };
+
+/** The export of each reader, by its kind, which a module imports (src/loader.ts). */
+export const READER_EXPORTS: Readonly<Record<string, string>> = { bool: "readBool", int: "readNumber", float: "readNumber", int8: "readInt8", date: "readDate", timestamp: "readTimestamp", timestamptz: "readTimestamptz", interval: "readInterval", json: "readJson", bytes: "readBytes", vector: "readVector", set: "readSet" };
+
+/**
+ * The readers the queries of this process passed, by kind: a define function installs each
+ * query's, so that a value of a kind no query declares (a column a migration added under
+ * `select *`) is read as its text, as one no reader names is.
+ */
+const readers: Record<Kind, Decoder> = {};
+
+/** A query's readers, for every query of the process (src/index.ts, `define`). */
+export function installReaders(r: Readers): void {
+  // Each kind has one reader for the process: the first query's, which every module's is.
+  for (const [kind, reader] of Object.entries(r)) if (reader && !(kind in readers)) readers[kind] = reader;
+}
+
+/** The kinds a kind holds a scalar of: itself, an array's or a whole array's elements, a row value's fields, a range's bounds, and an either's members. */
+export function scalarKinds(kind: Kind, into = new Set<Kind>()): Set<Kind> {
+  const whole = wholeArrayKind(kind);
+  if (whole !== undefined) return scalarKinds(whole, into);
+  if (kind.endsWith("[]")) return scalarKinds(elementKind(kind), into);
+  if (isRowKind(kind)) {
+    for (const [, k] of rowFields(kind)) scalarKinds(k, into);
+    return into;
+  }
+  if (isRangeKind(kind) || isMultirangeKind(kind)) return scalarKinds(subtypeKind(kind), into);
+  if (kind.includes("|")) {
+    for (const k of kind.split("|")) scalarKinds(k, into);
+    return into;
+  }
+  into.add(kind);
+  return into;
+}
+
+/** Postgres's kinds whose readers come with its rarer types (`postgresTypes`): the geometric types, hstore and money. */
+type RareKind = Geometric | "hstore" | "money";
+const RARE_DECODERS: Readonly<Record<RareKind, Decoder>> = {
   money,
-  text: identity,
-  date,
-  timestamp,
-  timestamptz: instant,
-  interval: duration,
-  json: (x) => JSON.parse(x),
-  bytes: bytea,
-  // pgvector prints the shortest text of each float, `[1,2.5,1e-07]`, which JSON reads exactly.
-  vector: (x) => JSON.parse(x),
   hstore,
-  ...GEOMETRIC_DECODERS,
-  enum: identity,
-  set: (x) => members(x),
-  geometry: identity,
-  unknown: identity,
+  point: (x) => points(x)[0],
+  line: (x) => {
+    const [a, b, c] = x.slice(1, -1).split(",").map(Number);
+    return { a, b, c };
+  },
+  lseg: points,
+  box: (x) => {
+    const [high, low] = points(x);
+    return { high, low };
+  },
+  path: (x) => ({ closed: x[0] === "(", points: points(x) }),
+  polygon: points,
+  circle: (x) => ({ center: points(x)[0], radius: +x.slice(x.lastIndexOf(",") + 1, -1) }),
 };
 
 /**
@@ -1062,20 +1333,102 @@ export function parseArray(text: string, element: (text: string) => unknown, del
  * column holds, so a value of more is refused, naming the column. An array the statement builds
  * of arrays (`array_agg` over an array column) is declared with a `[]` per level, and holds them.
  * Postgres's arrays are rectangular, so the depth of the first element at each level is every one's.
- * An element that is an array itself (a vector, a segment, a polygon, a multirange) is one level
- * more; a JSON element may be one at any depth, which its type holds whatever the dimensions around it.
+ * An element that is an array itself (a vector, a segment, a polygon, a multirange) is told from a
+ * level as a parameter tells it (`isLevel`); a JSON element may be one at any depth, which its type
+ * holds whatever the dimensions around it.
+ * A whole array standing as an element (`{k}`) is held to its own kind's, and the array around it to
+ * its own by the dimensions its text had (`recordDepth`). An array a row value's field holds is held
+ * to the field's kind, in a column of rows or an array of them, and named by its field.
  */
-export function withinDimensions(v: unknown, kind: Kind, column: string): unknown {
+export function withinDimensions(v: unknown, kind: Kind, column: string, path?: FieldPath, jsonOnly = false): unknown {
+  if (!kind.endsWith("[]")) {
+    // Of two fields of one name the row holds the last one's value, and its type shows that field.
+    if (isRowKind(kind) && isObject(v)) for (const [name, inner] of lastOfEach(rowFields(kind))) if (jsonOnly ? holdsJsonArray(inner) : holdsArray(inner)) withinDimensions(v[name], inner, column, { fields: [...(path?.fields ?? []), name], inArray: path?.inArray ?? false }, jsonOnly);
+    return v;
+  }
+  if (!Array.isArray(v)) return v;
   const element = elementKind(kind);
-  if (!Array.isArray(v) || element === "json") return v;
   const declared = (kind.length - element.length) / 2;
-  let depth = isArrayValued(element) ? -1 : 0;
-  for (let level: unknown = v; Array.isArray(level); level = level.find((e) => e !== null)) depth++;
-  if (depth <= declared) return v;
+  const whole = wholeArrayKind(element);
+  // Under allow_nested_arrays only an array of JSON is held to its dimensions: its type has no deeper form, since its value can't tell a level from a JSON array.
+  const holds = !jsonOnly || element === "json";
+  const rows = (level: unknown[]): void => {
+    if (!holdsArray(element)) return;
+    const inside: FieldPath = { fields: path?.fields ?? [], inArray: true };
+    const each = (at: unknown[]): void => {
+      for (const e of at) Array.isArray(e) ? each(e) : withinDimensions(e, element, column, inside, jsonOnly);
+    };
+    each(level);
+  };
+  // A whole array's own dimensions, from its text, whatever its elements are.
+  const recorded = wholeDepths.get(v);
+  if (recorded !== undefined && whole === undefined) {
+    if (holds && recorded > declared) throw tooDeep(column, recorded, declared, path, element === "json");
+    rows(v);
+    return v;
+  }
+  if (element === "json") return v;
+  if (whole !== undefined) {
+    // An array of whole arrays: only its text told its own levels from its elements' (a driver's
+    // own arrays are taken at the levels declared); each element is held to its own.
+    const depth = recorded ?? declared;
+    if (holds && depth > declared) throw tooDeep(column, depth, declared, path);
+    const each = (level: unknown[], at: number): void => {
+      for (const e of level) if (Array.isArray(e)) at > 1 ? each(e, at - 1) : withinDimensions(e, whole, column, path && { ...path, inArray: true }, jsonOnly);
+    };
+    // Under allow_nested_arrays the levels around them may be more than declared, which their text recorded.
+    each(v, recorded ?? declared);
+    return v;
+  }
+  let depth = 0;
+  for (let level: unknown = v; Array.isArray(level) && (depth === 0 || isLevel(element, level)); level = level.find((e) => e !== null)) depth++;
+  if (holds && depth > declared) throw tooDeep(column, depth, declared, path, element === "json");
+  rows(v);
+  return v;
+}
+
+const holdsJsonArrayCache = new Map<Kind, boolean>();
+/** Whether a value of `kind` is an array of JSON or holds one in a row value's field: what `withinDimensions` holds to its dimensions under allow_nested_arrays too. */
+export function holdsJsonArray(kind: Kind): boolean {
+  // A whole array standing as an element (a domain's over jsonb[]) is one as its own kind is.
+  const whole = wholeArrayKind(kind);
+  if (whole !== undefined) return holdsJsonArray(whole);
+  if (kind.endsWith("[]")) return elementKind(kind) === "json" || holdsJsonArray(elementKind(kind));
+  if (!isRowKind(kind)) return false;
+  let holds = holdsJsonArrayCache.get(kind);
+  if (holds === undefined) holdsJsonArrayCache.set(kind, (holds = rowFields(kind).some(([, inner]) => holdsJsonArray(inner))));
+  return holds;
+}
+
+/** The row value's fields that lead to an array, from the column, and whether an array of rows stands between, so that the field can't be read off the column alone. */
+type FieldPath = { readonly fields: readonly string[]; readonly inArray: boolean };
+
+const holdsArrayCache = new Map<Kind, boolean>();
+/** Whether a value of `kind` is a Postgres array or holds one in a row value's field: what `withinDimensions` holds to its dimensions. */
+export function holdsArray(kind: Kind): boolean {
+  if (kind.endsWith("[]")) return true;
+  if (!isRowKind(kind)) return false;
+  let holds = holdsArrayCache.get(kind);
+  if (holds === undefined) holdsArrayCache.set(kind, (holds = rowFields(kind).some(([, inner]) => holdsArray(inner))));
+  return holds;
+}
+
+/** A name as SQL reads it whatever it is, a keyword (`current_date`) or mixed case included: quoted. */
+const ident = (name: string) => `"${name.replace(/"/g, '""')}"`;
+
+/** Why a Postgres array is refused: it holds `depth` dimensions, and its type `declared`; `path` names the row value's field that holds it. */
+function tooDeep(column: string, depth: number, declared: number, path?: FieldPath, json = false): DecodeError {
+  // allow_nested_arrays types no array of JSON at any depth, so for one it is no way out.
+  const nesting = json ? "" : " allow_nested_arrays: true in .reylo.yaml to type it at any depth.";
+  if (path !== undefined) {
+    // The field read off the column, a column expression, is typed as JSON through to_jsonb, where the whole row's to_jsonb holds the field's array to its dimensions too. A field of a row inside an array can be read so only once that row is.
+    const read = path.inArray ? (nesting ? ` Set${nesting}` : "") : ` Select to_jsonb((${ident(column)}).${path.fields.map(ident).join(".")}) to read that field as JSON${nesting ? `, or set${nesting}` : "."}`;
+    return new DecodeError(`Column "${column}" holds, in its row value's field ${JSON.stringify(path.fields.join("."))}, an array of ${depth} dimensions, and its type has ${declared === 1 ? "one" : declared}: Reylo types a Postgres array with the dimensions its type declares, which Postgres doesn't enforce.${read}`);
+  }
   // An array built of arrays is too deep only where an array column it collects is.
-  throw new DecodeError(
+  return new DecodeError(
     declared === 1
-      ? `Column "${column}" holds an array of ${depth} dimensions, and its type has one: Reylo types a Postgres array column with one dimension, which Postgres doesn't enforce. Select to_jsonb(${column}) to read it as JSON, or set allow_nested_arrays: true in .reylo.yaml to type it at any depth.`
+      ? `Column "${column}" holds an array of ${depth} dimensions, and its type has one: Reylo types a Postgres array column with one dimension, which Postgres doesn't enforce. Select to_jsonb(${column}) to read it as JSON${nesting ? `, or set${nesting}` : "."}`
       : `Column "${column}" holds an array of ${depth} dimensions, and its type has ${declared}: an array column it collects holds more than one dimension, which Postgres doesn't enforce. Collect to_jsonb(<that column>) instead to read it as JSON.`,
   );
 }
@@ -1089,7 +1442,7 @@ export function elementKind(kind: Kind): Kind {
 }
 
 /** The decoder of an array of row values: parseArray, in one pass over a flat array's text, which is nearly every array of rows. An element is quoted, a backslash escaping within it, unless it is `NULL` or a row with no character to quote. */
-function rowsDecoder(element: Decoder): Decoder {
+export function rowsDecoder(element: Decoder): Decoder {
   return (x) => {
     if (x.charCodeAt(0) !== LEFT_BRACE || x.charCodeAt(1) === LEFT_BRACE) return parseArray(x, element);
     const out: unknown[] = [];
@@ -1125,10 +1478,40 @@ function rowsDecoder(element: Decoder): Decoder {
 
 /** The decoder of a Postgres value of `kind` from its text; `delim` is an array's (`;` for `box[]`). */
 export function textDecoder(kind: Kind, delim = ","): Decoder {
+  const whole = wholeArrayKind(kind);
+  if (whole !== undefined) {
+    const inner = textDecoder(whole);
+    return (x) => recordDepth(x, inner(x));
+  }
   if (kind.endsWith("[]")) {
     const element = textDecoder(elementKind(kind), delim);
-    return isRowKind(elementKind(kind)) && delim === "," ? rowsDecoder(element) : (x) => parseArray(x, element, delim);
+    // An array of whole arrays, or of JSON, which may be arrays themselves: only the text tells its levels from its elements'.
+    if (wholeArrayKind(elementKind(kind)) !== undefined || elementKind(kind) === "json") return (x) => recordDepth(x, parseArray(x, element, delim));
+    return isRowKind(elementKind(kind)) && delim === "," ? rare(kind, (types) => types.rowsDecoder(element)) : (x) => parseArray(x, element, delim);
   }
+  if (isRareKind(kind)) return rare(kind, (types) => types.decoder(kind));
+  // A kind with a reader no query of the process has installed yet is looked up again as it reads:
+  // a decoder built for a result's type, which a driver's table keeps by oid, would otherwise read
+  // its text for good, past the module a later import defines.
+  const reader = readers[kind];
+  if (reader) return reader;
+  return READ_KINDS.test(kind) ? (x) => (readers[kind] ?? identity)(x) : identity;
+}
+
+/**
+ * A decoder of Postgres's rarer types, `of` the installed ones; where none are installed yet, taken
+ * from them on the first value it reads, and refused then if there are still none. Building one
+ * never throws: a driver's table of every built-in type's decoder (PGlite's, pg's) is built for
+ * statements that read none of them.
+ */
+function rare(kind: Kind, of: (types: PostgresTypes) => Decoder): Decoder {
+  if (installed) return of(installed);
+  let decode: Decoder | undefined;
+  return (x) => (decode ??= of(postgresTypesFor(kind)))(x);
+}
+
+/** The text decoder of a kind of Postgres's rarer types (`isRareKind`). */
+export function rareDecoder(kind: Kind): Decoder {
   if (isRowKind(kind)) return rowDecoder(kind);
   if (isRangeKind(kind)) {
     const bound = textDecoder(subtypeKind(kind));
@@ -1138,7 +1521,48 @@ export function textDecoder(kind: Kind, delim = ","): Decoder {
     const bound = textDecoder(subtypeKind(kind));
     return (x) => multirangeParts(x).map((r) => parseRange(r, bound));
   }
-  return TEXT_DECODERS[kind as ScalarKind] ?? identity;
+  return RARE_DECODERS[kind as RareKind];
+}
+
+// ---------------------------------------------------------------------------------------------
+// Postgres's rarer types: row values, ranges and multiranges, the geometric types, hstore and
+// money. A build step's module passes them,
+// `postgresTypes` from "reylo" (src/postgres-types.ts), where its statement reads or binds one, and
+// its define function installs them, so that an app none of whose statements holds one bundles
+// none of their readers and writers. They are installed once for the process rather than handed
+// down with each query, since every driver's path reads values by kind alone.
+
+/** A kind of Postgres's rarer types, itself and not in an array's elements: a row value, a range, a multirange, a geometric type, an hstore or a money. */
+export const isRareKind = (kind: Kind): boolean => isRowKind(kind) || isRangeKind(kind) || isMultirangeKind(kind) || RARE_KIND.test(kind);
+const RARE_KIND = /^(?:point|line|lseg|box|path|polygon|circle|hstore|money)$/;
+
+/** Whether a kind holds one of Postgres's rarer types anywhere: in its elements, a row value's fields, or a range's bounds. What the module a build step writes imports them for (src/loader.ts). */
+export const holdsRareKind = (kind: Kind): boolean => /\(|range:|\b(?:point|line|lseg|box|path|polygon|circle|hstore|money)\b/.test(kind);
+
+/** Postgres's rarer types' readers and writers, `postgresTypes` (src/postgres-types.ts). */
+export type PostgresTypes = {
+  readonly decoder: (kind: Kind) => Decoder;
+  readonly rowsDecoder: (element: Decoder) => Decoder;
+  readonly literal: (t: EngineType, v: unknown, fail: (message: string) => never) => string;
+  readonly hstoreText: (v: object, fail: (message: string) => never) => string;
+  /** The check that a session writes a `money` in the C locale's form, before a statement with a `money` parameter, `name`, runs. */
+  readonly checkMoney: (c: AnyClient, query: QueryModule<"postgres">, name: string) => Promise<void>;
+  /** Each declared row value's kind with the fields of each named row type it holds in their live order, by one catalog query per client (src/decode.ts, `liveRowKind`); `oids`, the type each one's result gave it, where known. */
+  readonly liveRowKinds: (key: object, kinds: readonly Kind[], load: (sql: string) => Promise<(string | null)[][]>, oids?: readonly (number | undefined)[]) => Promise<Kind[]>;
+};
+
+let installed: PostgresTypes | undefined;
+
+/** Postgres's rarer types for every query of the process, as a define function is handed them. */
+export function installPostgresTypes(types: PostgresTypes): void {
+  installed = types;
+}
+
+/** Postgres's rarer types, which a value of `kind` needs; refused where no query installed them, naming the query's file where it is known. */
+export function postgresTypesFor(kind: Kind, source?: string): PostgresTypes {
+  if (installed) return installed;
+  const base = kind.replace(/(?:\[\])+$/, "");
+  throw stale(source, `postgresTypes, which reads and writes a Postgres ${isRowKind(base) ? "row value" : isRangeKind(base) ? "range" : isMultirangeKind(base) ? "multirange" : base}`);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1150,6 +1574,15 @@ export function textDecoder(kind: Kind, delim = ","): Decoder {
 
 /** Why a value cannot be given its kind: Reylo's error, naming the column. */
 export class DecodeError extends TypeError {}
+
+/**
+ * The error of a query whose module doesn't pass a piece of the run time its statement needs,
+ * which every build step writes: a module an earlier reylo wrote, or a query defined by hand with
+ * a dialect's own define function rather than `defineQuery`, which passes every piece.
+ */
+export function stale(source: string | undefined, needs: string): TypeError {
+  return new TypeError(`${source ? `${source}: ` : ""}This query needs ${needs}, which its module doesn't pass: build it again with this version of reylo (reylo generate typescript writes the files it wrote), or define it by hand with defineQuery.`);
+}
 
 /** Why a parameter's value cannot be bound: Reylo's error, naming the parameter. */
 export class ParameterError extends TypeError {}
@@ -1172,8 +1605,6 @@ export function describe(v: unknown): string {
   return String(v);
 }
 
-const MAX_SAFE = Number.MAX_SAFE_INTEGER;
-
 /** An integer as a number, refused where a number cannot hold it exactly. */
 export function exactInteger(v: number | bigint, column: string): number {
   if (typeof v === "bigint") {
@@ -1182,10 +1613,10 @@ export function exactInteger(v: number | bigint, column: string): number {
     // row with a SQLite BIGINT, beside which better-sqlite3 reads every integer as a BigInt, from
     // 3.3 to 5.2 ms per 10,000 rows.
     const n = Number(v);
-    if (n > MAX_SAFE || n < -MAX_SAFE) throw outOfRange(String(v), column);
+    if (n > Number.MAX_SAFE_INTEGER || n < -Number.MAX_SAFE_INTEGER) throw outOfRange(String(v), column);
     return n;
   }
-  if (v > MAX_SAFE || v < -MAX_SAFE) throw outOfRange(String(v), column, true);
+  if (v > Number.MAX_SAFE_INTEGER || v < -Number.MAX_SAFE_INTEGER) throw outOfRange(String(v), column, true);
   return v;
 }
 
@@ -1296,26 +1727,15 @@ export function float32s(bytes: Uint8Array, column: string): number[] {
 }
 
 /**
- * `v` as a value of `kind`, from the form a driver decoded it to; `column` names it in an error. A
- * number past ±(2^53 - 1) in an integer column is one the driver already rounded, and is refused.
- * `delim` is an array's, where its text is what the driver gave; `postgres` says the value is a
- * Postgres one, whose `timestamp` takes six fraction digits.
+ * `v` as a value of `kind`, from the form a MySQL or SQLite driver decoded it to; `column` names it
+ * in an error. A number past ±(2^53 - 1) in an integer column is one the driver already rounded, and
+ * is refused. `postgres` says the value is a Postgres one, whose `timestamp` takes six fraction
+ * digits: a kind only Postgres has goes through `coercePostgres`, so that no other database's
+ * bundle holds its readers.
  */
-export function coerce(kind: Kind, v: unknown, column: string, delim = ",", postgres = false): unknown {
+export function coerce(kind: Kind, v: unknown, column: string, postgres = false): unknown {
   if (v === null || v === undefined) return null;
-  if (kind.endsWith("[]")) {
-    const element = elementKind(kind);
-    if (typeof v === "string") return parseArray(v, (s) => coerce(element, s, column, ",", postgres), delim);
-    if (Array.isArray(v)) return v.map((e) => (Array.isArray(e) ? coerce(kind, e, column, delim, postgres) : coerce(element, e, column, ",", postgres)));
-    // A MySQL VECTOR's bytes: no driver gives any other array of floats as bytes.
-    if (element === "float" && isBytes(v)) return float32s(v, column);
-    // Bun.sql's int4[] and float4[] are typed arrays.
-    if (ArrayBuffer.isView(v) && !(v instanceof DataView)) return Array.from(v as unknown as ArrayLike<unknown>, (e) => coerce(element, e, column));
-    return v;
-  }
-  // A row value, and a geometric type, are their text where no driver parses them.
-  if (isRowKind(kind) || isRangeKind(kind) || isMultirangeKind(kind)) return typeof v === "string" ? textDecoder(kind)(v) : v;
-  if (GEOMETRIC.has(kind)) return typeof v === "string" ? GEOMETRIC_DECODERS[kind as Geometric](v) : v;
+  if (kind.endsWith("[]")) return coerceArray(kind, v, column, (k, e) => coerce(k, e, column, postgres));
   if (kind.includes("|")) return coerceEither(kind, v, column);
   switch (kind as ScalarKind) {
     case "bool":
@@ -1324,7 +1744,7 @@ export function coerce(kind: Kind, v: unknown, column: string, delim = ",", post
     case "float":
       if (typeof v === "number") return kind === "int" ? exactInteger(v, column) : v;
       if (typeof v === "bigint") return exactInteger(v, column);
-      if (typeof v === "string" && v !== "" && !Number.isNaN(+v)) return kind === "int" && /^[+-]?\d+$/.test(v) ? exactInteger(BigInt(v), column) : +v;
+      if (typeof v === "string" && v !== "" && (!Number.isNaN(+v) || (kind === "float" && v === "NaN"))) return kind === "int" && /^[+-]?\d+$/.test(v) ? exactInteger(BigInt(v), column) : +v;
       return v;
     case "int8":
       if (typeof v === "bigint" || typeof v === "number" || typeof v === "string") return bigInteger(v, column);
@@ -1332,35 +1752,17 @@ export function coerce(kind: Kind, v: unknown, column: string, delim = ",", post
     case "decimal":
       if (typeof v === "bigint" || typeof v === "number") return String(v);
       return v;
-    case "money":
-      return typeof v === "string" ? money(v) : v;
     case "date":
     case "timestamp":
       if (v instanceof Date) return utcText(v, kind as "date" | "timestamp", column, postgres);
       // Bun.sql's `infinity`.
       if (v === Infinity || v === -Infinity) return v > 0 ? "infinity" : "-infinity";
       return v;
-    case "timestamptz":
-      if (typeof v === "string") return instant(v);
-      if (v instanceof Date) return instantOfDate(v, column);
-      // Bun.sql's `infinity`.
-      if (v === Infinity || v === -Infinity) return v > 0 ? "infinity" : "-infinity";
-      return v;
-    case "interval":
-      return typeof v === "string" ? duration(v) : v;
     case "json":
     case "vector":
       return typeof v === "string" ? JSON.parse(v) : v;
-    case "hstore":
-      return typeof v === "string" ? hstore(v) : v;
     case "bytes":
-      if (isBytes(v)) return v;
-      if (v instanceof ArrayBuffer) return new Uint8Array(v);
-      // D1's BLOB is an array of numbers; mariadb's and Bun.sql's BIT(1) a truth value.
-      if (Array.isArray(v)) return Uint8Array.from(v as number[]);
-      if (typeof v === "boolean") return Uint8Array.of(v ? 1 : 0);
-      if (typeof v === "string") return bytea(v);
-      return v;
+      return toBytes(v);
     case "enum":
       // MySQL stores `''` for a value an ENUM does not list, under INSERT IGNORE or outside strict
       // mode, which the column's union does not admit.
@@ -1379,6 +1781,84 @@ export function coerce(kind: Kind, v: unknown, column: string, delim = ",", post
       return v;
     default:
       return v;
+  }
+}
+
+/** Binary data as a Uint8Array, from whatever a driver read: D1's BLOB is an array of numbers, mariadb's and Bun.sql's BIT(1) a truth value, and a string Postgres's text of it. */
+export function toBytes(v: unknown): unknown {
+  if (isBytes(v)) return v;
+  if (v instanceof ArrayBuffer) return new Uint8Array(v);
+  if (Array.isArray(v)) return Uint8Array.from(v as number[]);
+  if (typeof v === "boolean") return Uint8Array.of(v ? 1 : 0);
+  if (typeof v === "string") return bytea(v);
+  return v;
+}
+
+/** An array's elements as values of its element kind, `each` reading each one; a nested array is a level of the same array. */
+function coerceArray(kind: Kind, v: unknown, column: string, each: (kind: Kind, v: unknown) => unknown): unknown {
+  const element = elementKind(kind);
+  if (Array.isArray(v)) return v.map((e) => (Array.isArray(e) ? coerceArray(kind, e, column, each) : each(element, e)));
+  // A MySQL VECTOR's bytes: no driver gives any other array of floats as bytes.
+  if (element === "float" && isBytes(v)) return float32s(v, column);
+  // Bun.sql's int4[] and float4[] are typed arrays.
+  if (ArrayBuffer.isView(v) && !(v instanceof DataView)) return Array.from(v as unknown as ArrayLike<unknown>, (e) => each(element, e));
+  return v;
+}
+
+/**
+ * How a driver's own array of JSON holds each value: `text`, its text, so that the array's levels
+ * are its dimensions (Slonik's tag); `decoded`, a value the driver read, which may be an array
+ * itself (Bun.sql's own decoder); unknown otherwise, where each string is read as JSON text and the
+ * levels are taken as they are.
+ */
+export type JsonElements = "text" | "decoded" | undefined;
+
+/**
+ * `v` as a Postgres value of `kind`, from the form a driver decoded it to (`coerce`): the kinds only
+ * Postgres has, and an array's text, which `delim` separates; `jsonElements` says how a driver's own
+ * array of JSON holds each value.
+ */
+export function coercePostgres(kind: Kind, v: unknown, column: string, delim = ",", jsonElements?: JsonElements): unknown {
+  if (v === null || v === undefined) return null;
+  const whole = wholeArrayKind(kind);
+  // A whole array still in its text is the server's text, which a driver that parsed the array
+  // around it left as it was.
+  if (whole !== undefined) return typeof v === "string" ? textDecoder(kind)(v) : coercePostgres(whole, v, column);
+  if (kind.endsWith("[]")) {
+    const element = elementKind(kind);
+    if (typeof v === "string") {
+      const parsed = parseArray(v, (s) => coercePostgres(element, s, column), delim);
+      return wholeArrayKind(element) === undefined && element !== "json" ? parsed : recordDepth(v, parsed);
+    }
+    // A driver that decoded each JSON value itself gives them as values, a string among them a JSON string, never text to read again.
+    if (Array.isArray(v) && element === "json" && jsonElements === "decoded") return v;
+    if (Array.isArray(v) && (wholeArrayKind(element) !== undefined || element === "json")) {
+      // A driver's own array, as PGlite's parser gives one, whose arrays are its levels: each whole
+      // array in it is still its text.
+      const out = v.map((e) => (Array.isArray(e) ? coercePostgres(kind, e, column, delim, jsonElements) : coercePostgres(element, e, column)));
+      // Its levels are the array's where each whole array, or each JSON value, is still its text, as the caller that passes `text` knows.
+      if (wholeArrayKind(element) !== undefined || jsonElements === "text") {
+        let depth = 0;
+        for (let level: unknown = v; Array.isArray(level); level = level.find((e) => e !== null)) depth++;
+        wholeDepths.set(out, depth);
+      }
+      return out;
+    }
+    return coerceArray(kind, v, column, (k, e) => coercePostgres(k, e, column));
+  }
+  // A row value, a range, a geometric type, an hstore and a money are their text where no driver parses them.
+  if (isRareKind(kind)) return typeof v === "string" ? textDecoder(kind)(v) : v;
+  switch (kind) {
+    case "timestamptz":
+      if (typeof v === "string") return instant(v);
+      if (v instanceof Date) return instantOfDate(v, column);
+      // Bun.sql's `infinity`.
+      if (v === Infinity || v === -Infinity) return v > 0 ? "infinity" : "-infinity";
+      return v;
+    case "interval":
+      return typeof v === "string" ? duration(v) : v;
+    default:
+      return coerce(kind, v, column, true);
   }
 }
 

@@ -5,21 +5,23 @@
 // project file names under `env` (by default `.env.local`, then `.env`, beside it), and a `${VAR}`
 // in a URL is replaced from that. A `$(command)` in `direct_url` is replaced by what the command
 // prints, so that a secret can come from a password manager or a cloud's token command instead of
-// a file. The URL's scheme names the dialect. The connection is
+// a file. The URL's scheme names the dialect. The connection is the shadow database of
+// `reylo migrate deploy --dry-run -- <command>` inside that command, else
 // `direct_url`, else `${DATABASE_URL}`, and never `url`, which the file keeps for another use
 // (wiki/project-config.md section 4). A file that sets `url` without `direct_url` is told so by
 // `reylo analyze` and `reylo play`, once, and by the error a project with no connection gets; never by an error of
 // its own, since TypeScript makes every content mapper diagnostic one. With no URL, the dialect
 // is the one the entries of the project's cache (`reylo/.cache/`) record.
-import { spawnSync } from "node:child_process";
+import { spawnSync, type SpawnSyncOptionsWithStringEncoding } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type Engine, MissingEngine } from "./engine.ts";
+import { nativeBinary } from "./native.ts";
 import { DECIMAL_LIBRARIES, type Codecs, type DecimalLibrary, type Library } from "./codecs.ts";
 
-export type Dialect = "postgres" | "sqlite" | "mysql";
+export type Dialect = "postgres" | "sqlite" | "mysql" | "clickhouse" | "sqlserver";
 
 /** What the engine reads out of `.reylo.yaml`: the keys the library looks at. */
 export type ProjectFile = {
@@ -33,6 +35,8 @@ export type ProjectFile = {
   /** The directory of the project's own files, `reylo` beside the project file when absent. */
   dir?: string;
   js?: { codecs?: Codecs };
+  /** Reylo Migrate's settings, which its own code reads. */
+  migrate?: { exclude?: unknown; schema?: string; strict_checks?: boolean };
 };
 
 export type ResolvedProject = {
@@ -45,13 +49,13 @@ export type ResolvedProject = {
   dialect: Dialect;
   /** Whether a parameter the statement does not type is an error rather than `unknown`: true unless the file says `allow_untyped_params: true`. */
   strictParams: boolean;
-  /** Whether a Postgres array column may hold nested arrays, typed at any depth and with nothing refused: false unless the file says `allow_nested_arrays: true`. */
+  /** Whether a Postgres array column may hold nested arrays, typed at any depth and with nothing refused, as a parameter of its type takes them: false unless the file says `allow_nested_arrays: true`. */
   allowNestedArrays: boolean;
   /** Whether each statement carries a sqlcommenter comment naming its file (src/sqlcommenter.ts): true unless the file says `sqlcommenter: false`. */
   sqlcommenter: boolean;
   /** The type `.run()` gives each family of values where the file's `js.codecs` names one (src/codecs.ts). */
   codecs: Codecs;
-  /** The connection the type check uses: `direct_url` when the file names one, else `DATABASE_URL`; never `url`. */
+  /** The connection the type check uses: a dry run's shadow inside its command, else `direct_url` when the file names one, else `DATABASE_URL`; never `url`. */
   url: string | undefined;
   /** Where the URL came from, for a diagnostic: never the URL itself. */
   urlSource: string;
@@ -66,6 +70,12 @@ export type ResolvedProject = {
   watched: string[];
   /** Why the project cannot be used, already placed (`.reylo.yaml:3:1: ...`); every transform reports it. */
   error: string | undefined;
+  /** Why the project file couldn't be read, which leaves every setting at its default, the directory included. */
+  unread?: string | undefined;
+  /** The project file's `migrate.exclude`, as the engine read it, for Reylo Migrate's own code. */
+  exclude?: unknown;
+  /** Whether the project file's `migrate.schema` declares the schema, in place of `schema.sql`. */
+  schemaDeclared: boolean;
   /** That the file sets `url`, which Reylo does not read, and no `direct_url`: said once per project, never an error. */
   notice: string | undefined;
   /** What the project is told when it has no connection: where to set one. */
@@ -134,7 +144,7 @@ function cachedDialects(cache: string): Dialect[] {
   for (const name of names.slice(0, CACHED_READ)) {
     try {
       const { dialect } = JSON.parse(readFileSync(join(dir, name), "utf8")) as { dialect?: unknown };
-      if (dialect === "postgres" || dialect === "mysql" || dialect === "sqlite") found.add(dialect);
+      if (dialect === "postgres" || dialect === "mysql" || dialect === "sqlite" || dialect === "clickhouse" || dialect === "sqlserver") found.add(dialect);
     } catch {}
     if (found.size > 1) break;
   }
@@ -147,6 +157,10 @@ export function dialectOf(url: string): Dialect | undefined {
   if (scheme === "postgres" || scheme === "postgresql") return "postgres";
   if (scheme === "mysql" || scheme === "mariadb") return "mysql";
   if (scheme === "file" || scheme === "sqlite") return "sqlite";
+  if (scheme === "sqlserver" || scheme === "mssql") return "sqlserver";
+  // ClickHouse is named by the URL of its HTTP interface, as an app gives it to @clickhouse/client,
+  // after `clickhouse+`: a bare http:// or https:// names no one database.
+  if (scheme === "clickhouse+http" || scheme === "clickhouse+https") return "clickhouse";
   return undefined;
 }
 
@@ -343,12 +357,26 @@ function inUserinfo(parts: UrlPart[]): Set<UrlPart> {
 /** What each command printed, by directory and command: run once per process, and again on a refused login or after a failure has stood a minute. */
 const commandOutputs = new Map<string, { value: string } | { error: string; at: number }>();
 
+/** The engine binary, whose `reylo shell -c` runs a command on Windows, or why there is none. */
+function windowsShell(): { binary: string } | { error: string } {
+  try {
+    return { binary: nativeBinary() };
+  } catch (e) {
+    return { error: (e as Error).message };
+  }
+}
+
 /** What a command prints, its trailing newlines dropped, or why it printed nothing usable. */
 function commandOutput(command: string, cwd: string, env: Record<string, string>, fresh: boolean): { value: string } | { error: string } {
   const key = `${cwd}\0${command}`;
   const kept = commandOutputs.get(key);
   if (!fresh && kept && ("value" in kept || Date.now() - kept.at < FAILED_COMMAND_TTL)) return kept;
-  const run = spawnSync(command, { shell: true, cwd, env, encoding: "utf8", timeout: COMMAND_TIMEOUT_MS, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+  // On Windows, which has no sh, in Reylo's own shell, which reads it as `sh -c` does elsewhere,
+  // as the engine runs every other `$(…)` of the file (engine/native/src/shell.rs).
+  const shell = process.platform === "win32" ? windowsShell() : undefined;
+  if (shell && "error" in shell) return { error: `which could not start: ${shell.error}` };
+  const options: SpawnSyncOptionsWithStringEncoding = { cwd, env, encoding: "utf8", timeout: COMMAND_TIMEOUT_MS, stdio: ["ignore", "pipe", "pipe"], windowsHide: true };
+  const run = shell ? spawnSync(shell.binary, ["shell", "-c", command], options) : spawnSync(command, { ...options, shell: true });
   const said = run.stderr?.split(/\r?\n/).map((line) => line.trim()).find(Boolean)?.slice(0, 300);
   let outcome: { value: string } | { error: string };
   if (run.error) {
@@ -364,13 +392,16 @@ function commandOutput(command: string, cwd: string, env: Record<string, string>
   return outcome;
 }
 
+/** The variable `reylo migrate deploy --dry-run -- <command>` names its shadow database in, for the command's analyses alone. */
+export const ANALYSIS_URL = "REYLO_ANALYSIS_URL";
+
 /**
  * The project `projectDir` belongs to. `engine` reads the project file: any database's engine does
  * (src/engine.ts, `anyEngine`), and where reylo has none to run a project file is the project's error.
  * With `urlGiven`, a caller has named its own database, so the project's connection is left unread,
  * and neither a command in `direct_url` nor a variable it names can fail.
  */
-export function resolveProject(engine: Engine | MissingEngine, projectDir: string, env: Record<string, string | undefined> = process.env, options: { urlGiven?: boolean } = {}): ResolvedProject {
+export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, projectDir: string, env: Record<string, string | undefined> = process.env, options: { urlGiven?: boolean } = {}): ResolvedProject {
   const file = findProjectFile(projectDir, env);
   const root = file ? dirname(file) : packageDir(projectDir, env);
   const shown = (path: string) => (isAbsolute(path) ? relative(projectDir, path).split(sep).join("/") || path : path);
@@ -399,6 +430,7 @@ export function resolveProject(engine: Engine | MissingEngine, projectDir: strin
   // Both names beside one package.json: whichever were read, edits to the other would do nothing.
   const both = PROJECT_FILES.map((name) => join(root, name));
   if (!env.REYLO_CONFIG && both.every((path) => existsSync(path))) error = `${both.map(shown).join(" and ")} are both project files; keep one.`;
+  const unread = error;
   const envFiles = (config.env ?? DEFAULT_ENV_FILES).map((f) => resolve(root, f));
   // The process environment wins; among the files, the first that sets a variable does.
   const lookup = (name: string): { value: string; source: string } | undefined => {
@@ -417,7 +449,11 @@ export function resolveProject(engine: Engine | MissingEngine, projectDir: strin
   const missingUrl = urlAlone
     ? `No database URL: ${shown(file!)} sets url, which Reylo does not read; set direct_url there, or DATABASE_URL in the environment, .env.local or .env.`
     : `No database URL: set DATABASE_URL in the environment, .env.local or .env, or "direct_url" in ${file ? shown(file) : PROJECT_FILE}.`;
-  const written = options.urlGiven ? undefined : config.direct_url;
+  // Inside `reylo migrate deploy --dry-run -- <command>`, every analysis the command runs reads the
+  // shadow database it runs on, which it names in REYLO_ANALYSIS_URL. The migrations' own commands
+  // never read it, so a deploy inside that command still reaches the project's database.
+  const shadow = options.urlGiven ? undefined : env[ANALYSIS_URL] || undefined;
+  const written = options.urlGiven || shadow ? undefined : config.direct_url;
   let refreshUrl: (() => string | undefined) | undefined;
   if (written !== undefined) {
     const missing: string[] = [];
@@ -477,23 +513,27 @@ export function resolveProject(engine: Engine | MissingEngine, projectDir: strin
         }
       } else url = texts.join("");
     }
+  } else if (shadow) {
+    url = shadow;
+    urlSource = "the shadow database of reylo migrate deploy --dry-run";
   } else if (!options.urlGiven) {
     const hit = lookup("DATABASE_URL");
     url = hit?.value;
     if (hit) urlSource = hit.source;
   }
   let dialect = url ? dialectOf(url) : "postgres";
-  if (url && !dialect) error ??= `Cannot tell the database from the URL (${urlSource}): reylo reads postgres://, postgresql://, mysql://, file: and sqlite: URLs.`;
+  if (url && !dialect) error ??= `Cannot tell the database from the URL (${urlSource}): reylo reads postgres://, postgresql://, mysql://, sqlserver://, file: and sqlite: URLs, and for ClickHouse clickhouse+http:// or clickhouse+https://, the URL of its HTTP interface.`;
   const unusable = url && dialect === "sqlite" ? sqliteUrlProblem(url) : undefined;
   if (unusable) error ??= `Cannot read the SQLite URL ${url} (${urlSource}): ${unusable}.`;
-  // Either name, created or removed, changes the project.
-  const watched = [...new Set([...(file ? [file] : []), ...both]), ...envFiles];
+  // Either name, created or removed, changes the project, and on SQLite so do the package.json and
+  // pnpm-workspace.yaml that say which drivers each statement is prepared on too (src/sqlite-drivers.ts).
+  const watched = [...new Set([...(file ? [file] : []), ...both]), ...envFiles, ...(dialect === "sqlite" ? ["package.json", "pnpm-workspace.yaml"].map((f) => join(packageDir(root), f)) : [])];
   // No URL names the database: the entries of the cache, which a build with no URL reads
   // (src/analyze.ts), do where they are all of one dialect.
   const cache = join(resolve(root, config.dir ?? "reylo"), ".cache");
   const cached = url ? [] : cachedDialects(cache);
   if (cached.length === 1) dialect = cached[0];
-  return { file, root, cache, dialect: dialect ?? "postgres", strictParams: !(config.allow_untyped_params ?? false), allowNestedArrays: config.allow_nested_arrays ?? false, sqlcommenter: config.sqlcommenter ?? true, codecs: config.js?.codecs ?? {}, url, urlSource, refreshUrl, watched, error, notice, missingUrl };
+  return { file, root, cache, dialect: dialect ?? "postgres", strictParams: !(config.allow_untyped_params ?? false), allowNestedArrays: config.allow_nested_arrays ?? false, sqlcommenter: config.sqlcommenter ?? true, codecs: config.js?.codecs ?? {}, url, urlSource, refreshUrl, watched, error, unread, ...(config.migrate?.exclude !== undefined && { exclude: config.migrate.exclude }), schemaDeclared: config.migrate?.schema !== undefined, notice, missingUrl };
 }
 
 /**

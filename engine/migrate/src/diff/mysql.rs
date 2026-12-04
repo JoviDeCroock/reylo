@@ -5,7 +5,7 @@
 //! with its database), and the version comments the server wraps around newer clauses opened.
 //! The dependencies are the server's records where it keeps them (foreign keys,
 //! `view_table_usage`, `view_routine_usage`) and a generated column's own expression; the objects
-//! are those the comparator reads, with Reylo's history table left out.
+//! are those the comparator reads, with the history tables left out, Reylo's own and other tools'.
 //!
 //! MySQL commits every DDL statement on its own, so a plan changes each table in one `alter table`
 //! with a clause per change. A table is therefore one object whose definition is its whole body
@@ -17,7 +17,6 @@
 //! its table's triggers is part of it, is replaced with every trigger after it.
 
 use super::{Alterer, Change, Kind, Object, Schema};
-use crate::catalog::HISTORY_TABLE;
 use crate::db::{Db, Row};
 use crate::sql::{tokenize, Token, TokenKind};
 use crate::{Dialect, Error};
@@ -254,6 +253,56 @@ impl Column {
         }
     }
 
+    /// Its attributes: each word of `rest` outside parentheses (an expression's) and strings (a
+    /// comment's), uppercased, with its byte range.
+    fn attributes(&self) -> Vec<(String, usize, usize)> {
+        let mut depth = 0usize;
+        let mut out = Vec::new();
+        for t in tokenize(&self.rest, Dialect::Mysql) {
+            match (t.kind, t.text.as_str()) {
+                (TokenKind::Symbol, "(") => depth += 1,
+                (TokenKind::Symbol, ")") => depth = depth.saturating_sub(1),
+                (TokenKind::Word, _) if depth == 0 => out.push((t.upper(), t.start, t.end)),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    fn not_null(&self) -> bool {
+        self.attributes().windows(2).any(|w| w[0].0 == "NOT" && w[1].0 == "NULL")
+    }
+
+    fn counts(&self) -> bool {
+        self.attributes().iter().any(|(w, _, _)| w == "AUTO_INCREMENT")
+    }
+
+    /// The column made NOT NULL, without AUTO_INCREMENT.
+    fn held(&self) -> Column {
+        let attributes = self.attributes();
+        let mut cut = Vec::new();
+        let mut k = 0;
+        while k < attributes.len() {
+            let (w, start, end) = &attributes[k];
+            let next = attributes.get(k + 1).filter(|(n, _, _)| w == "NOT" && n == "NULL");
+            let before = k.checked_sub(1).map(|p| attributes[p].0.as_str());
+            if let Some((_, _, next_end)) = next {
+                cut.push((*start, *next_end));
+                k += 1;
+            } else if w == "AUTO_INCREMENT" || (w == "NULL" && before != Some("DEFAULT")) {
+                cut.push((*start, *end));
+            }
+            k += 1;
+        }
+        let mut rest = self.rest.clone();
+        for (start, end) in cut.into_iter().rev() {
+            let end = end + rest[end..].len() - rest[end..].trim_start().len();
+            rest.replace_range(start..end, "");
+        }
+        // Last, which MySQL takes after any attribute, a generation's included, where it takes none before one.
+        Column { rest: format!("{} not null", rest.trim()).trim_start().to_string(), ..self.clone() }
+    }
+
     fn written(&self, table_collation: Option<&str>) -> String {
         let mut c = self.clone();
         if table_collation == Some(c.collation.as_str()) {
@@ -261,8 +310,7 @@ impl Column {
         }
         // MySQL shows a nullable AUTO_INCREMENT column without its NULL, and makes one written so
         // NOT NULL.
-        let words: Vec<&str> = c.rest.split_whitespace().collect();
-        if words.contains(&"auto_increment") && !words.windows(2).any(|w| w == ["not", "null"]) && !words.contains(&"null") {
+        if c.counts() && !c.not_null() && !c.attributes().iter().any(|(w, _, _)| w == "NULL") {
             c.rest = format!("null {}", c.rest);
         }
         format!("{} {}", self.q, c.def())
@@ -339,7 +387,9 @@ pub async fn read(db: &mut Db) -> Result<Schema, Error> {
 }
 
 async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
-    let history = HISTORY_TABLE;
+    let tools = crate::catalog::mysql_tool_tables(db).await?;
+    let kept = crate::catalog::mysql_project("table_name", &tools);
+    let kept_trigger = crate::catalog::mysql_project_trigger(&tools);
     let first = |rows: Vec<Row>, name: &str| rows.first().map(|r| r.text(name).to_string()).unwrap_or_default();
     let ctx = Ctx {
         db: first(db.rows("select database() as n").await?, "n"),
@@ -353,9 +403,9 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
     let mut infos: BTreeMap<(String, String), Row> = BTreeMap::new();
     for r in db
         .rows(&format!(
-            "select table_name as t, column_name as c, column_type as type, collation_name as collation, generation_expression as gen,
+            "select table_name as t, column_name as c, column_type as type, collation_name as collation, generation_expression as gen, extra as extra,
               case when extra like '%DEFAULT_GENERATED%' then column_default end as expression
-            from information_schema.columns where table_schema = database() and table_name <> '{history}'"
+            from information_schema.columns where table_schema = database() and {kept}"
         ))
         .await?
     {
@@ -381,7 +431,7 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
     for r in db
         .rows(&format!(
             "select table_name as t, index_name as i, non_unique as nonunique, column_name as col, sub_part as sub, expression as expr
-            from information_schema.statistics where table_schema = database() and table_name <> '{history}' order by table_name, index_name, seq_in_index"
+            from information_schema.statistics where table_schema = database() and {kept} order by table_name, index_name, seq_in_index"
         ))
         .await?
     {
@@ -404,7 +454,7 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
     for r in db
         .rows(&format!(
             "select table_name as t, constraint_name as n, column_name as col, referenced_table_schema as rs, referenced_table_name as rt, referenced_column_name as rc
-            from information_schema.key_column_usage where table_schema = database() and referenced_table_name is not null and table_name <> '{history}'
+            from information_schema.key_column_usage where table_schema = database() and referenced_table_name is not null and {kept}
             order by table_name, constraint_name, ordinal_position"
         ))
         .await?
@@ -437,7 +487,7 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
     };
     let in_cycle: BTreeSet<(String, String)> = fks.iter().filter(|((t, _), fk)| fk.ref_schema == ctx.db && fk.ref_table != *t && reaches(&fk.ref_table, t)).map(|(k, _)| k.clone()).collect();
 
-    let tables = db.rows(&format!("select table_name as name, table_type as type, table_collation as collation from information_schema.tables where table_schema = database() and table_name <> '{history}' order by table_name")).await?;
+    let tables = db.rows(&format!("select table_name as name, table_type as type, table_collation as collation from information_schema.tables where table_schema = database() and {kept} order by table_name")).await?;
     let views: BTreeSet<String> = tables.iter().filter(|r| r.text("type") == "VIEW").map(|r| r.text("name").to_string()).collect();
     for r in tables.iter().filter(|r| r.text("type") != "VIEW") {
         let name = r.text("name").to_string();
@@ -500,10 +550,16 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
             let Some(fk) = fks.get(&(name.clone(), fk_name.clone())) else { continue };
             let clause = ctx.tidy(&element, TABLE_TEXT);
             let same_db = fk.ref_schema == ctx.db;
-            let type_of = |t: &str, c: &str| infos.get(&(t.to_string(), c.to_string())).map(|r| r.text("type").to_string()).unwrap_or_default();
-            // The columns' types are part of it: a key cannot stay while either side's type
-            // changes, so it is dropped before the change and added after.
-            let types = fk.cols.iter().map(|c| type_of(&name, c)).chain(fk.refs.iter().map(|c| if same_db { type_of(&fk.ref_table, c) } else { String::new() })).collect::<Vec<_>>().join(", ");
+            // What MySQL won't change on either side of a key while it stands is part of it: each
+            // column's type, collation and AUTO_INCREMENT, so that the key is dropped before such a
+            // change and added after.
+            let held = |t: &str, c: &str| {
+                let Some(r) = infos.get(&(t.to_string(), c.to_string())) else { return String::new() };
+                let collation = r.get("collation").map(|n| format!(" collate {n}")).unwrap_or_default();
+                let counts = if r.text("extra").contains("auto_increment") { " auto_increment" } else { "" };
+                format!("{}{collation}{counts}", r.text("type"))
+            };
+            let columns = fk.cols.iter().map(|c| held(&name, c)).chain(fk.refs.iter().map(|c| if same_db { held(&fk.ref_table, c) } else { String::new() })).collect::<Vec<_>>().join(", ");
             let mut deps: BTreeSet<String> = fk.cols.iter().map(|c| format!("column {name}.{c}")).collect();
             let cycle = in_cycle.contains(&(name.clone(), fk_name.clone()));
             if cycle {
@@ -527,10 +583,16 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
                 id: format!("foreign key {name}.{fk_name}"),
                 kind: Some(Kind::Constraint),
                 owner: (!cycle).then(|| id.clone()),
-                def: format!("{clause} ({types})"),
+                def: format!("{clause} ({columns})"),
                 create: vec![format!("alter table {q} add {clause}")],
                 drop: vec![drop],
                 deps,
+                extra: tokenize(&clause, Dialect::Mysql)
+                    .windows(2)
+                    .any(|w| w[0].upper() == "SET" && w[1].upper() == "NULL")
+                    .then(|| format!("{SETS_NULL}{}", json!(fk.cols.iter().map(|c| format!("column {name}.{c}")).collect::<Vec<_>>())))
+                    .into_iter()
+                    .collect(),
                 ..Object::default()
             });
         }
@@ -567,7 +629,7 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
     }
 
     // Routines: functions and procedures, each in a namespace of its own.
-    for r in db.rows("select routine_name as n, routine_type as type, routine_definition as body, definer as definer from information_schema.routines where routine_schema = database() order by routine_name").await? {
+    for r in db.rows(&format!("select routine_name as n, routine_type as type, routine_definition as body, definer as definer from information_schema.routines where routine_schema = database() and {} order by routine_name", crate::catalog::mysql_project_routine())).await? {
         let (name, word) = (r.text("n"), r.text("type").to_ascii_lowercase());
         let q = ctx.ident(name);
         let column = if word == "function" { "Create Function" } else { "Create Procedure" };
@@ -591,7 +653,7 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
     let triggers = db
         .rows(&format!(
             "select trigger_name as n, event_manipulation as ev, event_object_table as t, action_statement as body, action_timing as timing, action_order as ord, definer as definer
-            from information_schema.triggers where trigger_schema = database() and event_object_table <> '{history}' order by event_object_table, action_timing, event_manipulation, action_order"
+            from information_schema.triggers where trigger_schema = database() and {kept_trigger} order by event_object_table, action_timing, event_manipulation, action_order"
         ))
         .await?;
     for (k, r) in triggers.iter().enumerate() {
@@ -618,10 +680,10 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
     // where the schema named a time of its own, not the moment the event was made. Nor is when a
     // one-time event runs, for the same reason.
     for r in db
-        .rows(
+        .rows(&format!(
             "select event_name as n, definer as definer, event_definition as body, event_type as type, interval_value as iv, interval_field as field, ends as ends, status as status, on_completion as oc, event_comment as comment,
               starts = created as now
-            from information_schema.events where event_schema = database() order by event_name",
+            from information_schema.events where event_schema = database() and {} order by event_name", crate::catalog::mysql_project_event()),
         )
         .await?
     {
@@ -752,7 +814,7 @@ fn elements(text: &str) -> Vec<String> {
 /// expression): escaped as a string's contents, and its bytes of UTF-8 read one character each.
 /// `show create table` renders the same expressions with every character beyond three bytes of
 /// UTF-8 replaced by `?`, so these are read from here and decoded.
-fn stored_text(text: &str) -> String {
+pub(crate) fn stored_text(text: &str) -> String {
     let mut unescaped = String::with_capacity(text.len());
     let mut chars = text.chars();
     while let Some(c) = chars.next() {
@@ -1115,7 +1177,25 @@ fn without_index_options(def: &str) -> String {
     OPTIONS.replace_all(def, "").into_owned()
 }
 
-fn alter_table(from: &Body, to: &Body, pairs: &[(String, String)], made: &BTreeSet<String>) -> Vec<String> {
+/// MySQL gives each NULL in a column made AUTO_INCREMENT the next value of its sequence, even in
+/// strict mode, which refuses a NULL in a column made NOT NULL: so a nullable column made
+/// AUTO_INCREMENT NOT NULL is made NOT NULL by a statement before, as it was otherwise (its name, its
+/// type, what indexes it), which fails on a NULL rather than numbering it (a row whose key had no
+/// parent would take one). Each such column, by the name it had, and its clause.
+fn held_columns(from: &Body, to: &Body, pairs: &[(String, String)]) -> Vec<(String, String)> {
+    let old_of: BTreeMap<&str, &str> = pairs.iter().map(|(o, n)| (n.as_str(), o.as_str())).collect();
+    let collation = (from.option("collate") == to.option("collate")).then(|| to.option("collate").unwrap_or_default());
+    let computed = |c: &Column| c.generation() == Some("virtual");
+    to.columns
+        .iter()
+        .filter_map(|c| {
+            let was = from.column(old_of.get(c.name.as_str()).copied().unwrap_or(&c.name))?;
+            (c.not_null() && c.counts() && !was.counts() && !was.not_null() && !computed(c) && !computed(was)).then(|| (was.name.clone(), format!("modify column {}", was.held().written(collation))))
+        })
+        .collect()
+}
+
+fn alter_table(from: &Body, to: &Body, pairs: &[(String, String)], made: &BTreeSet<String>, late: &BTreeSet<String>) -> Vec<String> {
     let pairs = pairs.to_vec();
     let map: BTreeMap<String, String> = pairs.iter().map(|(old, new)| (old.clone(), to.column(new).map(|c| c.q.clone()).unwrap_or_default())).collect();
     let old_of: BTreeMap<&str, &str> = pairs.iter().map(|(o, n)| (n.as_str(), o.as_str())).collect();
@@ -1206,8 +1286,13 @@ fn alter_table(from: &Body, to: &Body, pairs: &[(String, String)], made: &BTreeS
     let swaps = clauses.iter().any(|c| c.starts_with("drop index ") || c == "drop primary key");
     // A column made AUTO_INCREMENT needs a key in the statement that makes it so, which one a
     // foreign key would make only after.
-    let counts: Vec<&String> = to.columns.iter().filter(|c| c.rest.split_whitespace().any(|w| w == "auto_increment") && from.column(&c.name).is_none_or(|was| !was.rest.split_whitespace().any(|w| w == "auto_increment"))).map(|c| &c.name).collect();
+    let counts: Vec<&String> = to.columns.iter().filter(|c| c.counts() && from.column(&c.name).is_none_or(|was| !was.counts())).map(|c| &c.name).collect();
     let keys_a_count = |def: &str| counts.iter().any(|c| reads(def, c));
+    // The NOT NULL steps [`held_columns`] writes, each set in a statement of its own: those a key holds
+    // back (`late`), which the alterer joins to the key's drop, and the others, which it moves to the
+    // start of the plan.
+    let (late, early): (Vec<(String, String)>, Vec<(String, String)>) = held_columns(from, to, &pairs).into_iter().partition(|(c, _)| late.contains(c));
+    let (late, early): (Vec<String>, Vec<String>) = (late.into_iter().map(|(_, clause)| clause).collect(), early.into_iter().map(|(_, clause)| clause).collect());
     for (name, _, def) in to.indexes.iter().filter(|(n, _, d)| swaps || !made.contains(n) || keys_a_count(d)) {
         let was = from.indexes.iter().find(|(n, _, _)| n == name);
         if was.is_some_and(|(_, _, d)| seen_only(&index_now(d), def) && !indexes_on(d)) {
@@ -1251,11 +1336,30 @@ fn alter_table(from: &Body, to: &Body, pairs: &[(String, String)], made: &BTreeS
     // goes first, since a key the body changes may leave out a column it partitions by, and the
     // new comes last, by the keys the body made. Alone, it is one statement.
     let mut out = Vec::new();
+    if !early.is_empty() {
+        out.push(format!("alter table {} {}", to.q, early.join(", ")));
+    }
     if !first.is_empty() {
         out.push(format!("alter table {} {}", to.q, first.join(", ")));
     }
-    let repartitions = from.partition != to.partition;
-    let apart = repartitions && !from.partition.is_empty() && (to.partition.is_empty() || !clauses.is_empty());
+    if !late.is_empty() {
+        out.push(format!("alter table {} {}", to.q, late.join(", ")));
+    }
+    // A partition taken out of a range or list table is dropped with its rows, first, in place:
+    // what follows partitions what is left.
+    let (dropped, kept) = dropped_partitions(&from.partition, &to.partition);
+    if !dropped.is_empty() {
+        out.push(format!("alter table {} drop partition {}", to.q, dropped.join(", ")));
+    }
+    let partition = kept.unwrap_or_else(|| from.partition.clone());
+    let repartitions = if dropped.is_empty() { from.partition != to.partition } else { partition_list(&partition) != partition_list(&to.partition) };
+    // A change to the partitions that MySQL makes in place, where partitioning the whole table again
+    // copies every row while it blocks writes: in a statement after the table's own, unless that
+    // changes a column the partitioning reads.
+    let keeps_its_columns = from.columns.iter().filter(|c| reads(&from.partition, &c.name)).all(|c| !old_of.values().any(|o| *o == c.name) && to.column(&c.name).is_some_and(|now| now.def() == c.def()));
+    let in_place = (repartitions && keeps_its_columns).then(|| partitions_changed(&partition, &to.partition)).flatten();
+    let anew = repartitions && in_place.is_none();
+    let apart = anew && !partition.is_empty() && (to.partition.is_empty() || !clauses.is_empty());
     if apart {
         out.push(format!("alter table {} remove partitioning", to.q));
     }
@@ -1265,15 +1369,147 @@ fn alter_table(from: &Body, to: &Body, pairs: &[(String, String)], made: &BTreeS
         _ => out.push(format!("alter table {}\n  {}", to.q, clauses.join(",\n  "))),
     }
     out.extend(later.iter().map(|c| format!("alter table {} {c}", to.q)));
-    if repartitions && !to.partition.is_empty() {
+    if let Some(change) = in_place {
+        out.push(format!("alter table {} {change}", to.q));
+    } else if anew && !to.partition.is_empty() {
         out.push(format!("alter table {} {}", to.q, to.partition));
     }
     out
 }
 
+/// A partitioning clause in parts: what comes before its list of partitions (`partition by range
+/// (year(taken_on))`), and each partition's definition, as written. None where it lists none (`hash
+/// (id) partitions 4`) or something follows the list.
+fn partition_list(text: &str) -> Option<(String, Vec<String>)> {
+    let tokens = tokenize(text, Dialect::Mysql);
+    let mut depth = 0;
+    let open = tokens.iter().enumerate().position(|(k, t)| {
+        match t.text.as_str() {
+            "(" if depth == 0 && tokens.get(k + 1).is_some_and(|n| n.upper() == "PARTITION") => return true,
+            "(" => depth += 1,
+            ")" => depth -= 1,
+            _ => {}
+        }
+        false
+    })?;
+    let (mut parts, mut depth, mut start) = (Vec::new(), 0, tokens[open].end);
+    for t in &tokens[open..] {
+        match t.text.as_str() {
+            "(" => depth += 1,
+            "," if depth == 1 => {
+                parts.push(text[start..t.start].trim().to_string());
+                start = t.end;
+            }
+            ")" => {
+                depth -= 1;
+                if depth == 0 {
+                    parts.push(text[start..t.start].trim().to_string());
+                    return text[t.end..].trim().is_empty().then(|| (text[..tokens[open].start].trim().to_string(), parts));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The partitions of a range or list table that `new`, partitioning it the same way, no longer
+/// names, as `old` writes them, and `old` without them; none where it names none of `old`'s, which
+/// is the table partitioned anew.
+fn dropped_partitions(old: &str, new: &str) -> (Vec<String>, Option<String>) {
+    let (Some((head, a)), Some((other, b))) = (partition_list(old), partition_list(new)) else { return (vec![], None) };
+    let kind = head.to_ascii_lowercase();
+    if head != other || !(kind.starts_with("partition by range") || kind.starts_with("partition by list")) {
+        return (vec![], None);
+    }
+    let named: Vec<String> = b.iter().map(|p| partition_key(p)).collect();
+    let (gone, kept): (Vec<&String>, Vec<&String>) = a.iter().partition(|p| !named.contains(&partition_key(p)));
+    if gone.is_empty() || kept.is_empty() {
+        return (vec![], None);
+    }
+    let kept: Vec<&str> = kept.iter().map(|p| p.as_str()).collect();
+    (gone.iter().map(|p| partition_name(p)).collect(), Some(format!("{head} ({})", kept.join(", "))))
+}
+
+/// A partition's name as MySQL compares it, unquoted and in lowercase.
+fn partition_key(definition: &str) -> String {
+    tokenize(definition, Dialect::Mysql).get(1).and_then(name_of).unwrap_or_default().to_lowercase()
+}
+
+/// A partition's name, as its definition writes it.
+fn partition_name(definition: &str) -> String {
+    tokenize(definition, Dialect::Mysql).get(1).map(|t| t.text.clone()).unwrap_or_default()
+}
+
+/// What a range partition's definition says it holds values below: `(2027)`, or `maxvalue`.
+fn partition_bound(definition: &str) -> Option<String> {
+    let tokens = tokenize(definition, Dialect::Mysql);
+    let k = tokens.windows(3).position(|w| w[0].upper() == "VALUES" && w[1].upper() == "LESS" && w[2].upper() == "THAN")? + 3;
+    let first = tokens.get(k)?;
+    if first.text != "(" {
+        return Some(first.text.to_ascii_lowercase());
+    }
+    let mut depth = 0;
+    for t in &tokens[k..] {
+        match t.text.as_str() {
+            "(" => depth += 1,
+            ")" => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(definition[first.start..t.end].to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The clause that takes a range or list table's partitions from `old` to `new` in place, where the
+/// way they are partitioned stays (subpartitions aside): partitions appended to the list are added
+/// (`add partition`, which copies no rows and blocks no writes); a run of a range table's partitions
+/// that changes is reorganized (`reorganize partition … into`, which copies only those partitions'
+/// rows), with the partition after it where the run's last bound changes, so that it covers what it
+/// did. A list table's other changes, and a partition removed, are None: MySQL's `reorganize` of
+/// list partitions deletes the rows whose value the new lists lack, where partitioning the whole
+/// table again fails on such a row.
+fn partitions_changed(old: &str, new: &str) -> Option<String> {
+    let ((head, a), (other, b)) = (partition_list(old)?, partition_list(new)?);
+    let kind = head.to_ascii_lowercase();
+    let range = kind.starts_with("partition by range");
+    if head != other || !(range || kind.starts_with("partition by list")) || [old, new].iter().any(|t| t.to_ascii_lowercase().contains("subpartition")) {
+        return None;
+    }
+    if b.len() > a.len() && b[..a.len()] == a[..] {
+        return Some(format!("add partition ({})", b[a.len()..].join(", ")));
+    }
+    if !range {
+        return None;
+    }
+    let before = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let after = a[before..].iter().rev().zip(b[before..].iter().rev()).take_while(|(x, y)| x == y).count();
+    let (mut run, mut into) = (a[before..a.len() - after].to_vec(), b[before..b.len() - after].to_vec());
+    if into.is_empty() {
+        return None;
+    }
+    // A run may change what it covers only at the table's end, and only to cover more.
+    if run.is_empty() || run.last().and_then(|p| partition_bound(p)) != into.last().and_then(|p| partition_bound(p)) {
+        if after > 0 {
+            run.push(a[a.len() - after].clone());
+            into.push(b[b.len() - after].clone());
+        } else if run.is_empty() || into.last().and_then(|p| partition_bound(p)).as_deref() != Some("maxvalue") {
+            return None;
+        }
+    }
+    Some(format!("reorganize partition {} into ({})", run.iter().map(|p| partition_name(p)).collect::<Vec<_>>().join(", "), into.join(", ")))
+}
+
 /// What a table and its columns carry beside the body: the names of the table's foreign keys, and
 /// of the indexes those keys made for themselves, each a JSON list.
 const KEYS: &str = "foreign keys ";
+/// A foreign key's line naming the columns it sets null, each `column <table>.<column>`, which MySQL
+/// won't make NOT NULL while the key stands.
+const SETS_NULL: &str = "sets null ";
 const OWN: &str = "indexes of keys ";
 
 /// The indexes a new foreign key makes as it is added, which the table's own change leaves to it.
@@ -1283,26 +1519,185 @@ fn made_by_keys(from: &[String], to: &[String]) -> BTreeSet<String> {
     list(to, OWN).into_iter().filter(|n| !had.contains(n)).collect()
 }
 
+/// MySQL's alterer. A plan's `alter table` runs under a strict sql_mode wherever the session's isn't
+/// (`db::table_change_mode`), so a change to a type that can't hold one of a column's values fails on
+/// it, and loses nothing, and a column made AUTO_INCREMENT keeps the 0s it holds.
 #[derive(Default)]
 pub struct MysqlAlterer {
     decided: super::Decided,
-    /// Whether the session's sql_mode is not strict, so that a column changed to a type that can't
-    /// hold one of its values clamps or cuts the value short where a strict one fails the change.
-    clamps: bool,
+    /// The triggers both schemas have, which a plan may drop and make again.
+    swaps: std::cell::RefCell<Vec<Swap>>,
+    /// The columns, `column <table>.<column>`, of the first schema's foreign keys that set them null,
+    /// which MySQL won't make NOT NULL while such a key stands.
+    set_null: std::cell::RefCell<BTreeSet<String>>,
+    /// Each NOT NULL step a table's statements start with, as written there and as the start of the
+    /// plan writes it, under the table's name before any rename.
+    early: std::cell::RefCell<Vec<(String, String)>>,
+    /// Each NOT NULL step a key holds back, as written, its table as a statement names it, and its
+    /// columns, each `column <table>.<column>`.
+    late: std::cell::RefCell<Vec<(String, String, Vec<String>)>>,
+    /// For each column of the first schema a foreign key reads, on either side, the statements that
+    /// take such a key away: its own drop, and its table's.
+    unkeyed_by: std::cell::RefCell<BTreeMap<String, Vec<String>>>,
 }
 
 impl MysqlAlterer {
-    /// The alterer for a session whose sql_mode is `mode`.
-    pub fn for_mode(mode: &str) -> MysqlAlterer {
-        let strict = mode.split(',').any(|m| matches!(m.trim(), "STRICT_TRANS_TABLES" | "STRICT_ALL_TABLES" | "TRADITIONAL"));
-        MysqlAlterer { clamps: !strict, ..MysqlAlterer::default() }
-    }
-
     /// The columns of a table renamed between two of its bodies: the planner's decision where it
     /// made one, else its rule.
     fn pairs(&self, table: &str, from: &Body, to: &Body) -> Vec<(String, String)> {
         self.decided.of(table).unwrap_or_else(|| renames(from, to))
     }
+
+    /// The statements of a table's change ([`alter_table`]) as the first schema names it `table`,
+    /// with its NOT NULL step ([`held_columns`]) kept for [`Alterer::finish`] to move to the start of
+    /// the plan: there it fails on a NULL before anything else runs, a foreign key's drop included,
+    /// which MySQL commits on its own. A column under a key that sets it null keeps its step in
+    /// place, after the key's drop, and joins that drop's statement where it is of the same table,
+    /// which MySQL runs as one: a NULL then fails it with the key still in place.
+    fn table_statements(&self, table: &str, from: &Body, to: &Body, pairs: &[(String, String)], made: &BTreeSet<String>) -> Vec<String> {
+        let set_null = self.set_null.borrow();
+        let held = held_columns(from, to, pairs);
+        // InnoDB copies a table that has a FULLTEXT index to change it, and the copy refuses a column
+        // made NOT NULL under any foreign key: such a table keeps every step in place.
+        let copies = from.indexes.iter().any(|(_, _, def)| def.starts_with("fulltext "));
+        let late: BTreeSet<String> = held.iter().filter(|(c, _)| copies || set_null.contains(&format!("column {table}.{c}"))).map(|(c, _)| c.clone()).collect();
+        let early: Vec<&str> = held.iter().filter(|(c, _)| !late.contains(c)).map(|(_, clause)| clause.as_str()).collect();
+        if !early.is_empty() {
+            let clauses = early.join(", ");
+            let moved = (format!("alter table {} {clauses}", to.q), format!("alter table {} {clauses}", from.q));
+            let mut kept = self.early.borrow_mut();
+            if !kept.contains(&moved) {
+                kept.push(moved);
+            }
+        }
+        let held_back: Vec<&str> = held.iter().filter(|(c, _)| late.contains(c)).map(|(_, clause)| clause.as_str()).collect();
+        if !held_back.is_empty() {
+            let columns = late.iter().map(|c| format!("column {table}.{c}")).collect();
+            let joined = (format!("alter table {} {}", to.q, held_back.join(", ")), to.q.clone(), columns);
+            let mut kept = self.late.borrow_mut();
+            if !kept.contains(&joined) {
+                kept.push(joined);
+            }
+        }
+        alter_table(from, to, pairs, made, &late)
+    }
+}
+
+/// A trigger both schemas have: the statement that drops it as the first has it, the one that makes
+/// it as the second has it, and the tables it is on in each, as a statement names them.
+#[derive(Debug)]
+struct Swap {
+    drop: String,
+    create: String,
+    tables: Vec<String>,
+    /// The trigger's statement as the first schema makes it, whose names say what it reads.
+    old: String,
+}
+
+/// The table a `create trigger` is on, as it names it: the name after its event's `on`.
+fn trigger_table(create: &str) -> Option<String> {
+    let tokens = tokenize(create, Dialect::Mysql);
+    let at = tokens.windows(2).position(|w| matches!(w[0].upper().as_str(), "INSERT" | "UPDATE" | "DELETE") && w[1].upper() == "ON")?;
+    tokens.get(at + 2).map(|t| t.text.clone())
+}
+
+/// The plan's triggers dropped and made again, written as one statement group under `lock tables`
+/// on their tables. MySQL has no `create or replace trigger`, and commits each DDL statement on its
+/// own: between a trigger's drop and its create, a write to its table would run without it, and if
+/// the create failed the table would stay without it. Under the lock, a write waits for the group,
+/// then runs with the new trigger. The drops move later, past what can't touch the triggers they
+/// drop ([`crossable`]), and nothing else moves: the group holds the rest of the plan up to the last
+/// create, in the plan's order, which makes what each new trigger needs before it, but with the
+/// changes to tables first, so that one that fails, as a column's change can on a row, fails with
+/// the old trigger still in place. Where the group would hold anything but triggers and changes to
+/// tables, it isn't written so, and a comment above each drop says what runs without the trigger.
+fn lock_swaps(swaps: &[Swap], statements: &mut Vec<String>) {
+    let at = |s: &String, statements: &[String]| statements.iter().position(|t| t == s);
+    let swapped: Vec<&Swap> = swaps.iter().filter(|w| matches!((at(&w.drop, statements), at(&w.create, statements)), (Some(d), Some(c)) if d < c)).collect();
+    if swapped.is_empty() {
+        return;
+    }
+    let drops: Vec<String> = statements.iter().filter(|s| swapped.iter().any(|w| w.drop == **s)).cloned().collect();
+    let first_drop = statements.iter().position(|s| drops.contains(s)).expect("a drop");
+    let moved: Vec<String> = statements.iter().filter(|s| !drops.contains(*s)).cloned().collect();
+    let first = swapped.iter().filter_map(|w| at(&w.create, &moved)).min().expect("a create");
+    let last = swapped.iter().filter_map(|w| at(&w.create, &moved)).max().expect("a create");
+    let from = (first_drop..first).find(|k| !moved[*k].starts_with("--") && !crossable(&moved[*k], &swapped)).unwrap_or(first);
+    // A comment among them goes above the group, which is one file.
+    let (notes, held): (Vec<&String>, Vec<&String>) = moved[from..=last].iter().partition(|s| s.starts_with("--"));
+    let (changes, made): (Vec<&String>, Vec<&String>) = held.into_iter().partition(|s| altered_table(s).is_some());
+    let group: Vec<&String> = changes.into_iter().chain(drops.iter()).chain(made).collect();
+    // Each table to lock, and whether the group writes it: a table only a foreign key it adds
+    // references is read, to check the key, and stays readable. The names are the server's own, so
+    // two that differ in case are two tables.
+    let mut tables: Vec<(String, bool)> = Vec::new();
+    let mut lock = |table: String, write: bool| match tables.iter_mut().find(|(t, _)| unquoted(t) == unquoted(&table)) {
+        Some((_, w)) => *w |= write,
+        None => tables.push((table, write)),
+    };
+    for s in &group {
+        if let Some(w) = swapped.iter().find(|w| w.drop == **s || w.create == **s) {
+            w.tables.iter().for_each(|t| lock(t.clone(), true));
+        } else if let Some(table) = is_trigger_create(s).then(|| trigger_table(s)).flatten() {
+            lock(table, true);
+        } else if let Some(table) = altered_table(s) {
+            lock(table, true);
+            referenced_tables(s).into_iter().for_each(|t| lock(t, false));
+        } else {
+            for w in &swapped {
+                let name = w.drop.trim_start_matches("drop trigger ");
+                let k = statements.iter().position(|s| *s == w.drop).expect("a drop");
+                statements.insert(k, format!("-- Until {name} is made again, writes to {} run without it", w.tables.first().map(String::as_str).unwrap_or("its table")));
+            }
+            return;
+        }
+    }
+    let tables: Vec<String> = tables.into_iter().map(|(t, write)| format!("{t} {}", if write { "write" } else { "read" })).collect();
+    let body: Vec<&str> = group.iter().map(|s| s.trim_end().trim_end_matches(';')).collect();
+    let locked = format!("lock tables {};\n{};\nunlock tables", tables.join(", "), body.join(";\n"));
+    *statements = moved[..from].iter().cloned().chain(notes.into_iter().cloned()).chain([locked]).chain(moved[last + 1..].iter().cloned()).collect();
+}
+
+/// Whether a statement can run while a swapped trigger still runs, before its drop, and leave it as
+/// it works: one on an object none of the swapped triggers is on or names, or that makes a new one.
+fn crossable(statement: &str, swapped: &[&Swap]) -> bool {
+    let tokens = tokenize(statement, Dialect::Mysql);
+    let words: Vec<String> = tokens.iter().take(5).map(Token::upper).collect();
+    let named = |object: &str| swapped.iter().any(|w| w.tables.iter().any(|t| unquoted(t).eq_ignore_ascii_case(object)) || tokenize(&w.old, Dialect::Mysql).iter().filter_map(name_of).any(|n| n.eq_ignore_ascii_case(object)));
+    let replaces = words.iter().take(3).any(|w| w == "REPLACE");
+    // What the statement acts on: a table's change, an object dropped or renamed, or one made.
+    let object = match words.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["CREATE", ..] if !replaces => return true,
+        ["ALTER", "TABLE", ..] | ["RENAME", "TABLE", ..] => tokens.get(2),
+        ["DROP", _, "IF", "EXISTS", ..] => tokens.get(4),
+        ["DROP", ..] => tokens.get(2),
+        ["CREATE", "OR", "REPLACE", ..] => tokens.iter().skip(3).skip_while(|t| !matches!(t.upper().as_str(), "VIEW" | "FUNCTION" | "PROCEDURE")).nth(1),
+        _ => None,
+    };
+    object.and_then(name_of).is_some_and(|o| !named(&o))
+}
+
+/// A name as a statement writes it, read back: its quotes taken off, as MySQL reads it.
+fn unquoted(name: &str) -> String {
+    tokenize(name, Dialect::Mysql).first().and_then(name_of).unwrap_or_else(|| name.to_string())
+}
+
+/// The tables a statement's foreign keys reference, as it names them.
+fn referenced_tables(statement: &str) -> Vec<String> {
+    let tokens = tokenize(statement, Dialect::Mysql);
+    tokens.windows(2).filter(|w| w[0].upper() == "REFERENCES").map(|w| w[1].text.clone()).collect()
+}
+
+/// The table an `alter table` changes, as it names it.
+fn altered_table(statement: &str) -> Option<String> {
+    let tokens = tokenize(statement, Dialect::Mysql);
+    (tokens.len() > 2 && tokens[0].upper() == "ALTER" && tokens[1].upper() == "TABLE").then(|| tokens[2].text.clone())
+}
+
+/// Whether a statement makes a trigger, whatever its definer.
+fn is_trigger_create(s: &str) -> bool {
+    let words: Vec<String> = tokenize(s, Dialect::Mysql).iter().take_while(|t| t.upper() != "ON").map(Token::upper).collect();
+    words.first().is_some_and(|w| w == "CREATE") && words.iter().any(|w| w == "TRIGGER")
 }
 
 /// `text` with each name after its first parenthesis that names one of `columns` in another case
@@ -1368,102 +1763,117 @@ fn type_class(def: &str) -> super::TypeClass {
         // A timestamp is a moment, kept in UTC; a datetime is a wall-clock time.
         "datetime" => TypeClass::Timestamp { zone: false, precision: p.unwrap_or(0) },
         "timestamp" => TypeClass::Timestamp { zone: true, precision: p.unwrap_or(0) },
-        "time" => TypeClass::Time { precision: p.unwrap_or(0) },
+        "time" => TypeClass::Time { zone: false, precision: p.unwrap_or(0) },
         "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" => TypeClass::Text,
         "json" => TypeClass::Jsonb,
         _ => TypeClass::Other,
     }
 }
 
-/// Whether every value of the MySQL type `a` is a value of `b` too, so that a change from one to the
-/// other keeps every value under any sql_mode. Where it can't tell, no.
-fn holds_all(a: &str, b: &str) -> bool {
-    let (a, b) = (a.trim().to_lowercase(), b.trim().to_lowercase());
-    if a == b {
+/// Whether every value of the MySQL type `from` is one of `to` as it is, as information_schema
+/// writes them, so that converting a column refuses none in strict mode, which a table's change
+/// runs in: a wider integer or decimal of the same sign or none, an integer in a float or in a
+/// decimal of its digits, a longer string or bigger text, a time of any precision, and an enum or a
+/// set with every label it had.
+fn holds_every(from: &str, to: &str) -> bool {
+    if from == to {
         return true;
     }
-    let parse = |t: &str| -> (String, Vec<u32>, bool) {
-        let name: String = t.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
-        let args = t.find('(').and_then(|o| Some(&t[o + 1..o + t[o..].find(')')?])).map(|x| x.split(',').filter_map(|n| n.trim().parse().ok()).collect()).unwrap_or_default();
-        (name, args, t.split_whitespace().any(|w| w == "unsigned"))
+    let parts = |t: &str| -> (String, Vec<i64>, bool) {
+        let numbers = t.split_once('(').and_then(|(_, rest)| rest.split(')').next()).map(|n| n.split(',').filter_map(|n| n.trim().parse::<i64>().ok()).collect()).unwrap_or_default();
+        (base_type(t), numbers, t.contains(" unsigned"))
     };
-    let ((x, xa, xu), (y, ya, yu)) = (parse(&a), parse(&b));
-    let bytes = |n: &str| match n {
-        "tinyint" => Some(1),
-        "smallint" => Some(2),
-        "mediumint" => Some(3),
-        "int" | "integer" => Some(4),
-        "bigint" => Some(8),
-        _ => None,
+    let ((f, m, f_unsigned), (t, n, t_unsigned)) = (parts(from), parts(to));
+    // A negative value has no place in an unsigned type.
+    let signs = f_unsigned || !t_unsigned;
+    let bits = |b: &str| match b {
+        "tinyint" => 8,
+        "smallint" => 16,
+        "mediumint" => 24,
+        "int" | "integer" => 32,
+        "bigint" => 64,
+        _ => 0,
     };
-    // The digits of an integer type's widest value, and a sign.
-    let digits = |n: u32, unsigned: bool| [0, 3, 5, 8, 10, 0, 0, 0, 20][n as usize] - u32::from(!unsigned && n == 8) + u32::from(!unsigned);
-    // The most characters a value of a string type can hold (each of one byte), and the fewest
-    // it is sure to hold (each of four, in utf8mb4): a change keeps every value where the source's
-    // most fit the target's fewest.
-    let most = |n: &str, args: &[u32]| -> Option<u64> {
-        match n {
-            "char" | "varchar" => Some(u64::from(args.first().copied().unwrap_or(1))),
-            "tinytext" => Some(255),
-            "text" => Some(65_535),
-            "mediumtext" => Some(16_777_215),
-            "longtext" => Some(4_294_967_295),
-            _ => None,
-        }
+    let digits = |b: &str, unsigned: bool| match (bits(b), unsigned) {
+        (8, _) => 3,
+        (16, _) => 5,
+        (24, _) => 8,
+        (32, _) => 10,
+        (_, false) => 19,
+        _ => 20,
     };
-    let fewest = |n: &str, args: &[u32]| -> Option<u64> {
-        match n {
-            "char" | "varchar" => Some(u64::from(args.first().copied().unwrap_or(1))),
-            "tinytext" => Some(63),
-            "text" => Some(16_383),
-            "mediumtext" => Some(4_194_303),
-            "longtext" => Some(1_073_741_823),
-            _ => None,
-        }
+    // A decimal's digits before and after the point, `decimal` alone being `decimal(10,0)`.
+    let decimal = |n: &[i64]| match n {
+        [] => (10, 0),
+        [p] => (*p, 0),
+        [p, s, ..] => (p - s, *s),
     };
-    let set = |t: &str| -> Vec<String> { t.find('(').map(|o| t[o + 1..t.len().saturating_sub(1)].split(',').map(|l| l.trim().to_string()).collect()).unwrap_or_default() };
-    let precision = |args: &[u32]| args.first().copied().unwrap_or(0);
-    match (x.as_str(), y.as_str()) {
-        (p, q) if bytes(p).is_some() && bytes(q).is_some() => {
-            let (m, n) = (bytes(p).unwrap(), bytes(q).unwrap());
-            match (xu, yu) {
-                (false, true) => false,
-                (true, false) => n > m,
-                _ => n >= m,
+    let text = |b: &str| ["tinytext", "text", "mediumtext", "longtext"].iter().position(|x| *x == b);
+    let labels = |t: &str| -> Vec<String> {
+        let inside = t.split_once('(').map_or("", |(_, rest)| rest.strip_suffix(')').unwrap_or(rest));
+        let (mut out, mut label, mut quoted, mut chars) = (Vec::new(), String::new(), false, inside.chars().peekable());
+        while let Some(ch) = chars.next() {
+            match (ch, quoted) {
+                ('\'', true) if chars.peek() == Some(&'\'') => {
+                    chars.next();
+                    label.push('\'');
+                }
+                ('\'', _) => {
+                    if quoted {
+                        out.push(std::mem::take(&mut label));
+                    }
+                    quoted = !quoted;
+                }
+                (ch, true) => label.push(ch),
+                _ => {}
             }
         }
-        (p, "decimal" | "numeric") if bytes(p).is_some() => {
-            let (dp, ds) = (ya.first().copied().unwrap_or(10), ya.get(1).copied().unwrap_or(0));
-            (!yu || xu) && dp - ds >= digits(bytes(p).unwrap(), true)
-        }
-        (p, "double" | "real") if bytes(p).is_some() => ya.is_empty() && bytes(p).unwrap() <= 4 && (!yu || xu),
-        (p, "float") if bytes(p).is_some() => ya.is_empty() && bytes(p).unwrap() <= 2 && (!yu || xu),
-        (p, q) if bytes(p).is_some() && fewest(q, &ya).is_some() => fewest(q, &ya).unwrap() >= u64::from(digits(bytes(p).unwrap(), xu)),
+        out
+    };
+    match (f.as_str(), t.as_str()) {
+        (a, b) if bits(a) > 0 && bits(b) > 0 => signs && (bits(b) > bits(a) || (bits(b) == bits(a) && f_unsigned == t_unsigned)),
+        (a, "decimal" | "numeric") if bits(a) > 0 => signs && decimal(&n).0 >= digits(a, f_unsigned),
         ("decimal" | "numeric", "decimal" | "numeric") => {
-            let (p1, s1) = (xa.first().copied().unwrap_or(10), xa.get(1).copied().unwrap_or(0));
-            let (p2, s2) = (ya.first().copied().unwrap_or(10), ya.get(1).copied().unwrap_or(0));
-            (!yu || xu) && s2 >= s1 && p2 - s2 >= p1 - s1
+            let ((w, s), (v, r)) = (decimal(&m), decimal(&n));
+            signs && r >= s && v >= w
         }
-        ("float", "double" | "real") => xa.is_empty() && ya.is_empty() && (!yu || xu),
-        ("char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext", q) if fewest(q, &ya).is_some() => {
-            // A char drops the trailing spaces a varchar or text value has.
-            fewest(q, &ya).unwrap() >= most(&x, &xa).unwrap() && (x == "char" || y != "char")
-        }
-        ("varbinary", "varbinary") => ya.first().copied().unwrap_or(0) >= xa.first().copied().unwrap_or(0),
-        ("varbinary", "blob" | "mediumblob" | "longblob") => true,
-        ("tinyblob", "blob" | "mediumblob" | "longblob") | ("blob", "mediumblob" | "longblob") | ("mediumblob", "longblob") => true,
+        (a, "float" | "double" | "real") if bits(a) > 0 && n.is_empty() => signs,
+        ("float", "double" | "real") if m.is_empty() && n.is_empty() => signs,
+        ("char" | "varchar", "char" | "varchar") | ("varbinary", "varbinary") => matches!((m.as_slice(), n.as_slice()), ([a], [b]) if b >= a),
+        ("char" | "varchar", b) => text(b).is_some_and(|k| k >= 1),
+        (a, b) if text(a).is_some() && text(b).is_some() => text(b) >= text(a),
+        ("datetime", "datetime") | ("timestamp", "timestamp") | ("time", "time") => true,
         ("enum", "enum") | ("set", "set") => {
-            let to = set(&b);
-            set(&a).iter().all(|l| to.contains(l))
+            let had = labels(to);
+            labels(from).iter().all(|l| had.contains(l))
         }
-        ("date", "datetime") => true,
-        ("datetime", "datetime") | ("timestamp", "timestamp" | "datetime") | ("time", "time") => precision(&ya) >= precision(&xa),
-        ("year", q) => bytes(q).is_some_and(|n| n >= 2),
-        ("bit", "bit") => ya.first().copied().unwrap_or(1) >= xa.first().copied().unwrap_or(1),
-        ("json", "longtext") => true,
-        (_, "longtext") => bytes(&x).is_some() || matches!(x.as_str(), "decimal" | "numeric" | "float" | "double" | "date" | "datetime" | "timestamp" | "time" | "year"),
         _ => false,
     }
+}
+
+/// The type a column's definition opens with, as [`type_of`] reads it, but whole where its
+/// parentheses hold a space: `enum('a b','c')`.
+fn full_type(def: &str) -> String {
+    let (mut depth, mut quoted, mut end) = (0i32, false, def.len());
+    for (k, ch) in def.char_indices() {
+        match ch {
+            '\'' => quoted = !quoted,
+            '(' if !quoted => depth += 1,
+            ')' if !quoted => depth -= 1,
+            c if c.is_whitespace() && !quoted && depth == 0 => {
+                end = k;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let flags = def[end..].split_whitespace().take_while(|w| matches!(*w, "unsigned" | "zerofill" | "signed"));
+    std::iter::once(&def[..end]).chain(flags).collect::<Vec<_>>().join(" ")
+}
+
+/// A MySQL type's name alone, lowercase: `varchar` of `varchar(20)`.
+fn base_type(ty: &str) -> String {
+    ty.trim().chars().take_while(|c| c.is_ascii_alphabetic()).collect::<String>().to_ascii_lowercase()
 }
 
 /// The type a column's definition opens with: `decimal(10,2) unsigned` of `decimal(10,2) unsigned not null`.
@@ -1493,11 +1903,87 @@ fn privilege_parts(statement: &str) -> Option<(bool, &str, &str)> {
 }
 
 impl Alterer for MysqlAlterer {
-    /// The privileges granted (or revoked) on one object to one account, which MySQL takes in one
+    fn schemas(&self, from: &Schema, to: &Schema) {
+        let swaps = from
+            .objects
+            .values()
+            .filter(|o| o.kind == Some(Kind::Trigger) && o.owner.is_some())
+            .filter_map(|a| {
+                let b = to.objects.get(&a.id)?;
+                let (drop, create) = (a.drop.first()?.clone(), b.create.first()?.clone());
+                let old = a.create.first()?.clone();
+                let tables = [trigger_table(&old), trigger_table(&create)].into_iter().flatten().collect();
+                Some(Swap { drop, create, tables, old })
+            })
+            .collect();
+        *self.swaps.borrow_mut() = swaps;
+        *self.early.borrow_mut() = Vec::new();
+        *self.late.borrow_mut() = Vec::new();
+        let mut unkeyed_by: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for o in from.objects.values().filter(|o| o.kind == Some(Kind::Constraint) && o.id.starts_with("foreign key ")) {
+            let table_drop = o.owner.as_ref().and_then(|t| from.objects.get(t)).and_then(|t| t.drop.first());
+            let ways: Vec<String> = o.drop.first().into_iter().chain(table_drop).cloned().collect();
+            for column in o.deps.iter().filter(|d| d.starts_with("column ")) {
+                unkeyed_by.entry(column.clone()).or_default().extend(ways.iter().cloned());
+            }
+        }
+        *self.unkeyed_by.borrow_mut() = unkeyed_by;
+        *self.set_null.borrow_mut() = from.objects.values().flat_map(|o| o.extra.iter().filter_map(|l| l.strip_prefix(SETS_NULL)).flat_map(|l| serde_json::from_str::<Vec<String>>(l).unwrap_or_default())).collect();
+    }
+
+    /// The NOT NULL steps a table's change starts with go first, or join a key's drop where the key
+    /// holds them back ([`MysqlAlterer::table_statements`]);
+    /// a trigger dropped and made again goes under `lock tables` ([`lock_swaps`]); then the
+    /// privileges granted (or revoked) on one object to one account, which MySQL takes in one
     /// statement, written as one where the plan has them one after another: `grant select, update
     /// (email) on users to … with grant option`. Only those side by side: one further on may wait
     /// for what the plan makes between them (a column it grants on).
     fn finish(&self, statements: &mut Vec<String>) {
+        // A table's held step joins the last drop of its own keys before it, which MySQL runs as one
+        // statement, placed after every statement that takes a key on the column away (a key that
+        // references it, or that key's table), which the step waits for. The drop moves down past
+        // those, and past other keys' plain drops (no clause of theirs a `modify`), none of which waits
+        // for another's: anything else
+        // between may wait for the drop (the table its key references, dropped), and then the two
+        // stay apart, as the plan has them.
+        let unkeyed_by = self.unkeyed_by.borrow();
+        let drops_a_key = |s: &str| {
+            let t = tokenize(s, Dialect::Mysql);
+            let clause = |k: usize| t.get(k).map(Token::upper).unwrap_or_default();
+            t.len() > 5 && clause(0) == "ALTER" && clause(1) == "TABLE" && clause(3) == "DROP" && clause(4) == "FOREIGN" && clause(5) == "KEY" && !t.windows(2).any(|w| w[0].text == "," && w[1].upper() == "MODIFY")
+        };
+        for (here, table, columns) in self.late.borrow().iter() {
+            let Some(at) = statements.iter().position(|s| s == here) else { continue };
+            let drop = format!("alter table {table} drop foreign key ");
+            let Some(key) = statements[..at].iter().rposition(|s| s.starts_with(&drop)) else { continue };
+            let ways: Vec<&String> = columns.iter().flat_map(|c| unkeyed_by.get(c).into_iter().flatten()).collect();
+            let unkeys = |s: &str| ways.iter().any(|w| s == w.as_str() || s.starts_with(&format!("{w}, ")));
+            let after = statements[key + 1..at].iter().rposition(|s| unkeys(s)).map(|k| key + 1 + k);
+            let clauses = here[format!("alter table {table} ").len()..].to_string();
+            let joined = format!("{}, {clauses}", statements[key]);
+            match after {
+                Some(last) if statements[key + 1..=last].iter().all(|s| unkeys(s) || drops_a_key(s)) => {
+                    statements.remove(at);
+                    statements.insert(last + 1, joined);
+                    statements.remove(key);
+                }
+                Some(_) => {}
+                None => {
+                    statements.remove(at);
+                    statements[key] = joined;
+                }
+            }
+        }
+        // The NOT NULL steps no key holds back go first, before any key goes.
+        let mut front = Vec::new();
+        for (here, first) in self.early.borrow().iter() {
+            if let Some(at) = statements.iter().position(|s| s == here) {
+                statements.remove(at);
+                front.push(first.clone());
+            }
+        }
+        statements.splice(0..0, front);
+        lock_swaps(&self.swaps.borrow(), statements);
         // Each statement, or a run of grants (or of revokes) on one object to one account.
         let mut runs: Vec<(String, Option<(bool, Vec<String>, String)>)> = Vec::new();
         for s in statements.drain(..) {
@@ -1547,18 +2033,52 @@ impl Alterer for MysqlAlterer {
             _ => {}
         }
         let (a, b) = (type_of(&from.def), type_of(&to.def));
-        if let Some(why) = super::narrowing(&type_class(&a), &type_class(&b)) {
-            return Some(format!("changes from {a} to {b}, which {why}"));
+        // Strict mode fails a change on a value the new type can't hold, but a `char` drops a
+        // value's trailing spaces as it reads it, and a `binary` pads a value with zero bytes, both
+        // without a word.
+        let (x, y) = (base_type(&a), base_type(&b));
+        if y == "char" && matches!(x.as_str(), "varchar" | "tinytext" | "text" | "mediumtext" | "longtext") {
+            return Some(format!("changes from {a} to {b}, which drops the trailing spaces of its values"));
         }
-        // Other changes fail on a value the new type can't hold, but only under a strict sql_mode.
-        if self.clamps && !holds_all(&a, &b) {
-            return Some(format!("changes from {a} to {b}, which clamps or cuts short a value it can't hold, since this session's sql_mode isn't strict"));
+        // A shorter `binary` fails on a value too long for it, as any narrower type does.
+        let length = |t: &str| t.split(['(', ')']).nth(1).and_then(|n| n.trim().parse::<u32>().ok()).unwrap_or(1);
+        if y == "binary" && (x != "binary" || length(&b) > length(&a)) {
+            return Some(format!("changes from {a} to {b}, which pads its values with zero bytes to its length"));
         }
-        None
+        super::narrowing(&type_class(&a), &type_class(&b)).map(|why| format!("changes from {a} to {b}, which {why}"))
+    }
+
+    fn refuses(&self, from: &Object, to: &Object) -> Option<String> {
+        if from.kind != Some(Kind::Column) {
+            return None;
+        }
+        let (a, b) = (full_type(&from.def), full_type(&to.def));
+        // A string's character set, from its collation, which a column's definition gives before its comment.
+        let strings = ["char", "varchar", "tinytext", "text", "mediumtext", "longtext", "enum", "set"];
+        let charset = |def: &str| strings.contains(&base_type(def).as_str()).then(|| def.split(" collate ").nth(1).and_then(|c| c.split('_').next()).map(str::to_string)).flatten();
+        let (c, d) = (charset(&from.def), charset(&to.def));
+        // Another character set may lack a string's characters, and its bytes may outgrow a text
+        // type's limit, which is in bytes.
+        let characters = c.is_none() || c == d;
+        match (holds_every(&a, &b), characters) {
+            (true, true) => None,
+            (true, false) if a == b => Some(format!("to the character set {}", d.unwrap_or_default())),
+            _ => Some(format!("from {a} to {b}")),
+        }
     }
 
     fn decide(&self, renames: &[(String, String)]) {
         self.decided.set(renames);
+    }
+
+    /// The partitions a table's change drops with their rows, each `partition <table>.<partition>`.
+    fn loses(&self, from: &Object, to: &Object) -> Vec<String> {
+        let (Some(a), Some(b), Some(table)) = (Body::from_json(&from.def), Body::from_json(&to.def), from.id.strip_prefix("table ")) else { return vec![] };
+        if from.kind != Some(Kind::Table) {
+            return vec![];
+        }
+        let (dropped, _) = dropped_partitions(&a.partition, &b.partition);
+        dropped.iter().map(|p| format!("partition {table}.{}", tokenize(p, Dialect::Mysql).first().and_then(name_of).unwrap_or_else(|| p.clone()))).collect()
     }
 
     /// A column renamed: the table's whole statement, with the rename among its clauses, which
@@ -1574,7 +2094,8 @@ impl Alterer for MysqlAlterer {
             return None;
         }
         let last = pairs.iter().map(|(_, n)| n.as_str()).max()?;
-        Some(if new == last { alter_table(&a, &b, &pairs, &made_by_keys(&from.extra, &to.extra)) } else { Vec::new() })
+        let was = from.owner.as_deref()?.strip_prefix("table ")?;
+        Some(if new == last { self.table_statements(was, &a, &b, &pairs, &made_by_keys(&from.extra, &to.extra)) } else { Vec::new() })
     }
 
     fn alter(&self, from: &Object, to: &Object) -> Option<Vec<String>> {
@@ -1583,7 +2104,7 @@ impl Alterer for MysqlAlterer {
                 let (a, b) = (Body::from_json(&from.def)?, Body::from_json(&to.def)?);
                 let pairs = self.pairs(to.id.strip_prefix("table ")?, &a, &b);
                 // Where a column is renamed, the rename writes the table's statement.
-                Some(if pairs.is_empty() { alter_table(&a, &b, &pairs, &made_by_keys(&from.extra, &to.extra)) } else { Vec::new() })
+                Some(if pairs.is_empty() { self.table_statements(from.id.strip_prefix("table ")?, &a, &b, &pairs, &made_by_keys(&from.extra, &to.extra)) } else { Vec::new() })
             }
             // The table's statement changes the column.
             Kind::Column => Some(Vec::new()),
@@ -1602,6 +2123,48 @@ mod tests {
 
     fn ctx() -> Ctx {
         Ctx { db: "app".into(), reserved: ["SELECT", "KEY", "ORDER"].iter().map(|s| s.to_string()).collect(), user: "root@localhost".into(), engine: "InnoDB".into(), collation: "utf8mb4_0900_ai_ci".into() }
+    }
+
+    #[test]
+    fn holds_every_value_of_a_type_only_where_none_can_fail() {
+        for (a, b) in [
+            ("varchar(10)", "varchar(20)"),
+            ("char(4)", "varchar(4)"),
+            ("varchar(10)", "text"),
+            ("tinytext", "mediumtext"),
+            ("int", "bigint"),
+            ("int unsigned", "bigint"),
+            ("int unsigned", "bigint unsigned"),
+            ("smallint", "decimal(5,0)"),
+            ("decimal(10,2)", "decimal(12,3)"),
+            ("int", "double"),
+            ("float", "double"),
+            ("datetime(6)", "datetime"),
+            ("enum('a','b')", "enum('a','b','c')"),
+            ("enum('a b','c')", "enum('c','a b')"),
+        ] {
+            assert!(holds_every(a, b), "{a} to {b} refuses no value");
+        }
+        for (a, b) in [
+            ("varchar(10)", "varchar(5)"),
+            ("text", "varchar(100)"),
+            ("mediumtext", "text"),
+            ("bigint", "int"),
+            ("int", "int unsigned"),
+            ("int unsigned", "int"),
+            ("int", "decimal(5,0)"),
+            ("decimal(10,2)", "decimal(5,2)"),
+            ("decimal(10,2)", "decimal(10,1)"),
+            ("double", "float"),
+            ("datetime", "timestamp"),
+            ("varchar(10)", "int"),
+            ("enum('a','b')", "enum('a')"),
+            ("enum('a b','c')", "enum('a x','c')"),
+        ] {
+            assert!(!holds_every(a, b), "{a} to {b} may refuse a value");
+        }
+        assert_eq!(full_type("enum('a b','c') null default 'c'"), "enum('a b','c')");
+        assert_eq!(full_type("int unsigned not null"), "int unsigned");
     }
 
     #[test]
@@ -1633,16 +2196,94 @@ mod tests {
     }
 
     #[test]
-    fn a_change_that_keeps_every_value_needs_no_strict_mode() {
-        for (a, b) in [("tinyint", "int"), ("int unsigned", "bigint"), ("int", "decimal(12,0)"), ("smallint", "varchar(6)"), ("varchar(10)", "text"), ("text", "mediumtext"), ("tinytext", "varchar(255)"), ("char(4)", "varchar(4)"), ("decimal(5,2)", "decimal(7,3)"), ("enum('a','b')", "enum('b','a','c')"), ("date", "datetime"), ("datetime(3)", "datetime(6)"), ("float", "double"), ("int", "longtext")] {
-            assert!(holds_all(a, b), "{a} to {b}");
-        }
-        for (a, b) in [("tinytext", "varchar(63)"), ("longtext", "mediumtext"), ("varchar(20000)", "text"), ("int", "tinyint"), ("int", "int unsigned"), ("int unsigned", "int"), ("varchar(10)", "varchar(3)"), ("varchar(4)", "char(4)"), ("decimal(5,2)", "decimal(5,1)"), ("enum('a','b')", "enum('a')"), ("datetime", "timestamp"), ("datetime(6)", "datetime"), ("double", "float"), ("bigint", "double"), ("int", "varchar(5)")] {
-            assert!(!holds_all(a, b), "{a} to {b}");
-        }
-        let column = |def: &str| Object { kind: Some(Kind::Column), def: def.into(), ..Object::default() };
-        assert_eq!(MysqlAlterer::for_mode("ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES").narrows(&column("int"), &column("tinyint")), None);
-        assert!(MysqlAlterer::for_mode("NO_ENGINE_SUBSTITUTION").narrows(&column("int"), &column("tinyint")).is_some());
-        assert_eq!(MysqlAlterer::for_mode("").narrows(&column("int"), &column("bigint")), None);
+    fn makes_a_column_not_null_before_it_counts() {
+        let column = |name: &str, rest: &str| Column { name: name.into(), q: name.into(), ty: "int".into(), collation: String::new(), rest: rest.into() };
+        let table = |c: Column| Body { q: "t".into(), indexes: vec![(c.name.clone(), c.q.clone(), format!("key {} ({})", c.q, c.q))], columns: vec![column("id", "not null"), c], ..Body::default() };
+        let to = table(column("ticket", "not null auto_increment comment 'keep null rows'"));
+        // Renamed as it counts: made NOT NULL as it was, under the name it had; a comment's words
+        // are no attribute.
+        let plan = alter_table(&table(column("seq", "comment 'not null until rollout'")), &to, &[("seq".into(), "ticket".into())], &BTreeSet::new(), &BTreeSet::new());
+        assert_eq!(plan.first().map(String::as_str), Some("alter table t modify column seq int comment 'not null until rollout' not null"), "{plan:?}");
+        // NOT NULL already: nothing before.
+        let plan = alter_table(&table(column("ticket", "not null comment 'x'")), &to, &[], &BTreeSet::new(), &BTreeSet::new());
+        assert_eq!(plan.len(), 1, "{plan:?}");
+    }
+
+    #[test]
+    fn changes_partitions_in_place_where_mysql_can() {
+        let range = |parts: &[(&str, &str)]| format!("partition by range (year(taken_on)) ({})", parts.iter().map(|(n, b)| format!("partition {n} values less than {b} engine = innodb")).collect::<Vec<_>>().join(", "));
+        let (p26, p27, p28, max) = (("p2026", "(2027)"), ("p2027", "(2028)"), ("p2028", "(2029)"), ("pmax", "maxvalue"));
+        // Appended: added, with no row copied.
+        assert_eq!(partitions_changed(&range(&[p26, p27]), &range(&[p26, p27, p28, max])).as_deref(), Some("add partition (partition p2028 values less than (2029) engine = innodb, partition pmax values less than maxvalue engine = innodb)"));
+        // Before the last: the partition after takes part, so the run covers what it did.
+        assert_eq!(partitions_changed(&range(&[p26, p27, max]), &range(&[p26, p27, p28, max])).as_deref(), Some("reorganize partition pmax into (partition p2028 values less than (2029) engine = innodb, partition pmax values less than maxvalue engine = innodb)"));
+        let (p10, p30) = (("p10", "(10)"), ("p30", "(30)"));
+        assert_eq!(partitions_changed(&range(&[p10, ("p20", "(20)"), p30]), &range(&[p10, ("p20", "(15)"), p30])).as_deref(), Some("reorganize partition p20, p30 into (partition p20 values less than (15) engine = innodb, partition p30 values less than (30) engine = innodb)"));
+        // The last made to hold every value above it.
+        assert_eq!(partitions_changed(&range(&[p26, p27]), &range(&[p26, ("p2027", "maxvalue")])).as_deref(), Some("reorganize partition p2027 into (partition p2027 values less than maxvalue engine = innodb)"));
+        // Covering less at the end, a partition removed, a list's change but an appended partition,
+        // hash and subpartitions: none.
+        assert_eq!(partitions_changed(&range(&[p26, p27, max]), &range(&[p26, p27])), None);
+        assert_eq!(partitions_changed(&range(&[p26, p27, p28]), &range(&[p27, p28])), None);
+        let list = |parts: &[&str]| format!("partition by list columns(region) ({})", parts.iter().map(|p| format!("partition {p} engine = innodb")).collect::<Vec<_>>().join(", "));
+        assert_eq!(partitions_changed(&list(&["pa values in ('a', 'b')"]), &list(&["pa values in ('a', 'b')", "pc values in ('c')"])).as_deref(), Some("add partition (partition pc values in ('c') engine = innodb)"));
+        assert_eq!(partitions_changed(&list(&["pa values in ('a', 'b')", "pc values in ('c')"]), &list(&["pa values in ('a')", "pc values in ('c')"])), None);
+        assert_eq!(partitions_changed("partition by hash (id) partitions 2", "partition by hash (id) partitions 4"), None);
+        // A partition taken out is dropped, with its rows; partitioned another way, or taken out
+        // with every other, the table is partitioned anew.
+        assert_eq!(dropped_partitions(&range(&[p26, p27, max]), &range(&[p27, max])), (vec!["p2026".to_string()], Some(range(&[p27, max]))));
+        assert_eq!(dropped_partitions(&range(&[p26, p27, p28]), &range(&[p26, p28, max])).0, ["p2027"]);
+        assert_eq!(dropped_partitions(&list(&["pa values in ('a')", "`pB` values in ('b')"]), &list(&["pa values in ('a')"])).0, ["`pB`"]);
+        assert_eq!(dropped_partitions(&range(&[p26, p27]), &range(&[p26, p27]).replace("year(taken_on))", "taken_on)")).0, Vec::<String>::new());
+        assert_eq!(dropped_partitions(&range(&[p26]), &range(&[p27])).0, Vec::<String>::new());
+        assert_eq!(dropped_partitions(&range(&[p26, p27]), "").0, Vec::<String>::new());
+        assert_eq!(partitions_changed(&range(&[p26]), &range(&[p26, p27]).replace("year(taken_on))", "taken_on)")), None);
+    }
+
+    #[test]
+    fn swaps_a_trigger_under_a_lock_on_its_table() {
+        let swap = |name: &str, table: &str, body: &str| Swap {
+            drop: format!("drop trigger {name}"),
+            create: format!("create trigger {name} before update on {table} for each row {body}"),
+            tables: vec![table.into()],
+            old: format!("create trigger {name} before update on {table} for each row set new.n = old.n + f(1)"),
+        };
+        let swapped = |plan: &[&str]| {
+            let mut plan: Vec<String> = plan.iter().map(|s| s.to_string()).collect();
+            lock_swaps(&[swap("a_touch", "a", "set new.m = 2"), swap("b_touch", "b", "set new.n = 3")], &mut plan);
+            plan
+        };
+        // The drops wait past what no trigger names; a change to a table one is on or names goes in
+        // the group, first.
+        assert_eq!(
+            swapped(&["drop trigger a_touch", "drop trigger b_touch", "drop view v", "alter table a add column m int", "create trigger a_touch before update on a for each row set new.m = 2", "create trigger a_new after insert on a for each row set @x = 1", "create trigger b_touch before update on b for each row set new.n = 3", "create view w as select 1"]),
+            [
+                "drop view v",
+                "lock tables a write, b write;\nalter table a add column m int;\ndrop trigger a_touch;\ndrop trigger b_touch;\ncreate trigger a_touch before update on a for each row set new.m = 2;\ncreate trigger a_new after insert on a for each row set @x = 1;\ncreate trigger b_touch before update on b for each row set new.n = 3;\nunlock tables",
+                "create view w as select 1",
+            ]
+        );
+        // A change that renames a column the trigger reads, and its comment above.
+        assert_eq!(
+            swapped(&["drop trigger a_touch", "-- n is renamed m, keeping its rows.", "alter table a rename column n to m", "create trigger a_touch before update on a for each row set new.m = 2"]),
+            ["-- n is renamed m, keeping its rows.", "lock tables a write;\nalter table a rename column n to m;\ndrop trigger a_touch;\ncreate trigger a_touch before update on a for each row set new.m = 2;\nunlock tables"]
+        );
+        // Every change between, in the plan's order, so the new trigger has what it needs.
+        assert_eq!(
+            swapped(&["drop trigger a_touch", "alter table a remove partitioning", "alter table a rename column n to m", "alter table z add column v int", "alter table a partition by list (id) (partition p values in (1))", "create trigger a_touch before update on a for each row set new.m = 2"]),
+            ["lock tables a write, z write;\nalter table a remove partitioning;\nalter table a rename column n to m;\nalter table z add column v int;\nalter table a partition by list (id) (partition p values in (1));\ndrop trigger a_touch;\ncreate trigger a_touch before update on a for each row set new.m = 2;\nunlock tables"]
+        );
+        // A foreign key added locks the table it references too, to read; one that differs in case is
+        // another table.
+        assert_eq!(
+            swapped(&["drop trigger a_touch", "alter table a add constraint a_x foreign key (x) references `order` (id)", "create trigger a_touch before update on a for each row set new.m = 2"]),
+            ["lock tables a write, `order` read;\nalter table a add constraint a_x foreign key (x) references `order` (id);\ndrop trigger a_touch;\ncreate trigger a_touch before update on a for each row set new.m = 2;\nunlock tables"]
+        );
+        assert!(swapped(&["drop trigger a_touch", "alter table a add constraint a_x foreign key (x) references A (id)", "create trigger a_touch before update on a for each row set new.m = 2"])[0].starts_with("lock tables a write, A read;\n"));
+        assert!(swapped(&["drop trigger a_touch", "alter table a add constraint a_x foreign key (x) references `a``` (id)", "create trigger a_touch before update on a for each row set new.m = 2"])[0].starts_with("lock tables a write, `a``` read;\n"));
+        // So would a function it calls, which isn't a table's change: written apart, saying so.
+        let plan = swapped(&["drop trigger a_touch", "drop function f", "create function f () returns int return 2", "create trigger a_touch before update on a for each row set new.m = 2"]);
+        assert_eq!(plan[0], "-- Until a_touch is made again, writes to a run without it");
+        assert_eq!(plan.len(), 5);
     }
 }

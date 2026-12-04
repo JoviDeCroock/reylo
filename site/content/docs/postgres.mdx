@@ -1,6 +1,6 @@
 ---
 title: Postgres
-description: How Reylo types SQL queries on Postgres. Each column's type in TypeScript<Rust> and Rust</Rust>, null values, row counts, parameters, drivers and limits.
+description: How Reylo infers types from SQL queries on Postgres. Each column's type in TypeScript<Rust> and Rust</Rust>, null values, row counts, parameters, drivers and limits.
 ---
 
 <p className="dk-subheader">How Reylo types queries on Postgres</p>
@@ -10,13 +10,11 @@ description: How Reylo types SQL queries on Postgres. Each column's type in Type
 | | |
 | --- | --- |
 | Postgres versions | 14 to 19 |
-| Connection | A `postgres://` URL in `DATABASE_URL` or [`direct_url`](/configuration#direct_url). Connect directly or through a pooler in session mode, not one in transaction mode such as PgBouncer's. |
-| Drivers | <Rust>In TypeScript, </Rust>postgres.js, `pg`, `pg-promise`, `Bun.sql`, PGlite, Neon, `@vercel/postgres`, Slonik and Drizzle Postgres, Drizzle over `pg`, postgres.js, Neon, PGlite, `Bun.sql` or Drizzle Postgres, and Knex over `pg` ([Drivers](#drivers))<Rust>; in Rust, sqlx</Rust> |
+| Connection | A `postgres://` URL in `DATABASE_URL` or [`direct_url`](/docs/configuration#direct_url), and nothing else: Reylo never reads `PGHOST`, `PGPASSWORD` or the other PG variables, and refuses a URL that leaves out a host, port, user, database or `options` one of them sets. Connect directly or through a pooler in session mode, not one in transaction mode such as PgBouncer's. |
+| Drivers | <Rust>In TypeScript, </Rust>postgres.js, `pg`, `pg-promise`, `Bun.sql`, PGlite, Neon, `@vercel/postgres`, Slonik and Drizzle Postgres, Drizzle over `pg`, postgres.js, Neon, PGlite, `Bun.sql` or Drizzle Postgres, Knex over `pg`, and Effect over `@effect/sql-pg` ([Drivers](#drivers))<Rust>; in Rust, sqlx</Rust> |
 | Type checking | Reylo's engine connects to Postgres itself, so your project needs no driver for it |
 
-The examples on this page use this schema:
-
-<Details summary="View the schema behind the examples" id="schema">
+<PageSchema>
 
 ```sql file="schema.sql"
 create extension if not exists pg_jsonschema;
@@ -59,13 +57,13 @@ create table events (
 );
 ```
 
-</Details>
+</PageSchema>
 
 ## Where types come from [#sources]
 
 Reylo types each query from Postgres's own analysis of it.
 
-Reylo sends the query to the live database [prepared](https://www.postgresql.org/docs/current/sql-prepare.html) and reads back the database's own type information on its parameters and return type, then reads the rest from the catalog.
+Reylo sends each query to your live database [prepared](https://www.postgresql.org/docs/current/sql-prepare.html) to read Postgres's parameter and column types. It then reads constraints, keys and nullability from the catalog. If a later migration retypes a column, Reylo warns at run time and flags it on [`reylo:query`](/docs/typescript#schema-drift).
 
 ## Data types
 
@@ -129,17 +127,19 @@ In Rust, `#[reylo::query]` writes these types:
 | `json`, `jsonb` a JSON Schema `CHECK` holds | sqlx's `Json` of what the schema admits |
 | JSON the statement builds (`jsonb_build_object`, `jsonb_agg`) | sqlx's `Json` of what it builds |
 | `bytea` | `Vec<u8>` |
-| An array | a `Vec` of its element type, each element an `Option` |
+| An array | a `Vec` of its element type; in a column, each element an `Option` where it may be `NULL` |
 | An enum, or `text` a `CHECK` lists values for | an enum the module holds |
 | A domain | its base type |
 | A row value of a table, a subquery or a composite type | not yet |
-| `point`, `box`, `circle` and the other geometric types | not yet |
+| `point`, `box`, `circle` and the other geometric types | sqlx's `PgPoint`, `PgBox`, `PgCircle` and the rest |
 | A range or a multirange | not yet |
-| pgvector's `vector`, `halfvec` | not yet |
-| `hstore` | not yet |
+| pgvector's `vector` | `pgvector::Vector` |
+| pgvector's `halfvec` | not yet |
+| `hstore` | sqlx's `PgHstore` |
+| `void`, as `pg_sleep` returns | `()` |
 | Every other type (`inet`, `tsvector`, `xml`, …) | not yet |
 
-A type that is not yet written fails to compile and says to cast it to `text`. The decimal, date and uuid types come from the [features you turn on](/rust#install). A value its Rust type can't hold, such as `infinity` in a `date`, is an error when the row is read.
+A type that is not yet written fails to compile and says to cast it to `text`. The decimal, date, uuid and vector types come from the [features you turn on](/docs/rust#install). A value its Rust type can't hold, such as `infinity` in a `date`, is an error when the row is read. A parameter of `hstore` or `vector` needs the extension's schema on the connection's `search_path`.
 
 </LanguagePanel>
 </LanguagePanels>
@@ -308,7 +308,7 @@ from orders o
 join users u on u.id = o.user_id
 ```
 
-A key given twice holds its last value. A JSON value inside built JSON may be `null`, even from a `not null` column, since it can hold JSON's `null`. A JSON Schema `CHECK` that refuses null rules that out.
+A key given twice is an error. A JSON value inside built JSON may be `null`, even from a `not null` column, since it can hold JSON's `null`. A JSON Schema `CHECK` that refuses null rules that out.
 
 A schema's type carries through an aggregate, and `to_jsonb` of a row is typed column by column, enums included:
 
@@ -348,7 +348,8 @@ Inside JSON, a value can differ from the same value in a column:
 
 | Value | Inside JSON |
 | --- | --- |
-| A number past 2^53 | loses precision in `JSON.parse` |
+| A 64-bit integer past 2^53 | an error naming its column, since `JSON.parse` rounds it |
+| Any other number past 2^53 | rounded by `JSON.parse` |
 | `timestamptz` | the session's time zone, not UTC |
 | `bytea` | hex text |
 | `oid` | text |
@@ -360,7 +361,9 @@ Inside JSON, a value can differ from the same value in a column:
 
 <Pairs>
 
-- `jsonb_build_object('n', 9007199254740993::bigint)` → `{ n: 9007199254740992 }`
+- `jsonb_build_object('n', 9007199254740993::bigint)` → `throws TypeError`
+- `jsonb_build_object('n', 9007199254740993::bigint::text)` → `{ n: "9007199254740993" }`
+- `jsonb_build_object('n', 9007199254740993::numeric)` → `{ n: 9007199254740992 }`
 - `jsonb_build_object('n', 12.50::numeric)` → `{ n: 12.5 }`
 - `jsonb_build_object('n', 'NaN'::numeric)` → `{ n: NaN }`
 - `jsonb_build_object('at', '2026-10-20 08:00:00+00'::timestamptz)` → `{ at: "2026-10-20T01:00:00-07:00" }`
@@ -456,9 +459,13 @@ from events
 
 </InferenceCard>
 
+**Changing a JSON Schema check**
+
+Postgres enforces a `CHECK` constraint on every `UPDATE` to a row, even on unrelated columns and while `NOT VALID`. To change a schema on live traffic, widen it with `anyOf` first and deploy readers accepting both shapes. Switch all writers to the new shape, backfill old rows and tighten the check later. Reylo ignores a `NOT VALID` `CHECK` when inferring types until it validates.
+
 **Through a `with` query or a subquery**
 
-JSON built in a `with` query or a subquery keeps its type when you select it, nest it, or default it with `coalesce(…, '[]')`. Through a `union` or a `*`, it's `Json`.
+JSON built in a `with` query or subquery keeps its type when selected, nested, or defaulted with `coalesce(…, '[]')`. Through a `union` or a `*`, it becomes `Json`.
 
 <InferenceCard>
 
@@ -534,7 +541,7 @@ Postgres lets any array contain `NULL`, even in a `NOT NULL` column. So a `text[
 
 **Several dimensions**
 
-An array column is typed with one dimension. Postgres doesn't track an array's dimensions, so an `int[]` column can hold `'{{1,2},{3,4}}'` too. Then `.run()` throws, naming the column. To read it, select `to_jsonb(cells)`, or set [`allow_nested_arrays: true`](/configuration#allow_nested_arrays). An array your query builds of arrays, like `array_agg(tags)`, is typed with each level it adds.
+An array column is typed with one dimension. Postgres doesn't track an array's dimensions, so an `int[]` column can hold `'{{1,2},{3,4}}'` too. Then `.run()` throws, naming the column, and it does the same for an array in a row value's field. To read it, select `to_jsonb(cells)`, or `to_jsonb((u).tags)` for a field, or set [`allow_nested_arrays: true`](/docs/configuration#allow_nested_arrays). An array your query builds of arrays, like `array_agg(tags)`, is typed with each level it adds. An array of JSON, `json[]` or `jsonb[]`, keeps one dimension even with the setting, since a JSON value may be an array itself: `'{{1,2},{3,4}}'::jsonb[]` throws, and `'{"[1,2]","[3,4]"}'::jsonb[]` is `[[1, 2], [3, 4]]`.
 
 <Pairs>
 
@@ -544,7 +551,7 @@ An array column is typed with one dimension. Postgres doesn't track an array's d
 
 **pgvector's vectors**
 
-A `vector` or `halfvec` comes back as a `number[]`, and a parameter of either takes one. `NaN`, infinities and an empty array are rejected before the query runs. A `sparsevec` comes back as its text.
+A `vector` or `halfvec` comes back as a `number[]`, and a parameter of either takes one. Values that are `NaN`, infinite or empty are rejected before the query runs. A `sparsevec` comes back as its text.
 
 <Pairs>
 
@@ -585,6 +592,8 @@ from orders o
 join users u on u.id = o.user_id
 ```
 
+A row with two fields of one name is an error, since JavaScript keeps only one of them. Give one of them another name.
+
 An array of whole rows comes back as an array of objects, with each field read as a column is. It reads the fields of a subquery, which Postgres itself types only as `record`, and it nests to any depth:
 
 ```ts twoslash tab="main.ts"
@@ -609,6 +618,7 @@ How a nested array comes back:
 <Rules>
 
 - **Arrays of rows.** An `array(…)` is `[]` over no rows, where an `array_agg` of the same rows is `null`. An element is `null` only where an outer join nulls its whole row. Each level of nesting escapes the quotes inside it again, so build deeply nested rows as JSON instead.
+- **The row's alias.** Give the subquery an alias that no table in the query has as a column, as `o` above. If a column shares that name, Postgres reads the column instead and Reylo types it as `string`.
 
 **Geometric types**
 
@@ -673,27 +683,31 @@ Postgres writes a range of integers or dates as `[)`, whatever the query wrote, 
 
 ## Nullability
 
-Each column can be null unless Reylo can tell it [never is](/inference#left-joins). On Postgres:
+Each column can be null unless Reylo can tell it [never is](/docs/inference#left-joins). On Postgres:
 
 - **Inherited tables.** A `NOT NULL` constraint holds in every table that inherits from its table.
 - **Whole rows.** Postgres types a subquery's whole row only as `record`. Reylo types it field by field.
 - **SQL functions.** A function in `language sql` is read as the query it is, so its body decides which columns are null. Mark it `stable` if it only reads: Postgres then plans its body into your query.
+- **Adding two paths** can return null. Postgres returns `null` for `path + path` when either path is closed.
+- **Casting a timestamp to `time` or `timetz`** can return null. An infinite timestamp has no time of day.
 - **Your own operators, casts and functions** tell Reylo nothing, and neither do an extension's. Their results may be null. To say a value is never null, write `coalesce(x, …)` or `where x is not null`.
 
 ## Cardinality
 
-Reylo infers [how many rows](/inference#unique-keys) a query returns. On Postgres:
+Reylo infers [how many rows](/docs/inference#unique-keys) a query returns. On Postgres:
 
 - **Unique indexes on an expression** count when the query compares the same expression, cast included.
 - **Partial unique indexes** count only when the `where` includes the index's condition.
 - **Writes that join** still return a row or `null` when their key is matched. That includes `from`, `using` and a one-row `with` query.
-- **`BEFORE` row triggers** can skip a row by returning `NULL`, so a write they fire on returns a row or `null`. A PL/pgSQL trigger that always returns `new` skips nothing.
-- **Nondeterministic collations** bound nothing. Under one, `'a'` can equal `'A'`, so a unique key can match several rows.
+- **`BEFORE` row triggers** can return `NULL` to skip a row, making the write return a row or `null`. A PL/pgSQL trigger that always returns `new` skips nothing.
+- **Nondeterministic collations** bound nothing. Under one, `'a'` can equal `'A'`, so a unique key can match several rows. One unique index still counts: one on just a string column cast to a domain with that collation, such as `((email::ci_text))`. A query that compares the same cast with a literal, under that collation, matches at most one row. A partial index of that shape doesn't count.
 - **A `varchar` key** compared with a `char` value bounds nothing, since trailing blanks don't count.
 - **SQL functions** bound a key only where their body calls nothing volatile, whatever their label. A `stable` function that calls `random()` runs again for each row. A function in another language, such as PL/pgSQL, is taken at its label.
 - **A comparison with a bare `null`** by `=` bounds no key. With `transform_null_equals` on, Postgres reads `x = null` as `x is null`.
 
 ## Parameters
+
+Postgres infers parameter types when preparing a statement, and Reylo checks each value against those types before binding it.
 
 ### Placeholders
 
@@ -701,9 +715,11 @@ Write parameters as `:name`, and pass `.run()` an object with those names. You c
 
 A colon right after a subscript's `[` starts a slice, so `tags[:n]` holds the first `n` elements. To subscript with a parameter, wrap it in parentheses: `tags[(:i)]`.
 
+A colon that separates a JSON key from its value, or a slice's bounds, is no parameter, however it's spaced: `json_object(title :body)` and `tags[f(x):n]` take none.
+
 ### What a parameter takes
 
-A parameter accepts the same values `.run()` returns for its type, so you can pass a row straight into the next query:
+A parameter accepts the same values `.run()` returns for its type. You can pass a row straight into the next query:
 
 | SQL type | A parameter takes |
 | --- | --- |
@@ -714,7 +730,7 @@ A parameter accepts the same values `.run()` returns for its type, so you can pa
 | `date`, `timestamp`, `time` | `string` |
 | `timestamptz` | a `string` that names its zone |
 | `interval` | a `string`: an ISO 8601 duration (`-P1D` too) or Postgres's own text |
-| `json`, `jsonb` | any value `JSON.stringify` writes, such as a `Date` inside an object, or what the column's JSON Schema admits |
+| `json`, `jsonb` | any value `JSON.stringify` writes, such as a `Date` inside an object, but no `NaN` or infinity, or what the column's JSON Schema admits |
 | `bytea` | `Uint8Array` |
 | An array | an array of its element's parameter type, without `null` |
 | An enum | the union of its labels |
@@ -801,7 +817,7 @@ where role = coalesce(:role::nullable(user_role), role)
 
 **Written to a nullable column**
 
-Written directly into a column that accepts `NULL`, with no cast. A column accepts it unless it's `NOT NULL`, its domain is `not null`, or a `check (… is not null)` covers it.
+Written directly into a column that accepts `NULL`, with no cast. A column accepts it unless it's `NOT NULL`, its domain is `not null`, or a `check (… is not null)` covers it. It also refuses `NULL` when passing `NULL` makes a `NOT NULL` generated column `NULL`, like `nu + 1`.
 
 <InferenceCard>
 
@@ -818,19 +834,18 @@ Any other cast sets the parameter's whole type, so `:email::text` never accepts 
 
 ## Database errors
 
-With [`.try()`](/typescript#try), a Postgres error comes back as `{ error }`. Its fields have the same names on every driver:
+With [`.try()`](/docs/typescript#try), a Postgres error comes back as `{ error }`. Its fields have the same names on every driver:
 
 | Field | What it holds |
 | --- | --- |
 | `code` | The SQLSTATE, as `"23505"`: one of the 251 that Postgres defines, or one a function raises itself (`raise ... using errcode = 'U0001'`) |
-| `condition` | The code's name, as `"unique_violation"`, or `undefined` for a code Postgres doesn't define |
 | `severity` | `ERROR`, or `FATAL` when the session ended |
 | `message`, `detail`, `hint` | The server's texts |
 | `position` | Where in the statement the error is, as a character's place from 1 |
 | `where` | The functions the error was raised in |
 | `schema`, `table`, `column`, `dataType`, `constraint` | What the error is about: a unique violation's constraint and table, a not-null violation's column, a domain's type |
 
-Since a function may raise any code, TypeScript takes any string for `code`. Compare `condition` to have it catch a misspelled name.
+Since a function may raise any code, TypeScript takes any string for `code`. A code's condition name is `postgresErrors[code]`, imported from `reylo`.
 
 - When the query sets off no code a user or an extension wrote, its error type is narrowed. Its `code` is one Postgres defines. A constraint violation names only the constraints, tables and columns the query writes. A trigger, rule, policy or user function anywhere in its path turns this off.
 - An error inside a transaction aborts it, even when `.try()` returns the error. Every later statement fails, and a commit rolls back without an error. With postgres.js, `sql.begin()` rejects with that error too. To carry on after an error, run the statement in a savepoint and roll back to it:
@@ -846,6 +861,8 @@ Since a function may raise any code, TypeScript takes any string for `code`. Com
 ## Drivers
 
 Reylo decodes its query results itself, so your client's type parsers don't affect Reylo's queries, or the reverse. Type checking reads your schema over its own connection, whatever driver your app uses.
+
+A bundled query holds the code of the drivers your app depends on, and no other. Every driver checks an [`AbortSignal`](/docs/typescript#cancellation) before sending; drivers that also cancel a running query say so below.
 
 Each example below runs this query:
 
@@ -871,7 +888,9 @@ await client.query("commit");
 client.release();
 ```
 
-A client created with `binary: true` isn't supported, and neither is `pg.native`. A wrapper around a `Pool`, such as one that retries, needs to stay a `Pool`, as a subclass or a proxy. On any other object, `.run()` throws before it runs the query.
+A client created with `binary: true` isn't supported, and neither is `pg.native`. A retry wrapper around a `Pool` must stay a `Pool`, as a subclass or a proxy. On any other object, `.run()` throws before it runs the query.
+
+Queries on `pg` run unnamed, so Postgres plans each call. Wrappers that add a `name` aren't supported. Use [postgres.js](#postgresjs) or [`Bun.sql`](#bunsql) if you want statements prepared once per connection.
 
 ### postgres.js
 
@@ -881,7 +900,10 @@ Pass the `sql` function, or a transaction, savepoint or reserved connection take
 import postgres from "postgres";
 import getUser from "./pg_get_user.sql";
 
-const db = postgres(process.env.DATABASE_URL);
+const db = postgres(process.env.DATABASE_URL, {
+  // plan each run with its values, so optional filters keep their indexes
+  connection: { plan_cache_mode: "force_custom_plan" },
+});
 const user = await getUser.run(db, { id: 1 });
 
 await db.begin(async (tx) => {
@@ -894,9 +916,12 @@ await getUser.run(reserved, { id: 1 });
 reserved.release();
 ```
 
-Reylo prepares its queries on each connection, as postgres.js prepares its own. Behind a pooler in transaction mode, such as PgBouncer, create the client with `prepare: false`. Reylo's queries then run unprepared too. A client created with `transform.row` isn't supported.
+How postgres.js runs queries:
 
-After five runs of a prepared statement, Postgres can switch to one generic plan. A query with [optional filters](/inference#filter-indexes) then reads the whole table. To plan each run with its values, create the client with `connection: { plan_cache_mode: "force_custom_plan" }`.
+- **Prepared statements.** Reylo prepares queries on each connection, as postgres.js prepares its own. Behind a transaction pooler like PgBouncer, pass `prepare: false` and Reylo runs unprepared too.
+- **Custom plans.** Setting `plan_cache_mode` plans each run with its values. Without it, Postgres can switch to a generic plan after five runs, slowing [optional filters](/docs/inference#dynamic-filtering).
+- **Row transforms.** Using `transform.row` needs postgres.js 4.2, and isn't supported on a hand-written query without `columns`.
+- **Cancellation.** On postgres.js 4.2 and later, `{ signal }` cancels queued and running queries on Postgres, writes included. A statement that finishes before the cancel lands resolves; older versions check the signal before sending only.
 
 ### `pg-promise`
 
@@ -947,7 +972,10 @@ Pass the client, or a transaction, savepoint or reserved connection taken from i
 import { SQL } from "bun";
 import getUser from "./pg_get_user.sql";
 
-const db = new SQL(process.env.DATABASE_URL);
+const db = new SQL(process.env.DATABASE_URL, {
+  // plan each run with its values, so optional filters keep their indexes
+  connection: { plan_cache_mode: "force_custom_plan" },
+});
 const user = await getUser.run(db, { id: 1 });
 
 await db.begin(async (tx) => {
@@ -960,7 +988,7 @@ await getUser.run(reserved, { id: 1 });
 reserved.release();
 ```
 
-Bun.sql prepares each statement once per connection. So a query with [optional filters](/inference#filter-indexes) needs `connection: { plan_cache_mode: "force_custom_plan" }` to keep using an index.
+Bun.sql prepares each statement once per connection. Setting `plan_cache_mode` keeps a query with [optional filters](/docs/inference#dynamic-filtering) using its indexes.
 
 From Bun 1.4.4, Reylo decodes the bytes Bun receives itself, so each type comes back as on the other drivers. Before 1.4.4, Bun loses a timestamp's microseconds and dates before 1 AD. It also fails on some arrays, such as a `NULL` in an `int4[]`.
 
@@ -997,6 +1025,8 @@ await client.query("commit");
 client.release();
 ```
 
+Over HTTP, `neon()` aborts the request and rejects with `signal.reason` immediately, before Postgres answers. To avoid aborting a write that still commits, Reylo passes `{ signal }` only for `.readOnly` queries; writes run to completion. A `Pool` or `Client` checks the signal before sending only.
+
 ### `@vercel/postgres`
 
 Pass its `sql` client:
@@ -1008,7 +1038,7 @@ import getUser from "./pg_get_user.sql";
 const user = await getUser.run(sql, { id: 1 });
 ```
 
-The package is deprecated on npm: Reylo's types accept its client, but Reylo's tests don't run it.
+The package is deprecated on npm, but Reylo still runs on it, with `createPool()` and `createClient()` too.
 
 ### Drizzle Postgres
 
@@ -1033,6 +1063,8 @@ db.release(connection);
 
 Drizzle Postgres ships in `drizzle-orm` from 1.0.0-rc.6. On Neon, import from `drizzle-orm/postgres/client/neon-ws`, which connects over a WebSocket. Its HTTP clients, such as `neon-http`, aren't supported.
 
+On a pool and its pooled connections, `{ signal }` sends a Postgres cancel request and rejects with `signal.reason` immediately. Reylo passes it only for `.readOnly` queries so a write can't still commit after rejecting; writes run to completion. An unpooled `connect()` connection checks the signal before sending only.
+
 ### Drizzle
 
 Pass a Drizzle connection made over `pg`, postgres.js, Neon, PGlite, `Bun.sql` or [Drizzle Postgres](#drizzle-postgres). A transaction or savepoint taken from it works too. Over Neon's HTTP driver, Drizzle has no transactions:
@@ -1049,6 +1081,8 @@ await db.transaction(async (tx) => {
   await tx.transaction((sp) => getUser.run(sp, { id: 1 }));
 });
 ```
+
+Cancellation with `{ signal }` follows the underlying driver.
 
 ### Knex
 
@@ -1067,7 +1101,35 @@ await db.transaction(async (trx) => {
 });
 ```
 
+Cancellation with `{ signal }` follows the underlying driver. An abort also stops waiting for a connection from Knex's pool.
+
+### Effect
+
+Run a query inside an Effect with `effect(query, params)` from `reylo/effect` and `@effect/sql-pg`. It reads the `SqlClient` from context, and runs on the active transaction inside `sql.withTransaction()`:
+
+```ts twoslash tab="main.ts"
+import { Effect, Redacted } from "effect";
+import { PgClient } from "@effect/sql-pg";
+import { SqlClient } from "effect/sql";
+import { effect } from "reylo/effect";
+import getUser from "./pg_get_user.sql";
+
+const db = PgClient.layer({ url: Redacted.make(process.env.DATABASE_URL!) });
+
+const program = Effect.gen(function* () {
+  const user = yield* effect(getUser, { id: 1 });
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql.withTransaction(effect(getUser, { id: 1 }));
+});
+
+await Effect.runPromise(program.pipe(Effect.provide(db)));
+```
+
+Requires Effect 4.1.6 or later. Passing an Effect `SqlClient` to `.run()` throws. Database errors fail the Effect with `SqlError`, while refused values and row-count mismatches are defects.
+
 ### Standard Query
+
+Each imported query exposes its column decoders, cardinality and ordering under `query["~standard"].query`.
 
 <Rules>
 
@@ -1139,14 +1201,14 @@ What Reylo can't type on Postgres, and what to do instead:
 
 | Limit | Instead |
 | --- | --- |
+| A `rows(…)` or `row(…)` member whose name is longer than 63 bytes, which Postgres cuts and then reads from another key: it's an error | Rename the member, and for an insert its column |
 | A function whose body Reylo can't read, such as PL/pgSQL, a body of several statements or a name with several overloads: it's typed from its declared `returns`, every column nullable, and returns `Row[]` | Write it as one statement in `language sql` |
-| An array column's dimensions, which Postgres doesn't track: Reylo types one, and `.run()` throws on a value of more, or returns it as it is inside JSON your query builds | Select `to_jsonb(column)` to read such a column as JSON, or set [`allow_nested_arrays: true`](/configuration#allow_nested_arrays) |
+| An array's dimensions, which Postgres doesn't track: Reylo types one, and `.run()` throws on a value of more, in a column, a row value's field or JSON your query builds | Select `to_jsonb(column)`, or `to_jsonb((column).field)` for a field, to read it as JSON, or set [`allow_nested_arrays: true`](/docs/configuration#allow_nested_arrays) |
 | Whether an array's elements are `null` | Give an array column `check (array_position(tags, null) is null)`, and remove `null` elements from any other array before passing it back in |
 | A row whose fields Postgres doesn't name, as `row(…)` builds, which comes back as text | Cast it to a composite type, or select it from a subquery that names its columns |
 | A materialized view, which holds the rows of its last `refresh`: every column is nullable, and only its own unique indexes are keys | Create a unique index on it, and wrap a column that is never null in `coalesce` |
 | The row an `insert`, `update` or `merge` writes through a view, or to a table with an `instead` rule, which need not pass the view's `where`: its `returning` columns are nullable | Write to the table itself |
-| A query nested past 1,000 levels, about 164 subqueries deep | None: Reylo falls back to Postgres's own types, any number of rows and every column nullable |
-| Syntax new in Postgres 19, `on conflict … do select` and a window function's `ignore nulls` or `respect nulls`, which Reylo's parser doesn't read yet | None: Reylo falls back to Postgres's own types, any number of rows and every column nullable |
+| A query nested past 1,000 levels, about 164 subqueries deep | None: Reylo falls back to Postgres's own types, any number of rows and every column nullable. The query's hover says why |
 | A statement other than a query, such as `create index` or `explain` | None: it returns nothing, or rows whose columns are all nullable, as Postgres reports |
 | `copy … from stdin` and `copy … to stdout`, whose rows go through the connection | Run them through your driver |
 | A file of several statements, such as a migration | Put each statement in a file of its own |

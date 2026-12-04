@@ -8,8 +8,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Session } from "../src/analyze.ts";
+import { engine as loadEngine, type EngineIo } from "../src/engine.ts";
 import { sqlModule } from "../src/loader.ts";
-import { DRIVERS, PG, MYSQL, pgLive, mysqlLive, INDEX, postgresDatabase, closeSessions, plain, mysqlDatabase, driver } from "./helpers.ts";
+import { moduleTypes } from "../src/module-types.ts";
+import { DRIVERS, PG, MYSQL, pgLive, mysqlLive, INDEX, MODULE, postgresDatabase, closeSessions, plain, mysqlDatabase, driver } from "./helpers.ts";
 
 // Structured parameters (wiki/structured-params.md): a parameter cast to `rows(…)` or `row(…)` is
 // typed by its column list and written for its position; the run time checks each value, and a key
@@ -35,7 +37,7 @@ async function built(root: string, url: string, name: string, sql: string) {
   writeFileSync(join(root, ".env"), `DATABASE_URL=${url}\n`);
   const { code } = await sqlModule(file, sql);
   const out = join(root, `${name}.mjs`);
-  writeFileSync(out, code.replace(`from "reylo"`, `from ${JSON.stringify(INDEX)}`));
+  writeFileSync(out, code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
   return (await import(pathToFileURL(out).href)).default;
 }
 
@@ -93,6 +95,30 @@ test("SQLite: an insert's rows are checked and written in their order, a key lef
   }
 });
 
+test("SQLite: a real member takes the infinities `.run()` returns and -0, and refuses NaN, which SQLite stores as NULL", async () => {
+  const root = project();
+  const db = new DatabaseSync(join(root, "app.db"));
+  db.exec("create table t (id integer primary key, x real not null); insert into t values (1, 9e999), (2, -9e999)");
+  const url = "file:./app.db";
+  try {
+    const read = await built(root, url, "read_t", "select id, x from t order by id");
+    const rows = await read.run(db);
+    assert.deepEqual(plain(rows), [{ id: 1, x: Infinity }, { id: 2, x: -Infinity }]);
+    const insert = await built(root, url, "insert_t", "insert into t :t::rows(id integer not null, x real not null)");
+    await insert.run(db, { t: rows.map((r: { id: number; x: number }) => ({ ...r, id: r.id + 10 })) });
+    assert.deepEqual(db.prepare("select id, x, typeof(x) as t from t where id > 10 order by id").all().map((r) => ({ ...r })), [{ id: 11, x: Infinity, t: "real" }, { id: 12, x: -Infinity, t: "real" }]);
+    // A REAL column stores -0 as 0, as it does a bound -0, but the rows keep it.
+    const echo = await built(root, url, "echo", "select x.v from :p::rows(v real not null) as x");
+    assert.ok(Object.is((await echo.run(db, { p: [{ v: -0 }] }))[0].v, -0));
+    const echoNumeric = await built(root, url, "echo_numeric", "select x.v from :p::rows(v numeric not null) as x");
+    assert.ok(Object.is((await echoNumeric.run(db, { p: [{ v: -0 }] }))[0].v, -0));
+    await assert.rejects(insert.run(db, { t: [{ id: 3, x: NaN }] }), /"x" is real, a number other than NaN; got NaN/);
+  } finally {
+    db.close();
+    await closeSessions();
+  }
+});
+
 test("SQLite: rows that leave out different keys go in one insert, each such row with its column's default copied from the catalog", async () => {
   const root = project();
   const db = new DatabaseSync(join(root, "app.db"));
@@ -123,8 +149,8 @@ test("SQLite: rows that leave out different keys go in one insert, each such row
     assert.match(String(stored[0]!.at), /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/);
     // One row: the same.
     const one = await built(root, url, "insert_account", "insert into accounts :a::row(name text not null, role? text not null) returning role");
-    assert.deepEqual(plain(await one.run(db, { a: { name: "Mary" } })), [{ role: "member" }]);
-    assert.deepEqual(plain(await one.run(db, { a: { name: "Ken", role: "owner" } })), [{ role: "owner" }]);
+    assert.deepEqual({ ...(await one.run(db, { a: { name: "Mary" } })) }, { role: "member" });
+    assert.deepEqual({ ...(await one.run(db, { a: { name: "Ken", role: "owner" } })) }, { role: "owner" });
   } finally {
     db.close();
     await closeSessions();
@@ -162,6 +188,8 @@ test("a column list that does not read is the type check's error at its place, a
     ["insert into t :p::rows(a? text)", "a?", /may be left out already/],
     ["select * from :p::rows(a? text not null)", "a?", /only where the rows are inserted/],
     ["insert into t :p::row(a text, posts rows(title text))", "rows(title text)", /nested row or rows member is not built yet/],
+    ["select r.b from :p::rows(\"a\"\"b\" text, b text) r", '"a""b"', /no backslash and no double quote, since SQLite/],
+    ["insert into t :p::rows(\"a\\b\" text)", '"a\\b"', /no backslash and no double quote, since SQLite/],
   ];
   try {
     for (const [sql, at, message] of cases) {
@@ -294,6 +322,79 @@ returning email, name`);
   }
 });
 
+test("Postgres: NaN, the infinities and -0, as `.run()` returns them in a float or a numeric, go back in through rows on each driver and each reader", { skip: pgLive }, async () => {
+  const own = await postgresDatabase("reylo_structured_special");
+  const url = new URL(own.url);
+  const sql = own.sql;
+  const root = project("postgres");
+  const pg = driver("pg");
+  const client = new pg.Client(url.href);
+  await client.connect();
+  try {
+    await sql.unsafe(`create type pair as (a float8, b numeric);
+      create table m (id int4 primary key, f float8, r float4, n numeric, fs float8[], ns numeric[], p pair, tag text not null default 'x');
+      insert into m values (1, 'NaN', '-Infinity', 'Infinity', '{NaN,-0,NULL}', '{-Infinity,NaN}', '(Infinity,NaN)'), (2, '-0', '-0', '-Infinity', null, null, '(-0,1)')`);
+    const rows = await (await built(root, url.href, "read_m", "select id, f, r, n, fs, ns, p from m order by id")).run(sql);
+    const members = "id int4 not null, f float8, r float4, n numeric, fs float8[], ns numeric[], p pair";
+    // json_to_recordset reads the rows, and jsonb_to_record where a key left out takes its default.
+    const json = await built(root, url.href, "insert_m", `insert into m :m::rows(${members})`);
+    const jsonb = await built(root, url.href, "insert_m_tag", `insert into m :m::rows(${members}, tag? text not null)`);
+    let at = 0;
+    for (const q of [json, jsonb]) {
+      for (const db of [sql, client]) {
+        at += 10;
+        await q.run(db, { m: rows.map((r: { id: number }) => ({ ...r, id: at + r.id })) });
+      }
+    }
+    const text = await sql.unsafe("select id, f::text, r::text, n::text, fs::text, ns::text, p::text from m order by id");
+    const want = [
+      { f: "NaN", r: "-Infinity", n: "Infinity", fs: "{NaN,-0,NULL}", ns: "{-Infinity,NaN}", p: "(Infinity,NaN)" },
+      { f: "-0", r: "-0", n: "-Infinity", fs: null, ns: null, p: "(-0,1)" },
+    ];
+    assert.deepEqual(plain(text), [0, 10, 20, 30, 40].flatMap((at) => want.map((w, i) => ({ id: at + i + 1, ...w }))));
+  } finally {
+    await client.end();
+    await closeSessions();
+    await own.drop();
+  }
+});
+
+test("Postgres: a rows member of an array of whole arrays, or of segments and ints at any depth, goes in as it comes back, on each driver", { skip: pgLive }, async () => {
+  const own = await postgresDatabase("reylo_structured_nested");
+  const url = new URL(own.url);
+  const sql = own.sql;
+  const root = project("postgres");
+  const pg = driver("pg");
+  const client = new pg.Client(url.href);
+  await client.connect();
+  try {
+    // Postgres reads a JSON array inside a member as one more dimension, so a whole array goes as its text.
+    await sql.unsafe(`create domain ints as int4[]; create type pair as (a int4, b text); create domain pairs as pair[]; create domain spans as int4range[]; create domain bigs as int8[];
+      create table g (id int4 primary key, tags ints[], duos pairs[], spans spans[], bigs bigs[], segs lseg[], cells int4[])`);
+    const insert = await built(root, url.href, "insert_g", "insert into g :g::rows(id int4 not null, tags ints[], duos pairs[], spans spans[], bigs bigs[], segs lseg[], cells int4[])");
+    const seg = [{ x: 0, y: 0 }, { x: 1, y: 1 }];
+    let id = 0;
+    for (const db of [sql, client]) {
+      await insert.run(db, {
+        g: [
+          { id: ++id, tags: [[1, 2], [[3]], null], duos: [[{ a: 1, b: "x,y" }]], spans: [[{ lower: 1, upper: 3, bounds: "[)" }, { empty: true }]], bigs: [["\u00a01\u00a0", 9007199254740993n]], segs: [[seg], [null]], cells: [[[1, 2]], [[3, null]]] },
+          { id: ++id, tags: [null, [4]], duos: null, spans: null, bigs: null, segs: [seg], cells: [5] },
+        ],
+      });
+    }
+    const text = await sql.unsafe("select id, tags::text, duos::text, spans::text, bigs::text, segs::text, cells::text from g order by id");
+    const want = [
+      { tags: '{"{1,2}","{{3}}",NULL}', duos: '{"{\\"(1,\\\\\\"x,y\\\\\\")\\"}"}', spans: '{"{\\"[1,3)\\",empty}"}', bigs: '{"{1,9007199254740993}"}', segs: '{{"[(0,0),(1,1)]"},{NULL}}', cells: "{{{1,2}},{{3,NULL}}}" },
+      { tags: '{NULL,"{4}"}', duos: null, spans: null, bigs: null, segs: '{"[(0,0),(1,1)]"}', cells: "{5}" },
+    ];
+    assert.deepEqual(plain(text), [1, 2, 3, 4].map((n) => ({ id: n, ...want[(n - 1) % 2]! })));
+  } finally {
+    await client.end();
+    await closeSessions();
+    await own.drop();
+  }
+});
+
 test("Postgres: rows that leave out different keys go in one insert, each such row with its column's default copied from the catalog, a sequence advancing only for those rows", { skip: pgLive }, async () => {
   const postgres = driver("postgres");
   const admin = postgres(PG, { max: 1, onnotice: () => {} });
@@ -375,6 +476,107 @@ test("Postgres: rows that leave out different keys go in one insert, each such r
   }
 });
 
+test("MySQL: a cast inside what the session reads as a string is sent as it is written, and one outside it is written as MySQL's, whatever the sql_mode", { skip: mysqlLive }, async () => {
+  const own = await mysqlDatabase("reylo_structured_strings");
+  const u = new URL(own.url);
+  const conn = await driver("mysql2/promise").createConnection({ host: u.hostname, port: Number(u.port), user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: u.pathname.slice(1) });
+  // Each statement under a mode, the text the server is sent, and its row.
+  const cases: [mode: string, sql: string, sent: string, values: unknown[], row: unknown[]][] = [
+    ["NO_BACKSLASH_ESCAPES", "select 'a\\' as s, ':p::text' as t -- '", "select 'a\\' as s, ':p::text' as t -- '", [], ["a\\", ":p::text"]],
+    ["NO_BACKSLASH_ESCAPES", "select 'C:\\' as p, :id::int as n", "select 'C:\\' as p, CAST(? AS SIGNED) as n", [5], ["C:\\", 5]],
+    ["NO_BACKSLASH_ESCAPES", "select 'a\\' as s, ':r::rows(n int)' as t -- '", "select 'a\\' as s, ':r::rows(n int)' as t -- '", [], ["a\\", ":r::rows(n int)"]],
+    ["", "select ':p::text' as t, :id::int as n", "select ':p::text' as t, CAST(? AS SIGNED) as n", [5], [":p::text", 5]],
+    ["ANSI_QUOTES", "select 1 as \"a:p::text\\\", :id::int as n", "select 1 as \"a:p::text\\\", CAST(? AS SIGNED) as n", [5], [1, 5]],
+    ["ANSI_QUOTES", "select 1 as \"a:p::text\", :id::int as n", "select 1 as \"a:p::text\", CAST(? AS SIGNED) as n", [5], [1, 5]],
+  ];
+  try {
+    for (const [mode, sql, sent, values, row] of cases) {
+      await conn.query(`set session sql_mode = '${mode}'`);
+      const a = await analyzedOn(conn, sql);
+      assert.deepEqual(a.diagnostics, [], `${mode}: ${sql}`);
+      const [rows] = await conn.execute({ sql: a.rewritten.sql, rowsAsArray: true }, values);
+      assert.deepEqual(rows, [row], `${mode}: ${sql}`);
+      // The text the server was given, by its own record of this session's statement.
+      const [given] = await conn.query({ sql: "select sql_text from performance_schema.prepared_statements_instances where owner_thread_id = ps_current_thread_id() order by statement_id desc limit 1", rowsAsArray: true });
+      assert.deepEqual([a.rewritten.sql, given], [sent, [[sent]]], mode);
+    }
+  } finally {
+    await conn.end();
+    await closeSessions();
+    await own.drop();
+  }
+});
+
+/** `sql` analyzed on `conn`, a live session: every query it needs is asked there, and each describe is a prepare there. */
+async function analyzedOn(conn: any, sql: string) {
+  const engine = await loadEngine("mysql");
+  const io: EngineIo = {
+    async describe(text) {
+      try {
+        const s = await conn.prepare(text);
+        const columns = s.statement.columns.map((c: any) => ({ name: c.name, type: c.columnType, flags: c.flags, charset: c.characterSet, length: c.columnLength, decimals: c.decimals, schema: c.schema, org_table: c.orgTable, org_name: c.orgName }));
+        const params = s.statement.parameters.map((c: any) => ({ type: c.columnType, flags: c.flags, charset: c.characterSet }));
+        await s.close();
+        return { kind: "mysql", columns, params };
+      } catch (e) {
+        throw Object.assign(new Error((e as Error).message), { code: String((e as { errno: number }).errno) });
+      }
+    },
+    async query(text, values) {
+      const [rows] = await conn.query({ sql: text, values, rowsAsArray: true });
+      return rows;
+    },
+  };
+  return await engine.analyze(sql, "mysql", io);
+}
+
+test("Postgres: a member whose name is longer than the 63 bytes Postgres keeps is an error at its name, as Postgres would read it from another key", { skip: pgLive }, async () => {
+  const own = await postgresDatabase("reylo_structured_long_names");
+  const root = project();
+  try {
+    for (const name of ["k".repeat(64), "é".repeat(32)]) {
+      const sql = `select r."${name}" as v from :p::rows("${name}" text) r`;
+      const a = await analysis(root, own.url, sql);
+      // A diagnostic's offsets are UTF-8 bytes.
+      const bytes = Buffer.from(sql);
+      assert.deepEqual(a.diagnostics.map((d) => [d.code, bytes.subarray(d.start, d.start + d.length).toString(), /cuts a name to 63/.test(d.message)]), [[20, `"${name}"`, true]], sql);
+    }
+    // A name of 63 bytes is taken and read.
+    const q = await built(root, own.url, "long_name_63", `select r."${"k".repeat(63)}" as v from :p::rows("${"k".repeat(63)}" text) r`);
+    assert.deepEqual(plain(await q.run(own.sql, { p: [{ ["k".repeat(63)]: "VALUE" }] })), [{ v: "VALUE" }]);
+  } finally {
+    await closeSessions();
+    await own.drop();
+  }
+});
+
+test("MySQL: a member whose name holds a backslash or a double quote is an error at its name in every sql_mode, as MySQL would read its value from another key", { skip: mysqlLive }, async () => {
+  const own = await mysqlDatabase("reylo_structured_member_names", "create table w (`a\\b` varchar(20), `a\".\"b` varchar(20), `it's` varchar(20), n varchar(20))");
+  const u = new URL(own.url);
+  const conn = await driver("mysql2/promise").createConnection({ host: u.hostname, port: Number(u.port), user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: u.pathname.slice(1) });
+  try {
+    for (const mode of ["", "ANSI_QUOTES", "NO_BACKSLASH_ESCAPES", "ANSI_QUOTES,NO_BACKSLASH_ESCAPES"]) {
+      await conn.query(`set session sql_mode = '${mode}'`);
+      for (const name of ["a\\b", 'a"."b', 'a"b', "a\\"]) {
+        const id = "`" + name + "`";
+        for (const sql of [`select r.${id} as v from :p::rows(${id} text) as r`, `insert into w :p::rows(n varchar(20), ${id} varchar(20))`, `select r.n from :p::rows(n int, ${id} text) as r`]) {
+          const a = await analyzedOn(conn, sql);
+          assert.deepEqual(a.diagnostics.map((d) => [d.code, sql.slice(d.start, d.start + d.length), /Rename the member/.test(d.message)]), [[20, id, true]], `${mode}: ${sql}`);
+        }
+      }
+      // Any other name is taken and read.
+      const taken = await analyzedOn(conn, "select r.`it's` as v from :p::rows(`it's` text) as r");
+      assert.deepEqual(taken.diagnostics, [], mode);
+      const [rows] = await conn.execute({ sql: taken.rewritten.sql, rowsAsArray: true }, [JSON.stringify([{ "it's": "VALUE" }])]);
+      assert.deepEqual(rows, [["VALUE"]], mode);
+    }
+  } finally {
+    await conn.end();
+    await closeSessions();
+    await own.drop();
+  }
+});
+
 test("MySQL: a rows insert reads each column with ERROR ON ERROR, keeps a 64-bit id exact and gives a key left out its default", { skip: mysqlLive }, async () => {
   const require = createRequire(join(DRIVERS, "mysql2", "package.json"));
   const mysql = require("mysql2/promise");
@@ -420,39 +622,21 @@ test("MySQL: a rows insert reads each column with ERROR ON ERROR, keeps a 64-bit
   }
 });
 
-test("an imported query carries its input's and its output's JSON Schema, a structured parameter's keys included", async () => {
-  const root = project();
-  const db = new DatabaseSync(join(root, "app.db"));
-  db.exec("create table events (id integer primary key, ts text not null, status text not null default 'new', amount real)");
-  db.close();
+test("MySQL: a float member keeps the -0 `.run()` returns, and refuses NaN and the infinities, which MySQL holds none of", { skip: mysqlLive }, async () => {
+  const my = await mysqlDatabase("reylo_structured_zero");
+  const root = project("mysql2");
   try {
-    const q = await built(root, "file:./app.db", "insert_events", "insert into events :events::rows(id integer not null, ts text not null, status? text not null, amount real) returning id, status");
-    assert.deepEqual(q.inputSchema, {
-      $schema: "https://json-schema.org/draft/2020-12/schema",
-      type: "object",
-      properties: {
-        events: {
-          type: "array",
-          items: {
-            type: "object",
-            properties: { id: { type: "integer", format: "int64" }, ts: { type: "string" }, status: { type: "string" }, amount: { anyOf: [{ type: "number", format: "double" }, { type: "null" }] } },
-            required: ["id", "ts"],
-            additionalProperties: false,
-          },
-        },
-      },
-      required: ["events"],
-      additionalProperties: false,
-    });
-    assert.deepEqual(q.outputSchema, {
-      $schema: "https://json-schema.org/draft/2020-12/schema",
-      type: "array",
-      items: { type: "object", properties: { id: { type: "integer", format: "int64" }, status: { type: "string" } }, required: ["id", "status"] },
-    });
-    // Standard Schema's converter gives the same.
-    assert.deepEqual(q["~standard"].jsonSchema.input({ target: "draft-2020-12" }), q.inputSchema);
+    await my.db.query("create table z (id int primary key, d double not null, f float not null)");
+    await my.db.query("insert into z values (1, -0e0, -0e0)");
+    const row = await (await built(root, my.url, "read_z", "select d, f from z where id = 1")).run(my.db);
+    assert.ok(Object.is(row.d, -0) && Object.is(row.f, -0), JSON.stringify(row));
+    const insert = await built(root, my.url, "insert_z", "insert into z :z::rows(id int not null, d double not null, f float not null)");
+    await insert.run(my.db, { z: [{ id: 2, ...row }] });
+    assert.deepEqual(await my.rows("select cast(d as char) as d, cast(f as char) as f from z order by id"), [{ d: "-0", f: "-0" }, { d: "-0", f: "-0" }]);
+    for (const d of [NaN, Infinity, -Infinity]) await assert.rejects(insert.run(my.db, { z: [{ id: 3, d, f: 1 }] }), new RegExp(`"d" is double, a finite number; got ${d}\\.`));
   } finally {
     await closeSessions();
+    await my.drop();
   }
 });
 
@@ -484,17 +668,48 @@ select value ->> '$.title', value ->> '$.done' from json_each(:todos::json('{
     await assert.rejects(q.run(db, { todos: [{ title: "a", extra: 1 }] }), /at \/0\/extra is a key the schema does not allow/);
     await assert.rejects(q.run(db, { todos: [{ title: "a" }, { title: "b" }, { title: "c" }] }), /must have at most 2 items/);
     // A parameter whose schema has a default at its root may be left out.
-    const limited = await built(root, url, "limited", `select id from todos order by id limit :n::json('{ "type": "integer", "minimum": 1, "maximum": 200, "default": 1 }')`);
+    const limitSql = `select id from todos order by id limit :n::json('{ "type": "integer", "minimum": 1, "maximum": 200, "default": 1 }')`;
+    assert.match(moduleTypes("", await analysis(root, url, limitSql), "sqlite", undefined, true).params, /\bn\?: number\b/);
+    const limited = await built(root, url, "limited", limitSql);
     assert.deepEqual(plain(await limited.run(db, {})), [{ id: 1 }]);
     assert.deepEqual(plain(await limited.run(db, { n: 2 })), [{ id: 1 }, { id: 2 }]);
     await assert.rejects(limited.run(db, { n: 0 }), /Parameter "n" must be at least 1/);
-    assert.deepEqual(limited.inputSchema.required, []);
     // What the profile refuses is the type check's error at the schema, and fails the build.
     const bad = `select * from json_each(:p::json('{ "$ref": "#/$defs/x" }'))`;
     const d = (await analysis(root, url, bad)).diagnostics.find((x) => x.code === 20);
     assert.ok(d);
     assert.match(d.message, /breaks the schema's locality/);
     assert.equal(bad.slice(d.start, d.start + d.length), `'{ "$ref": "#/$defs/x" }'`);
+  } finally {
+    db.close();
+    await closeSessions();
+  }
+});
+
+test("SQLite: a typed JSON parameter's integer takes a BigInt, written exactly, and JSON the statement builds refuses an integer JSON.parse would round", async () => {
+  const root = project();
+  const db = new DatabaseSync(join(root, "app.db"));
+  db.exec("create table rounds (id integer primary key, lead boolean, amount bigint not null)");
+  const url = "file:./app.db";
+  const insert = `insert into rounds (lead, amount)
+select value ->> '$.lead', value ->> '$.amount' from json_each(:rounds::json('{
+  "type": "array",
+  "items": { "type": "object", "properties": { "lead": { "type": "boolean" }, "amount": { "type": "integer" } }, "required": ["amount"] }
+}')) returning id, amount`;
+  try {
+    const q = await built(root, url, "insert_rounds", insert);
+    assert.deepEqual(plain(await q.run(db, { rounds: [{ lead: true, amount: 9007199254740993n }, { amount: -9223372036854775808n }, { amount: 5 }] })), [{ id: 1, amount: 9007199254740993n }, { id: 2, amount: -9223372036854775808n }, { id: 3, amount: 5n }]);
+    // A number past 2^53 - 1 may already be another one: 9007199254740995 is 9007199254740996 by the time `.run()` sees it.
+    await assert.rejects(q.run(db, { rounds: [{ amount: 9007199254740995 }] }), /Parameter "rounds" at \/0\/amount must be integer, and 9007199254740996 is past 2\^53 - 1, where a number stops being exact, so pass it as a BigInt/);
+    assert.deepEqual(db.prepare("select cast(amount as text) as amount from rounds order by id").all().map((r) => r.amount), ["9007199254740993", "-9223372036854775808", "5"]);
+    // Inside JSON the statement builds, a 64-bit integer within 2^53 - 1 is a number, and one past it is refused rather than rounded.
+    const nested = await built(root, url, "nested_rounds", "select json_group_array(json_object('id', id, 'amount', amount)) as rounds from rounds where id in (select value from json_each(:ids::json('{\"type\": \"array\", \"items\": {\"type\": \"integer\"}}')))");
+    assert.deepEqual({ ...(await nested.run(db, { ids: [3] })) }, { rounds: [{ id: 3, amount: 5 }] });
+    await assert.rejects(nested.run(db, { ids: [3, 1] }), /Column "rounds" holds, inside its JSON at \/0\/amount, the integer 9007199254740992, which is past 2\^53 - 1, where JSON\.parse rounds a number/);
+    assert.throws(() => nested.runSync(db, { ids: [2] }), /inside its JSON at \/0\/amount, the integer -9223372036854775808/);
+    // The same value selected as a column comes back exact.
+    const flat = await built(root, url, "flat_rounds", "select amount from rounds where id = 1");
+    assert.deepEqual({ ...(await flat.run(db)) }, { amount: 9007199254740993n });
   } finally {
     db.close();
     await closeSessions();
@@ -580,6 +795,64 @@ test("MySQL: a rows table's text compares with a column of any collation, a lite
       const q = await built(root, my.url, `text_${n++}`, sql);
       assert.deepEqual(plain(await q.run(my.db, params)), want, sql);
     }
+  } finally {
+    await closeSessions();
+    await my.drop();
+  }
+});
+
+test("MySQL: in a database of another character set, a rows read compares as that set does and refuses a character it lacks, and a member that names its own set keeps every character", { skip: mysqlLive }, async () => {
+  const my = await mysqlDatabase("reylo_rows_latin1");
+  const root = project("mysql2");
+  try {
+    await my.db.query(`alter database \`${new URL(my.url).pathname.slice(1)}\` character set latin1`);
+    await my.db.query("create table t (id bigint primary key, x varchar(32) not null, key (x))");
+    await my.db.query("create table u (id bigint primary key, x varchar(32) character set utf8mb4 collate utf8mb4_0900_ai_ci not null)");
+    await my.db.query("create table w (b text character set utf8mb4)");
+    await my.db.query("insert into t values (1, 'a'), (2, 'é'), (3, 'y'), (4, 'ss'), (5, 'ß')");
+    await my.db.query("insert into u values (1, 'a'), (2, 'é'), (3, '😀'), (4, '😁')");
+    const utf8mb4 = "varchar(32) character set utf8mb4 not null";
+    const cases: [string, Record<string, unknown>, object[]][] = [
+      ["select r.b from :p::rows(b text not null) r", { p: [{ b: "é" }, { b: "x" }] }, [{ b: "é" }, { b: "x" }]],
+      // latin1_swedish_ci pads a trailing space, reads ü as y, and tells ß from ss.
+      ["select t.id from t join :p::rows(x varchar(32) not null) r on r.x = t.x order by t.id", { p: [{ x: "a " }, { x: "ü" }, { x: "ß" }] }, [{ id: 1n }, { id: 3n }, { id: 5n }]],
+      [`select r.b from :p::rows(b ${utf8mb4}) r`, { p: [{ b: "😀" }, { b: "é" }] }, [{ b: "😀" }, { b: "é" }]],
+      [`select u.id from u join :p::rows(x ${utf8mb4}) r on r.x = u.x order by u.id`, { p: [{ x: "é" }, { x: "😀" }] }, [{ id: 2n }, { id: 3n }]],
+      [`select t.id from t join :p::rows(x ${utf8mb4}) r on r.x = t.x order by t.id`, { p: [{ x: "é" }, { x: "😀" }] }, [{ id: 2n }]],
+      [`select r.x from :p::rows(x ${utf8mb4}) r where r.x = :q`, { p: [{ x: "😀" }, { x: "a" }], q: "😀" }, [{ x: "😀" }]],
+    ];
+    let n = 0;
+    for (const [sql, params, want] of cases) {
+      const q = await built(root, my.url, `latin1_${n++}`, sql);
+      assert.deepEqual(plain(await q.run(my.db, params)), want, sql);
+    }
+    // A character latin1 lacks is an error, never a `?`.
+    const lossy = await built(root, my.url, "latin1_lossy", "select r.b from :p::rows(b text not null) r");
+    await assert.rejects(lossy.run(my.db, { p: [{ b: "😀" }] }), (e: { errno?: number }) => e.errno === 3669);
+    const stored = async () => plain((await my.db.query("select hex(b) as h from w order by h"))[0]);
+    const insert = await built(root, my.url, "latin1_insert", "insert into w (b) select r.b from :p::rows(b text character set utf8mb4 not null) r");
+    await insert.run(my.db, { p: [{ b: "😀" }] });
+    // An insert's own rows are stored as the column takes them.
+    const own = await built(root, my.url, "latin1_insert_own", "insert into w :p::rows(b text not null)");
+    await own.run(my.db, { p: [{ b: "😁" }] });
+    assert.deepEqual(await stored(), [{ h: "F09F9880" }, { h: "F09F9881" }]);
+  } finally {
+    await closeSessions();
+    await my.drop();
+  }
+});
+
+test("MySQL: a rows read picks an ENUM's label in the database's collation", { skip: mysqlLive }, async () => {
+  const my = await mysqlDatabase("reylo_rows_label_collation");
+  const root = project("mysql2");
+  try {
+    await my.db.query(`alter database \`${new URL(my.url).pathname.slice(1)}\` character set utf8mb4 collate utf8mb4_bin`);
+    await my.db.query("create table w (e enum('a', 'A'))");
+    const read = await built(root, my.url, "label_read", "select r.e from :p::rows(e enum('a', 'A')) r");
+    assert.deepEqual(plain(await read.run(my.db, { p: [{ e: "A" }] })), [{ e: "A" }]);
+    const insert = await built(root, my.url, "label_insert", "insert into w (e) select r.e from :p::rows(e enum('a', 'A')) r");
+    await insert.run(my.db, { p: [{ e: "A" }] });
+    assert.deepEqual(plain((await my.db.query("select hex(e) as e from w"))[0]), [{ e: "41" }]);
   } finally {
     await closeSessions();
     await my.drop();

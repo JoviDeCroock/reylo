@@ -240,6 +240,19 @@ impl Rows {
         }
     }
 
+    /// One expression of the RETURNING list as a select list over the write's FROM reads it: a
+    /// reference to the old or the new row for certain as the same reference to the target, and
+    /// whether that row may be missing, which nulls it as a join nulls a relation.
+    pub fn returned(&self, expr: &Node) -> (Node, bool) {
+        match expr.node.as_ref() {
+            Some(NodeEnum::ColumnRef(c)) => match self.read(c, &|_| false) {
+                Some((read, missing)) => (Node { node: Some(NodeEnum::ColumnRef(read)) }, missing),
+                None => (expr.clone(), false),
+            },
+            _ => (expr.clone(), false),
+        }
+    }
+
     /// The rows inside a subquery of the RETURNING list whose FROM is `from`: a FROM item there
     /// takes a name over, and one whose name the parse does not show may.
     pub fn under(&self, from: &[Node]) -> Rows {
@@ -247,6 +260,20 @@ impl Rows {
         let keep = |row: &Option<Row>| row.clone().filter(|r| level.names(&r.name) == Some(false));
         Rows { target: self.target.clone(), alone: self.alone, old: keep(&self.old), new: keep(&self.new), source_missing: self.source_missing }
     }
+}
+
+/// The relation a write writes, as [`crate::analyze::relation_name`] names it; `None` for any other
+/// statement.
+pub fn target(sql: &str) -> Option<String> {
+    let parsed = crate::stack::parse(sql).ok()?;
+    let relation = match parsed.protobuf.stmts.first()?.stmt.as_deref()?.node.as_ref()? {
+        NodeEnum::InsertStmt(s) => s.relation.as_ref()?,
+        NodeEnum::UpdateStmt(s) => s.relation.as_ref()?,
+        NodeEnum::DeleteStmt(s) => s.relation.as_ref()?,
+        NodeEnum::MergeStmt(s) => s.relation.as_ref()?,
+        _ => return None,
+    };
+    Some(crate::analyze::relation_name(&relation.schemaname, &relation.relname))
 }
 
 #[cfg(test)]

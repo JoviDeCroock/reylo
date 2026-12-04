@@ -184,12 +184,24 @@ pub struct Column {
     /// run time reads the array's text with ([`Param::delimiter`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delimiter: Option<String>,
+    /// The column's type as the server names it, on one line (`DateTime64(3, 'UTC')`), where a
+    /// result carries its columns' types with its rows, as ClickHouse's does: the run time holds
+    /// each result's against it, since a setting of the session that runs the statement can change
+    /// a type the analysis read. The format's field leaves it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub described: Option<String>,
+    /// Whether the column is computed from a scalar subquery the server folded in as it described the
+    /// statement, so its type follows the rows the subquery found: where `described` is a
+    /// `Nullable`, a result where the subquery finds a row carries it without the `Nullable`, and
+    /// the run time takes that type too, for such a column alone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub folded: bool,
 }
 
 impl Column {
     /// A column of `ty`, with nothing else known of it.
     pub fn new(name: impl Into<String>, ty: Type, nullable: bool) -> Column {
-        Column { name: name.into(), ty, nullable, comment: None, delimiter: None }
+        Column { name: name.into(), ty, nullable, comment: None, delimiter: None, described: None, folded: false }
     }
 
     /// The column as the format writes it: a field of the result's record.
@@ -280,6 +292,12 @@ pub struct Analysis {
     /// carries them to its client.
     #[serde(skip_serializing_if = "reads_no_body")]
     pub tables: Option<crate::fresh::Tables>,
+    /// What the statement does beside its rows, as the engine read it off the statement's parse
+    /// ([`crate::errors::Does`]), for the reads after the analysis: its errors, whether it writes
+    /// nothing and its capabilities, which take the most a statement may do where it is absent.
+    /// Never on the wire, where the capabilities say it.
+    #[serde(skip)]
+    pub does: Option<crate::errors::Does>,
 }
 
 fn reads_no_body(tables: &Option<crate::fresh::Tables>) -> bool {

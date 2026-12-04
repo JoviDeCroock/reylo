@@ -19,6 +19,7 @@ The model is [zod.dev](https://zod.dev): one short sentence, then the example.
 | Hyperdrive refuses prepared statements, so Reylo runs `mysql2` there through `query()`, with each value written into the statement. | Hyperdrive refuses prepared statements. So Reylo runs `mysql2` there through `query()`, with each value written into the statement. |
 | These are typed `boolean`: comparisons, `IN`, `BETWEEN`, `LIKE`, … and a `CASE` whose every value is one of them. | A sentence, then the list as a code block or table. |
 
+- **One fact at a time, each with its own example.** A feature with several behaviors gets a sentence and an example for each, in turn, never one sentence that joins them. Not "To override `DATABASE_URL`, set `direct_url` in `.reylo.yaml`. It reads other variables, with a fallback after `:-` as in a shell:" over one example, but "To override `DATABASE_URL`, set `direct_url` in `.reylo.yaml`:", its example; "You can interpolate other environment variables:", its example; "You can define fallbacks with `:-`, as in a shell:", its example.
 - **A link is part of a sentence that says something.** A parenthetical link after a fact is fine: "Prints what Reylo infers for each statement ([Inference](/inference))". A sentence whose only job is to point elsewhere is not (below).
 - **An enumeration leaves the sentence.** Three or more code tokens in a row become a list, a table or a code block.
 - **Imperative and direct.** "Hover over a query to see its types." Not "When you hover over a query, its types are shown."
@@ -58,6 +59,7 @@ Cut each of these on sight. None carries a fact.
 ## Examples
 
 - **Real output only.** Every type, error and terminal line on a page is captured from the binary, never typed by hand: `nub run capture` for types and errors, a real run for terminal output. A command or flag that doesn't exist is never shown.
+- **A command's section shows it run.** The input it reads, the command, and what it prints, captured from a real run: the normal case first, then each flag that changes the output, then a failure. A list of invocations with no output is not an example.
 - **Realistic and calm.** Pick the case a reader actually has: switching from `feature-a` to `feature-b`, not back to `main`. Name things so they can't be mistaken for syntax: `rename_bio` and `tidy_columns`, never `about` or `tidy`.
 - **Show the power where the point is power.** An example under "the most advanced diff engine" must be one a lesser engine gets wrong: a view over a retyped column, a constraint added without blocking writes, a SQLite rebuild that keeps the rows of the tables that reference it. A one-line `alter table` sells nothing.
 - **Start simple, then build.** The first example of a page or a landing is the plainest one that works. The sophisticated ones come after the reader has the shape.
@@ -85,7 +87,7 @@ Copy written by hand for a page goes in as written. Fix only a wrong fact or a p
 
 ## What ships when
 
-reylo.dev serves the `release` branch, which each release moves to its tag, so the live docs describe what npm serves. A docs change for a released feature goes live before the next release by being made on `release` itself: commit it in a worktree on `origin/release`, build the site there, push, then merge `release` into `main` at once. A commit on `release` that `main` doesn't have is dropped at the next release, which moves `release` to a commit of `main`. A change about anything unreleased stays on `main` until its release.
+reylo.dev serves the `release` branch, which each release moves to its tag, so the live docs describe what npm serves. A docs change for a released feature goes live before the next release by being made on `release` itself: commit it in a worktree on `origin/release`, build the site there, push, then merge `release` into `main` at once. A commit on `release` that `main` doesn't have is dropped at the next release, which moves `release` to a commit of `main`. A change about anything unreleased stays on `main` until its release. A feature that has shipped but not been announced is treated the same way: its docs, skill text and mentions wait, on a draft pull request, for the release that announces it. Some ship this way on purpose, such as the Rust support behind `SHOW_RUST`; check before documenting a feature no page mentions yet.
 
 ## Before a change lands
 

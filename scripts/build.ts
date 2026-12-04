@@ -23,8 +23,10 @@
 // (target/release/reylo), which an installed platform package would otherwise shadow. It is
 // private, so that it cannot be published by mistake.
 import { execFileSync } from "node:child_process";
+import { gzipSync } from "node:zlib";
 import { chmodSync, copyFileSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
-import { join, relative } from "node:path";
+import { dirname, join, relative } from "node:path";
+import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { transformSync } from "esbuild";
 import { PLATFORM_PACKAGES } from "../src/native.ts";
@@ -46,7 +48,7 @@ const PLATFORMS: Platform[] = JSON.parse(readFileSync(join(root, "npm", "platfor
 const table = Object.entries(PLATFORM_PACKAGES).map(([key, name]) => `${key} ${name}`).sort();
 const listed = PLATFORMS.map((p) => `${p.platform} @reylosql/engine-${p.platform}`).sort();
 if (table.join() !== listed.join()) throw new Error(`src/native.ts's PLATFORM_PACKAGES (${table.join(", ")}) and npm/platforms.json (${listed.join(", ")}) name different platforms`);
-const { values: args } = parseArgs({ options: { binary: { type: "string" }, binaries: { type: "string" } } });
+const { values: args } = parseArgs({ options: { binary: { type: "string" }, binaries: { type: "string" }, "migrate-wasm": { type: "string" } } });
 if (args.binary && args.binaries) throw new Error("--binary names this machine's engine and --binaries every platform's: pass one");
 
 const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
@@ -67,24 +69,52 @@ for (const file of readdirSync(reylo, { recursive: true, encoding: "utf8" }).fil
   const path = join(reylo, file);
   writeFileSync(path, transformSync(readFileSync(path, "utf8"), { loader: "js", legalComments: "inline" }).code);
 }
+// Reylo Migrate's deploy as WebAssembly, which `migrate(client)` runs (src/migrate-host.ts), written
+// into src/migrate-module.js gzipped and in base64, so that every runtime and bundler takes it as
+// the module it imports: `--migrate-wasm`, else the one beside the binaries (.github/scripts/
+// build-binary.sh builds it beside linux-x64's), else one built here, as CI builds it.
+const wasmPath = (() => {
+  if (args["migrate-wasm"]) return args["migrate-wasm"];
+  const beside = args.binaries ? join(args.binaries, "engine-linux-x64", "reylo_migrate_wasm.wasm") : args.binary ? join(dirname(args.binary), "reylo_migrate_wasm.wasm") : undefined;
+  if (beside && existsSync(beside)) return beside;
+  if (args.binaries) throw new Error(`${beside} is missing: --binaries needs the deploy's WebAssembly module beside linux-x64's engine, as .github/scripts/build-binary.sh writes it, or --migrate-wasm`);
+  const built = join(root, "target", "wasm32-unknown-unknown", "wasm", "reylo_migrate_wasm.wasm");
+  execFileSync("bash", [join(root, ".github", "scripts", "build-migrate-wasm.sh"), built], { cwd: root, stdio: "inherit" });
+  return built;
+})();
+const wasmBytes = readFileSync(wasmPath);
+if (wasmBytes.subarray(0, 4).toString("hex") !== "0061736d") throw new Error(`${wasmPath} is not a WebAssembly module`);
+const moduleFile = join(reylo, "src", "migrate-module.js");
+// The stub's value as esbuild wrote it, either way it may spell undefined.
+const placeholder = /DEPLOY_MODULE = (?:undefined|void 0)/;
+const moduleText = readFileSync(moduleFile, "utf8");
+if (!placeholder.test(moduleText)) throw new Error(`${moduleFile} has no DEPLOY_MODULE = undefined to fill: src/migrate-module.ts and this build disagree`);
+writeFileSync(moduleFile, moduleText.replace(placeholder, () => `DEPLOY_MODULE = ${JSON.stringify(gzipSync(wasmBytes, { level: 9 }).toString("base64"))}`));
+console.log(`dist/reylo/src/migrate-module.js: the deploy's module, ${wasmBytes.length} bytes, ${Math.round(statSync(moduleFile).size / 1024)} KB as gzipped base64`);
+
 copyFileSync(join(root, "README.md"), join(reylo, "README.md"));
 copyFileSync(join(root, "LICENSE"), join(reylo, "LICENSE"));
 
-const { private: _private, scripts: _scripts, devDependencies: _dev, bin, exports, typescript, ...rest } = pkg;
+const { private: _private, scripts: _scripts, devDependencies: _dev, bin, exports, imports, typescript, ...rest } = pkg;
 const built = {
   ...rest,
   // A bin path without its "./", as npm writes it: npm rewrites `./src/cli.js` to `src/cli.js` at
   // publish and warns that the script "was invalid and removed", which it was not (0.0.1's stage).
   bin: Object.fromEntries(Object.entries(bin as Record<string, string>).map(([name, path]) => [name, js(path).replace(/^\.\//, "")])),
   exports: Object.fromEntries(Object.entries(exports as Record<string, string>).map(([key, path]) => [key, { types: path.replace(/\.ts$/, ".d.ts"), default: js(path) }])),
+  // Each condition's module, built.
+  imports: Object.fromEntries(Object.entries(imports as Record<string, Record<string, string>>).map(([key, conditions]) => [key, Object.fromEntries(Object.entries(conditions).map(([condition, path]) => [condition, js(path)]))])),
+  // The modules that do something when they are imported, so that a bundler drops every other one an app's code does not use.
+  sideEffects: (pkg.sideEffects as string[]).map(js),
   typescript: { ...typescript, contentMapper: { ...typescript.contentMapper, exec: (typescript.contentMapper.exec as string[]).map(js) } },
   // Every platform's engine at reylo's own version: reylo refuses a binary of another.
   optionalDependencies: Object.fromEntries(PLATFORMS.map((p) => [`@reylosql/engine-${p.platform}`, pkg.version])),
 };
 writeFileSync(join(reylo, "package.json"), JSON.stringify(built, null, 2) + "\n");
 
-// Nothing TypeScript ships but declarations, and no engine ships inside reylo: neither a
-// WebAssembly component nor a native program.
+// Nothing TypeScript ships but declarations, and no engine ships inside reylo as a file: neither a
+// WebAssembly component nor a native program. The deploy's module rides in src/migrate-module.js
+// as text.
 // With "/" between the parts, as the package.json names them, on Windows too.
 const files = readdirSync(reylo, { recursive: true, encoding: "utf8" }).filter((f) => statSync(join(reylo, f)).isFile()).map((f) => f.replaceAll("\\", "/"));
 const source = files.filter((f) => /\.(c|m)?ts$/.test(f) && !/\.d\.(c|m)?ts$/.test(f));
@@ -92,7 +122,7 @@ if (source.length) throw new Error(`dist/reylo holds TypeScript sources: ${sourc
 const engines = files.filter((f) => f.endsWith(".wasm") || executableFormat(readFileSync(join(reylo, f)).subarray(0, 4096)));
 if (engines.length) throw new Error(`dist/reylo holds an engine: ${engines.join(", ")}`);
 // Every file the package.json names: the bin, each export with its declarations, and the content mapper.
-const named = [...Object.values(built.bin as Record<string, string>), ...Object.values(built.exports as Record<string, { types: string; default: string }>).flatMap((e) => [e.types, e.default]), ...(built.typescript.contentMapper.exec as string[]).slice(1)];
+const named = [...Object.values(built.bin as Record<string, string>), ...Object.values(built.exports as Record<string, { types: string; default: string }>).flatMap((e) => [e.types, e.default]), ...Object.values(built.imports as Record<string, Record<string, string>>).flatMap((c) => Object.values(c)), ...(built.typescript.contentMapper.exec as string[]).slice(1)];
 const unnamed = named.map((f) => f.replace(/^\.\//, "")).filter((f) => !files.includes(f));
 if (unnamed.length) throw new Error(`dist/reylo/package.json names files the build did not write: ${unnamed.join(", ")}`);
 // A tsconfig entry that names only the package takes the content mapper's extensions from here.
@@ -100,6 +130,11 @@ if (!(built.typescript.contentMapper.extensions as string[] | undefined)?.length
 // The adapters load the build-time half with `require` (src/tooling-loader.ts), which refuses a
 // module graph with a top-level await in it: it is loaded here as they load it.
 execFileSync(process.execPath, ["-e", "require(process.argv[1])", join(reylo, "src", "tooling.js")], { stdio: "inherit" });
+// The deploy's module as `migrate(client)` reads it, through package.json's `#deploy-module`:
+// inflated from what was written above and compiled, with every call the host makes.
+const hostModule = pathToFileURL(join(reylo, "src", "migrate-host.js")).href;
+const calls = ["reylo_abi", "reylo_alloc", "reylo_free", "reylo_start", "reylo_poll", "reylo_request", "reylo_answer", "reylo_result", "reylo_end", "reylo_panic", "reylo_config"];
+execFileSync(process.execPath, ["--input-type=module", "-e", `const names = WebAssembly.Module.exports(await (await import(${JSON.stringify(hostModule)})).deployModule()).map((e) => e.name); const missing = ${JSON.stringify(calls)}.filter((c) => !names.includes(c)); if (missing.length) throw new Error("the deploy's module has no " + missing.join(", "));`], { stdio: "inherit" });
 console.log(`dist/reylo: ${files.length} files, package ${built.name}@${built.version}`);
 
 // `reylo play`'s page (src/play.ts), built from the docs site's playground with the site's own
@@ -162,11 +197,13 @@ for (const [p, from] of binaries) {
     ...(p.libc ? { libc: [p.libc] } : {}),
     // Yarn's Plug'n'Play would otherwise keep the binary inside a zip archive, where nothing can start it.
     preferUnplugged: true,
-    files: ["bin"],
+    // The parser's notices: the binary carries code under the licenses NOTICE.md names, Apache-2.0's among them.
+    files: ["bin", "NOTICE.md", "LICENSE-APACHE"],
   };
   writeFileSync(join(to, "package.json"), JSON.stringify(engine, null, 2) + "\n");
   writeFileSync(join(to, "README.md"), readFileSync(join(root, "npm", "engine", "README.md"), "utf8").replaceAll("{platform}", p.platform).replaceAll("{name}", p.name));
   copyFileSync(join(root, "LICENSE"), join(to, "LICENSE"));
+  for (const notice of ["NOTICE.md", "LICENSE-APACHE"]) copyFileSync(join(root, "engine", "syntax", notice), join(to, notice));
   console.log(`dist/engine-${p.platform}: package ${name}@${pkg.version}, bin/${relative(join(to, "bin"), file)} ${statSync(file).size} bytes`);
 }
 

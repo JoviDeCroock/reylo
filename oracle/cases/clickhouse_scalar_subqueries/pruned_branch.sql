@@ -1,0 +1,1 @@
+SELECT CASE WHEN length([1, 2]) > length({p:Array(Int32)}) THEN CASE WHEN a.name LIKE '%a%' THEN toDecimal64('1.5', 4) ELSE toDecimal64('0', 4) END WHEN a.name <= a.name THEN (SELECT toDecimal64('1.5', 4) FROM named LIMIT 1) END AS d FROM named AS a

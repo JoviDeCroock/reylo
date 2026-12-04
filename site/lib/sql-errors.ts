@@ -1,20 +1,20 @@
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
-import { diagnosticDirective, type Diagnostic } from 'docs-kit/diagnostics';
-import { toAgentMarkdown } from 'docs-kit/remark-sections';
+import { diagnosticDirective, type Diagnostic } from 'darjeeling/diagnostics';
+import { toAgentMarkdown } from 'darjeeling/remark-sections';
 import { hashOf } from './remark-mapper.ts';
 
 // The page's error examples: a `sql` block marked `errors` (```sql tab="get_user.sql" dialect="all"
 // errors```) is a statement that fails, shown with the errors Reylo's content mapper gives it, the
 // database's own or Reylo's, each a squiggle under its range and its message in a card pinned under
-// the line (docs-kit's mdx/diagnostics.ts draws them). `nub run capture` (scripts/capture-types.ts)
+// the line (Darjeeling's diagnostics draw them). `nub run capture` (scripts/capture-types.ts)
 // sends each such block to the mapper itself, against the page's schema in each of its dialects, and
 // writes what comes back to lib/sql-errors.json; `renderErrors` below writes them into the block as
-// docs-kit's `// @diagnostic:` lines. An error example is no statement a `ts twoslash` block can
+// Darjeeling's `// @diagnostic:` lines. An error example is no statement a `ts twoslash` block can
 // import, and the capture refuses one that has no error.
 
 /** lib/sql-errors.json: dialect, then file name, then the hash of the block's text, then its errors as the editor places them. */
-export type Errors = Partial<Record<'postgres' | 'mysql' | 'sqlite', Record<string, Record<string, Diagnostic[]>>>>;
+export type Errors = Partial<Record<'postgres' | 'mysql' | 'sqlite' | 'clickhouse' | 'sqlserver', Record<string, Record<string, Diagnostic[]>>>>;
 
 /** A `sql` block whose meta says `errors`: an example of a statement that fails. */
 export const isErrorExample = (node: { lang?: string | null; meta?: string | null }) => (node.lang ?? 'sql') === 'sql' && /(?:^|\s)errors(?:\s|$)/.test(node.meta ?? '');
@@ -25,14 +25,14 @@ export function readErrors(site = process.cwd()): Errors {
   return existsSync(file) ? (JSON.parse(readFileSync(file, 'utf8')) as Errors) : {};
 }
 
-/** The block's text with its errors written above it as docs-kit's directives. */
+/** The block's text with its errors written above it as Darjeeling's directives. */
 export const withErrors = (text: string, errors: Diagnostic[]) => [...errors.map(diagnosticDirective), text].join('\n');
 
 /** The few pieces of lib/remark-mapper.ts's tree this file reads and writes. */
 type Node = { type: string; name?: string | null; lang?: string | null; meta?: string | null; value?: string; attributes?: { type: string; name?: string; value?: unknown }[]; data?: Record<string, unknown>; children?: Node[] };
 type Example = { node: Node & { value: string }; parent: Node; name: string | undefined; dialect: keyof Errors; hash: string; line: number };
 
-const DIALECT_NAME = { postgres: 'Postgres', mysql: 'MySQL', sqlite: 'SQLite' } as const;
+const DIALECT_NAME = { postgres: 'Postgres', mysql: 'MySQL', sqlite: 'SQLite', clickhouse: 'ClickHouse', sqlserver: 'SQL Server' } as const;
 
 const jsx = (name: string, attributes: [string, string | null][], children: Node[]): Node => ({
   type: 'mdxJsxFlowElement',
@@ -82,7 +82,7 @@ export function renderErrors(tree: Node, blocks: Example[], page: string) {
     const group = parent.name === 'CodeBlockTab' ? parentOf(tree, parent) : undefined;
     if (group?.name === 'CodeBlockTabs' && !group.children!.some((child) => child.name === 'DialectSwitch')) {
       const offered = found.map(({ block }) => DIALECT_NAME[block.dialect]);
-      group.children!.push(jsx('DialectSwitch', [['aside', null], ...(offered.length < 3 ? [['dialects', offered.join(',')] as [string, string]] : [])], []));
+      group.children!.push(jsx('DialectSwitch', [['aside', null], ...(offered.length < Object.keys(DIALECT_NAME).length ? [['dialects', offered.join(',')] as [string, string]] : [])], []));
     }
   }
 }
@@ -99,7 +99,7 @@ const metaOf = (meta: string, name: string) => new RegExp(`(?:^|\\s)${name}="([^
 function exampleMarkdown(fence: string, meta: string, text: string, captured: Errors): string {
   const name = metaOf(meta, 'tab') ?? metaOf(meta, 'file') ?? metaOf(meta, 'title');
   const dialect = metaOf(meta, 'dialect') ?? 'postgres';
-  const dialects = (dialect === 'all' ? Object.keys(DIALECT_NAME) : [dialect]) as (keyof Errors)[];
+  const dialects = (dialect === 'all' ? Object.keys(DIALECT_NAME) : dialect.split(',').map((d) => d.trim())) as (keyof Errors)[];
   const hash = hashOf(text);
   const lines: { dialects: string[]; text: string }[] = [];
   for (const d of dialects) {
@@ -122,7 +122,7 @@ export function expandErrors(source: string, captured: Errors = readErrors()): s
 type Element = { properties?: Record<string, unknown>; children?: Element[] };
 
 /**
- * After docs-kit's rehypeSections has put each heading's section Markdown on it (`data-section`),
+ * After Darjeeling's rehypeSections has put each heading's section Markdown on it (`data-section`),
  * each error example there is followed by its errors, as the page's Markdown has them.
  */
 export function rehypeErrorSections() {

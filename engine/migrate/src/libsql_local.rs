@@ -7,7 +7,7 @@
 //! Cloud's server loads (math, stats, text, crypto, fuzzy, uuid, regexp), as it runs them.
 //! `csrc/reylo_libsql.c` compiles it with its API private, beside the binary's other SQLites.
 
-use crate::db::Row;
+use crate::db::{Row, Table};
 use crate::Error;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 
@@ -65,7 +65,7 @@ pub fn version() -> String {
 }
 
 fn c_string(text: &str) -> Result<CString, Error> {
-    CString::new(text).map_err(|_| Error("SQL holding a NUL character can't run".into()))
+    CString::new(text).map_err(|_| Error::new("SQL can't contain a NUL character".into()))
 }
 
 impl Local {
@@ -89,10 +89,10 @@ impl Local {
 
     fn error(&self) -> Error {
         if self.db.is_null() {
-            return Error("libSQL's engine is out of memory".into());
+            return Error::new("libSQL's engine is out of memory".into());
         }
         // SAFETY: an open handle's message is NUL-terminated and valid until the next call on it.
-        Error(unsafe { CStr::from_ptr(reylo_libsql_errmsg(self.db)) }.to_string_lossy().into_owned())
+        Error::new(unsafe { CStr::from_ptr(reylo_libsql_errmsg(self.db)) }.to_string_lossy().into_owned())
     }
 
     /// Runs `sql`, one statement or several, in order, stopping at the first that fails.
@@ -109,7 +109,7 @@ impl Local {
     pub fn exec_with(&mut self, sql: &str, params: &[&str]) -> Result<(), Error> {
         let statement = self.prepare(sql)?;
         for (i, param) in params.iter().enumerate() {
-            let len = c_int::try_from(param.len()).map_err(|_| Error("a parameter too long to bind".into()))?;
+            let len = c_int::try_from(param.len()).map_err(|_| Error::new("a parameter is too long to bind".into()))?;
             // SAFETY: a live statement; the engine copies the text (SQLITE_TRANSIENT) before returning.
             if unsafe { reylo_libsql_bind_text(statement.0, i as c_int + 1, param.as_ptr().cast(), len) } != SQLITE_OK {
                 return Err(self.error());
@@ -128,6 +128,13 @@ impl Local {
     /// The rows of one statement, every value as text, as rusqlite's are read: an integer and a
     /// real as Rust writes them, a blob's bytes read as UTF-8.
     pub fn rows(&mut self, sql: &str) -> Result<Vec<Row>, Error> {
+        let table = self.query(sql, usize::MAX)?;
+        Ok(table.rows.into_iter().map(|values| Row::new(table.columns.clone(), values)).collect())
+    }
+
+    /// What one statement returned, read as [`Local::rows`] reads it: its columns, kept where it
+    /// returned no row, its first `keep` rows and their count.
+    pub fn query(&mut self, sql: &str, keep: usize) -> Result<Table, Error> {
         let statement = self.prepare(sql)?;
         let s = statement.0;
         // SAFETY: a live statement, whose column names are NUL-terminated and valid until it is
@@ -136,11 +143,15 @@ impl Local {
             let count = reylo_libsql_column_count(s);
             let columns: Vec<String> = (0..count).map(|i| CStr::from_ptr(reylo_libsql_column_name(s, i)).to_string_lossy().into_owned()).collect();
             let mut out = Vec::new();
+            let mut total = 0;
             loop {
                 match reylo_libsql_step(s) {
-                    SQLITE_ROW => {}
-                    SQLITE_DONE => return Ok(out),
+                    SQLITE_ROW => total += 1,
+                    SQLITE_DONE => return Ok(Table { columns, rows: out, total }),
                     _ => return Err(self.error()),
+                }
+                if out.len() >= keep {
+                    continue;
                 }
                 let values = (0..count)
                     .map(|i| match reylo_libsql_column_type(s, i) {
@@ -156,7 +167,7 @@ impl Local {
                         }
                     })
                     .collect();
-                out.push(Row::new(columns.clone(), values));
+                out.push(values);
             }
         }
     }
@@ -165,7 +176,7 @@ impl Local {
     pub fn backup_to(&self, to: &mut Local) -> Result<(), Error> {
         // SAFETY: two open handles, neither used elsewhere during the copy.
         if unsafe { reylo_libsql_backup(to.db, self.db) } != SQLITE_OK {
-            return Err(Error(format!("the libSQL backup failed: {}", to.error())));
+            return Err(Error::new(format!("the libSQL backup failed: {}", to.error())));
         }
         Ok(())
     }
@@ -178,7 +189,7 @@ impl Local {
             return Err(self.error());
         }
         if stmt.is_null() {
-            return Err(Error("no SQL statement to run".into()));
+            return Err(Error::new("no SQL statement to run".into()));
         }
         Ok(Statement(stmt))
     }
@@ -237,7 +248,7 @@ mod tests {
         let mut copy = Local::memory().unwrap();
         db.backup_to(&mut copy).unwrap();
         assert_eq!(copy.rows("select count(*) as n from docs").unwrap()[0].text("n"), "1");
-        assert_eq!(db.exec("select * from nope").unwrap_err().0, "no such table: nope");
+        assert_eq!(db.exec("select * from nope").unwrap_err().message, "no such table: nope");
         // The extensions Turso Cloud loads, as it answers them.
         let r = &db.rows("select floor(1.5) as f, percentile(1, 50) as p, median(1) as m, length(uuid4()) as u, hex(sha256('a')) as h, fuzzy_leven('a', 'b') as l, text_length('a') as t, regexp_like('a', 'a') as r").unwrap()[0];
         assert_eq!([r.text("f"), r.text("p"), r.text("m"), r.text("u"), r.text("l"), r.text("t"), r.text("r")], ["1", "1", "1", "36", "1", "1", "1"]);

@@ -13,6 +13,13 @@ reset check_function_bodies;
 create unique index concurrently profiles_handle_key on profiles (handle);
 -- file 3 of 8
 set check_function_bodies = off;
+do $$
+begin
+  if exists (select 1 from profiles where not (char_length(name) between 1 and 100)) then
+    raise exception 'existing rows in profiles violate check constraint "profiles_name_check"'
+      using errcode = 'check_violation', schema = 'public', table = 'profiles', constraint = 'profiles_name_check';
+  end if;
+end $$;
 alter table profiles add constraint profiles_handle_key unique using index profiles_handle_key;
 alter table profiles add constraint profiles_name_check check (char_length(name) between 1 and 100) not valid;
 reset check_function_bodies;

@@ -1,4 +1,4 @@
-import { useTheme } from 'fumadocs-ui/provider/base';
+import { useTheme } from 'darjeeling/components';
 import { useCallback, useMemo } from 'react';
 import { githubUrl } from '@/lib/layout.shared';
 import { REYLO_API } from '@/lib/live/api-docs';
@@ -18,7 +18,7 @@ const about = {
 // The one line a reader arriving from a link reads first, centred in the bar.
 const pitch = (
   <>
-    A type inference engine for Postgres, SQLite, and MySQL. <a href={githubUrl}>Go to repo 👉</a>
+    A type inference engine for Postgres, SQLite, MySQL, and ClickHouse. <a href={githubUrl}>Go to repo 👉</a>
   </>
 );
 

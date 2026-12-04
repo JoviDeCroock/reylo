@@ -5,16 +5,18 @@ description: How to use Reylo with Postgres or MySQL in a Cloudflare Worker thro
 
 <p className="dk-subheader">Reylo on Postgres and MySQL through Hyperdrive</p>
 
-Reylo runs in a Worker on Postgres and MySQL through Hyperdrive, Cloudflare's connection pool. Everything on the [Postgres](/postgres) and [MySQL](/mysql) pages holds through it. Set up the Vite plugin as on [Cloudflare D1](/d1#setup).
+Reylo runs in a Worker on Postgres and MySQL through Hyperdrive, Cloudflare's connection pool. Everything on the [Postgres](/docs/postgres) and [MySQL](/docs/mysql) pages holds through it. Set up the Vite plugin as on [Cloudflare D1](/docs/d1#setup).
 
 | | |
 | --- | --- |
 | Postgres | `pg`, postgres.js or Drizzle Postgres, with the binding's connection string, and Drizzle over `pg` |
 | MySQL | `mysql2` or `mariadb`, with the binding's `host`, `port`, `user`, `password` and `database` |
-| The type check reads | Your development database, through [`direct_url`](/configuration#direct_url), never Hyperdrive |
+| The type check reads | Your development database, through [`direct_url`](/docs/configuration#direct_url), never Hyperdrive |
 | Node's APIs | `pg`, postgres.js, Drizzle Postgres, `mysql2` and `mariadb` need a compatibility date from 2026-08-04 on, or the `nodejs_compat` flag |
 
 ## Postgres
+
+Connect with the binding's connection string and close the client with `ctx.waitUntil()`:
 
 ```ts tab="pg"
 import { Client } from "pg";
@@ -47,4 +49,41 @@ export default {
 
 ## MySQL
 
-Hyperdrive refuses prepared statements. So Reylo runs [`mysql2`](/mysql#mysql2) there through `query()`, with each value written into the statement. Reylo runs `mariadb` without prepared statements wherever it runs ([`mariadb`](/mysql#mariadb)).
+Hyperdrive refuses prepared statements. So Reylo runs [`mysql2`](/docs/mysql#mysql2) and [`mariadb`](/docs/mysql#mariadb) there through `query()`, with values written into the statement:
+
+```ts tab="mysql2"
+import mysql from "mysql2/promise";
+import getUser from "./get_user.sql";
+
+export default {
+  async fetch(request: Request, env: { HYPERDRIVE: Hyperdrive }, ctx: ExecutionContext) {
+    const { host, port, user, password, database } = env.HYPERDRIVE;
+    const conn = await mysql.createConnection({
+      host,
+      port,
+      user,
+      password,
+      database,
+      disableEval: true, // required in Workers
+    });
+    const row = await getUser.run(conn, { id: 1 });
+    ctx.waitUntil(conn.end());
+    return Response.json(row);
+  },
+};
+```
+
+```ts tab="mariadb"
+import mariadb from "mariadb";
+import getUser from "./get_user.sql";
+
+export default {
+  async fetch(request: Request, env: { HYPERDRIVE: Hyperdrive }, ctx: ExecutionContext) {
+    const { host, port, user, password, database } = env.HYPERDRIVE;
+    const conn = await mariadb.createConnection({ host, port, user, password, database });
+    const row = await getUser.run(conn, { id: 1 });
+    ctx.waitUntil(conn.end());
+    return Response.json(row);
+  },
+};
+```

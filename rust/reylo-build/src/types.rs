@@ -31,6 +31,10 @@ pub enum Leaf {
     Exact,
     /// One of a list of values: decoded as text and read as the enum's variant, bound as its value.
     Label,
+    /// Decoded and bound through a wrapper of reylo's (`reylo::__private::PgVector`) of a `Vec<f32>`:
+    /// the field's type is made from it with `From` and gives it back with `.to_vec()`, which every
+    /// release of the `pgvector` crate has, and a `Vec<f32>` too.
+    Via(TokenStream2),
 }
 
 /// An enum the module holds, as a column's or a parameter's value: its name in the module (a
@@ -70,6 +74,7 @@ impl Shape {
         match self {
             Shape::Leaf { ty, leaf: Leaf::Exact, .. } => quote!(::reylo::Exact<#ty>),
             Shape::Leaf { leaf: Leaf::Label, .. } => quote!(::std::string::String),
+            Shape::Leaf { leaf: Leaf::Via(wrapper), .. } => wrapper.clone(),
             Shape::Leaf { ty, .. } => ty.clone(),
             Shape::Option(s) => {
                 let t = s.decode_ty();
@@ -90,6 +95,14 @@ impl Shape {
         }
     }
 
+    /// Whether the value is bound through a wrapper of reylo's, whatever type the crate writes for it.
+    pub fn bound_via(&self) -> bool {
+        match self {
+            Shape::Leaf { leaf, .. } => matches!(leaf, Leaf::Via(_)),
+            Shape::Option(s) | Shape::Vec(s) => s.bound_via(),
+        }
+    }
+
     /// Whether a value of the decode type is already the field's value.
     pub fn decoded_as_is(&self) -> bool {
         match self {
@@ -106,6 +119,7 @@ impl Shape {
         }
         match self {
             Shape::Leaf { leaf: Leaf::Exact, .. } => quote!(#v.0),
+            Shape::Leaf { leaf: Leaf::Via(_), .. } => quote!(::core::convert::From::from(#v.0)),
             Shape::Leaf { ty, leaf: Leaf::Label, .. } => quote!(::reylo::__private::from_label::<#ty>(&#v, #column)?),
             Shape::Leaf { .. } => v,
             Shape::Option(s) => {
@@ -124,6 +138,7 @@ impl Shape {
     pub fn encode(&self, v: TokenStream2) -> TokenStream2 {
         self.encode_leaves(v, &|leaf, ty, v| match leaf {
             Leaf::Label => quote!(<#ty as ::reylo::Enum>::label(*#v)),
+            Leaf::Via(wrapper) => quote!(#wrapper((#v).to_vec())),
             _ => quote!(::core::clone::Clone::clone(#v)),
         })
     }
@@ -295,11 +310,14 @@ impl Types {
 
     /// A parameter's Rust type, `Option` where it may be null; text is borrowed, a `&'a str`.
     pub fn param(&mut self, t: &Type, nullable: bool, label: &str) -> syn::Result<(Shape, bool)> {
+        // Whether the row derives `Serialize` turns on its columns alone.
+        let serialize = self.serialize;
         let (shape, borrowed) = if self.is_string(t) {
             (Shape::Leaf { ty: quote!(&'a str), leaf: Leaf::Plain, enumeration: None }, true)
         } else {
             (self.value(t, label, Use::Param)?, false)
         };
+        self.serialize = serialize;
         Ok((if nullable { Shape::Option(Box::new(shape)) } else { shape }, borrowed))
     }
 
@@ -318,8 +336,18 @@ impl Types {
         if let Kind::Array(a) = &t.kind {
             if self.plain_array(t) {
                 let element = self.value(&a.element.ty, label, at)?;
-                return Ok(Shape::Vec(Box::new(if a.element.nullable { Shape::Option(Box::new(element)) } else { element })));
+                // A parameter's elements are never NULL, as TypeScript's are not: a NULL element
+                // in `<> all(…)` or `not in (…)` matches no row.
+                let nullable = a.element.nullable && at == Use::Column;
+                return Ok(Shape::Vec(Box::new(if nullable { Shape::Option(Box::new(element)) } else { element })));
             }
+        }
+        // pgvector's `vector`, in whatever schema the extension was created in, read and bound
+        // through reylo's own codec.
+        if self.dialect == Dialect::Postgres && matches!(t.kind, Kind::Array(_)) && t.label.as_deref().map(bare) == Some("vector") {
+            // Its serde support is a feature of the crate's own `pgvector`, which the row can't see.
+            self.serialize = false;
+            return Ok(Shape::Leaf { ty: self.pgvector(label)?, leaf: Leaf::Via(quote!(::reylo::__private::PgVector)), enumeration: None });
         }
         if let Kind::Enum(e) = &t.kind {
             if self.is_postgres_enum(t) {
@@ -329,7 +357,8 @@ impl Types {
             // A list of text values a CHECK, a MySQL ENUM or the statement names (`case … then 'a'
             // else 'b' end`): an enum read from its text. A single value, as a literal column, is text.
             if self.is_text_list(&e.ty) && e.values.len() >= 2 {
-                let reference = self.list_enum(&e.values, label);
+                let values: Vec<String> = e.texts().map(String::from).collect();
+                let reference = self.list_enum(&values, label);
                 return Ok(Shape::Leaf { ty: { let i = &reference.ident; quote!(#i) }, leaf: Leaf::Label, enumeration: Some(reference) });
             }
         }
@@ -356,13 +385,31 @@ impl Types {
     fn plain_array(&self, t: &Type) -> bool {
         match t.label.as_deref() {
             None => true,
-            Some(name) => self.dialect == Dialect::Postgres && bare(name).starts_with('_'),
+            // `_int4`, and `public."_ResourceKind"` for a type whose name is quoted.
+            Some(name) => self.dialect == Dialect::Postgres && unquoted(qualified(name).1).starts_with('_'),
         }
     }
 
     /// A Postgres type's Rust type, and whether it is decoded through `reylo::Exact`.
     fn postgres(&mut self, t: &Type, label: &str) -> syn::Result<(TokenStream2, bool)> {
         let name = t.label.as_deref().map(bare).unwrap_or_default();
+        // A geometric type of `pg_catalog`, which the format labels bare, as sqlx's type for it: its
+        // binary form is float8 values, read exactly. A type of the same name in another schema is
+        // labelled with its schema, and is not one of these.
+        let geometric = match t.label.as_deref() {
+            Some("point") => Some(quote!(PgPoint)),
+            Some("line") => Some(quote!(PgLine)),
+            Some("lseg") => Some(quote!(PgLSeg)),
+            Some("box") => Some(quote!(PgBox)),
+            Some("path") => Some(quote!(PgPath)),
+            Some("polygon") => Some(quote!(PgPolygon)),
+            Some("circle") => Some(quote!(PgCircle)),
+            _ => None,
+        };
+        if let Some(ty) = geometric {
+            self.serialize = false;
+            return Ok((quote!(::reylo::sqlx::postgres::types::#ty), false));
+        }
         Ok(match &t.kind {
             Kind::Boolean(_) => (quote!(bool), false),
             Kind::Integer(i) => match (i.bits, i.unsigned) {
@@ -399,6 +446,13 @@ impl Types {
                 self.serialize = false;
                 (quote!(::reylo::sqlx::postgres::types::PgMoney), false)
             }
+            // A function that returns nothing, as `pg_sleep`.
+            Kind::Opaque if t.label.as_deref() == Some("void") => (quote!(()), false),
+            // hstore, in whatever schema the extension was created in: text keys, each value text or NULL.
+            Kind::Map(_) if name == "hstore" => {
+                self.serialize = false;
+                (quote!(::reylo::sqlx::postgres::types::PgHstore), false)
+            }
             Kind::Unknown => return Err(self.any_value(label)),
             _ => return Err(self.unsupported(label, t, "cast it to text in the statement, as `x::text`")),
         })
@@ -424,9 +478,14 @@ impl Types {
                     Affinity::Real => (quote!(f64), false),
                     Affinity::Text => (quote!(::std::string::String), false),
                     Affinity::Blob => (quote!(::std::vec::Vec<u8>), false),
-                    Affinity::Numeric => return Err(syn::Error::new(self.span, format!("{label} is declared {declared}, which holds an integer, a real or text: cast it in the statement, as `cast({label} as real)`"))),
+                    // A date or a time is stored as its text, which a cast to real would turn into a number.
+                    Affinity::Numeric => {
+                        let to = if is_date(declared) { "text" } else { "real" };
+                        return Err(syn::Error::new(self.span, format!("{label} is declared {declared}, which holds an integer, a real or text: cast it in the statement, as `cast({label} as {to})`")));
+                    }
                 },
-                None => return Err(self.any_value(label)),
+                // A number SQLite computes from what may be either (`ceil(price)` of a NUMERIC).
+                None => return Err(syn::Error::new(self.span, format!("{label} is an integer or a real, by the value: cast it in the statement to the one it holds, as `cast({label} as integer)` or `cast({label} as real)`"))),
             },
             Kind::Unknown => return Err(self.any_value(label)),
             _ => return Err(self.unsupported(label, t, "")),
@@ -506,25 +565,27 @@ impl Types {
             return Ok(reference.clone());
         }
         let Kind::Enum(e) = &t.kind else { unreachable!("is_postgres_enum checked the kind") };
-        if e.values.is_empty() {
+        let values: Vec<String> = e.texts().map(String::from).collect();
+        if values.is_empty() {
             return Err(syn::Error::new(self.span, format!("the enum {name} has no values")));
         }
-        let (schema, short) = name.rsplit_once('.').unwrap_or(("", &name));
-        let base = names::type_name(short);
-        let ident = self.name(base.clone(), format!("{}{base}", names::type_name(schema)));
-        let schema_module = self.shared.then(|| module_name(schema)).flatten();
+        let (schema, short) = qualified(&name);
+        let (schema, short) = (unquoted(schema), unquoted(short));
+        let base = names::type_name(&short);
+        let ident = self.name(base.clone(), format!("{}{base}", names::type_name(&schema)));
+        let schema_module = self.shared.then(|| module_name(&schema)).flatten();
         match schema_module {
             Some(module) => {
                 let shared_name = format_ident!("{}", base);
                 let module_ident = syn::parse_str::<Ident>(&module).map_err(|e| syn::Error::new(self.span, e.to_string()))?;
                 self.items.push(quote!(pub use __reylo_shared_root::#module_ident::#shared_name as #ident;));
                 if !self.shared_enums.iter().any(|s| s.qualified == name) {
-                    self.shared_enums.push(SharedEnum { qualified: name.clone(), schema: module, name: base, tokens: postgres_enum_tokens(&shared_name, &name, &e.values) });
+                    self.shared_enums.push(SharedEnum { qualified: name.clone(), schema: module, name: base, tokens: postgres_enum_tokens(&shared_name, &name, &values) });
                 }
             }
-            None => self.items.push(postgres_enum_tokens(&ident, &name, &e.values)),
+            None => self.items.push(postgres_enum_tokens(&ident, &name, &values)),
         }
-        let reference = EnumRef { ident, labels: e.values.clone() };
+        let reference = EnumRef { ident, labels: values };
         self.enums.insert(format!("type:{name}"), reference.clone());
         Ok(reference)
     }
@@ -571,6 +632,14 @@ impl Types {
         let mut members = Vec::new();
         let mut null = false;
         schema_members(schema, &mut members, &mut null);
+        // A SQLite INTEGER that may be a REAL, which the engine writes as an int64 or a double: the
+        // i64 its declared type names, as outside a document, where a REAL is an error when the row
+        // is read.
+        if let [SchemaMember::Kind("integer", i), SchemaMember::Kind("number", n)] = members.as_slice() {
+            if i.get("format").and_then(|f| f.as_str()) == Some("int64") && n.get("format").and_then(|f| f.as_str()) == Some("double") {
+                return Ok(Some((quote!(i64), null)));
+            }
+        }
         let [member] = members.as_slice() else { return Ok(None) };
         let ty = match member {
             SchemaMember::Any => None,
@@ -664,7 +733,17 @@ impl Types {
     /// reads the JSON: a number as the integer or float it is, and a date, a time, a uuid or bytes
     /// as the text the database writes for it.
     fn json_value(&mut self, t: &Type, nullable: bool, label: &str) -> syn::Result<TokenStream2> {
+        // A value the database writes as its text inside a document, where its kind would say
+        // otherwise: on Postgres a geometric type, a bit string, a network address, an oid, a vector
+        // and each type with no cast to JSON (engine/core, `postgres_text_in_json`); on MySQL a BIT,
+        // whose bytes it writes as their base64, as any bytes.
+        let text = match self.dialect {
+            Dialect::Postgres => reylo_engine_core::schema::postgres_text_in_json(t),
+            Dialect::Mysql => matches!(t.kind, Kind::Array(_)) && t.label.as_deref().map(bare) == Some("bit"),
+            Dialect::Sqlite => false,
+        };
         let ty = match &t.kind {
+            _ if text => quote!(::std::string::String),
             Kind::Boolean(_) => quote!(bool),
             Kind::Integer(i) => match (i.bits, i.unsigned) {
                 (b, false) if b <= 8 => quote!(i8),
@@ -678,6 +757,10 @@ impl Types {
                 _ => quote!(::reylo::serde_json::Number),
             },
             Kind::Float(_) => quote!(f64),
+            // A SQLite INTEGER that may be a REAL, which SQLite keeps outside a STRICT table: the
+            // i64 its declared type names, as outside a document, where a REAL is an error when
+            // the row is read.
+            Kind::Union(_) if self.dialect == Dialect::Sqlite && t.label.as_deref().is_some_and(|n| !is_bool(n) && affinity(n) == Affinity::Integer) => quote!(i64),
             // serde_json reads a number with a fraction as an f64, which rounds a decimal.
             Kind::Decimal(_) => return Err(syn::Error::new(self.span, format!("{label} holds a decimal inside JSON, which no Rust number reads exactly: cast it to text inside the JSON, as `x::text`"))),
             Kind::Text(_) | Kind::Uuid(_) | Kind::Bytes(_) | Kind::Date(_) | Kind::Time(_) | Kind::DateTime(_) | Kind::Instant(_) | Kind::ZonedDateTime(_) | Kind::Duration(_) => quote!(::std::string::String),
@@ -720,6 +803,14 @@ impl Types {
             Some(Decimals::RustDecimal) => Ok(quote!(::reylo::sqlx::types::Decimal)),
             Some(Decimals::BigDecimal) => Ok(quote!(::reylo::sqlx::types::BigDecimal)),
             None => Err(syn::Error::new(self.span, format!("{label} is a decimal: enable reylo's rust_decimal or bigdecimal feature"))),
+        }
+    }
+
+    fn pgvector(&self, label: &str) -> syn::Result<TokenStream2> {
+        if self.options.pgvector {
+            Ok(quote!(::pgvector::Vector))
+        } else {
+            Err(syn::Error::new(self.span, format!("{label} is a pgvector vector: enable reylo's pgvector feature, and depend on the pgvector crate")))
         }
     }
 
@@ -911,8 +1002,10 @@ pub fn postgres_enum_tokens(ident: &Ident, name: &str, values: &[String]) -> Tok
 /// sqlx's impls for the enum `ident` of the Postgres enum type `name`: decoded from its value's
 /// text, encoded as it, and the type found by its name at run time.
 pub fn postgres_impls(ident: &Ident, name: &str) -> TokenStream2 {
-    let (schema, short) = name.rsplit_once('.').unwrap_or(("", name));
-    let array = if schema.is_empty() { format!("_{short}") } else { format!("{schema}._{short}") };
+    let (_, written) = qualified(name);
+    // sqlx reports a type by its bare name, which keeps the quotes Postgres writes around one that
+    // needs them (`"ResourceKind"`), and a type it looked up by name as it was asked for.
+    let short = unquoted(written);
     let message = format!("is no value of {name}");
     quote!(
         impl ::reylo::sqlx::Type<::reylo::sqlx::Postgres> for #ident {
@@ -921,12 +1014,19 @@ pub fn postgres_impls(ident: &Ident, name: &str) -> TokenStream2 {
             }
             fn compatible(ty: &::reylo::sqlx::postgres::PgTypeInfo) -> bool {
                 let found = ::reylo::sqlx::TypeInfo::name(ty);
-                found == #short || found == #name
+                found == #short || found == #written || found == #name
             }
         }
         impl ::reylo::sqlx::postgres::PgHasArrayType for #ident {
+            // The array type of the enum, whatever Postgres named it, and one whose element is the enum.
             fn array_type_info() -> ::reylo::sqlx::postgres::PgTypeInfo {
-                ::reylo::sqlx::postgres::PgTypeInfo::with_name(#array)
+                ::reylo::sqlx::postgres::PgTypeInfo::array_of(#name)
+            }
+            fn array_compatible(ty: &::reylo::sqlx::postgres::PgTypeInfo) -> bool {
+                match ty.kind() {
+                    ::reylo::sqlx::postgres::PgTypeKind::Array(element) => <Self as ::reylo::sqlx::Type<::reylo::sqlx::Postgres>>::compatible(element),
+                    _ => false,
+                }
             }
         }
         impl<'r> ::reylo::sqlx::Decode<'r, ::reylo::sqlx::Postgres> for #ident {
@@ -967,6 +1067,33 @@ pub fn text_impls(ident: &Ident, db: &TokenStream2) -> TokenStream2 {
             }
         }
     )
+}
+
+/// A type's name as Postgres writes it, split at the dot before its last part: its schema (empty
+/// for none) and its name, each as written, double quotes included (`public."ResourceKind"`).
+fn qualified(name: &str) -> (&str, &str) {
+    let mut quoted = false;
+    let mut last = None;
+    for (i, c) in name.char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            '.' if !quoted => last = Some(i),
+            _ => {}
+        }
+    }
+    match last {
+        Some(i) => (&name[..i], &name[i + 1..]),
+        None => ("", name),
+    }
+}
+
+/// A name as Postgres knows it: without the double quotes written around it, a doubled one inside
+/// read as one.
+fn unquoted(part: &str) -> String {
+    match part.strip_prefix('"').and_then(|p| p.strip_suffix('"')) {
+        Some(inner) => inner.replace("\"\"", "\""),
+        None => part.to_string(),
+    }
 }
 
 /// A schema's name as a Rust module's, written raw where it is a keyword; none where it is no name.
@@ -1012,6 +1139,13 @@ fn affinity(declared: &str) -> Affinity {
     } else {
         Affinity::Numeric
     }
+}
+
+/// A SQLite column declared as a date or a time (DATE, DATETIME, TIMESTAMP, TIME), whose values are
+/// written as text.
+fn is_date(declared: &str) -> bool {
+    let d = declared.to_ascii_uppercase();
+    d.contains("DATE") || d.contains("TIME")
 }
 
 /// A SQLite column declared BOOLEAN, which the loader reads as a truth value too.
@@ -1092,6 +1226,108 @@ mod tests {
         assert!(positions.windows(2).all(|p| p[0] < p[1]), "{tree}");
         assert_eq!(super::label_tree(&values[..1]).to_string(), quote!(::reylo::Label<{ ::reylo::__private::label_hash("v0") }>).to_string());
         assert_eq!(super::label_tree(&[]).to_string(), "()");
+    }
+
+    /// A column of `t` on `dialect`, as its Rust type and whether the row can derive `Serialize`;
+    /// or the error.
+    fn column(dialect: Dialect, t: Type) -> Result<(String, bool), String> {
+        let mut types = Types::new(dialect, Options::default(), BTreeMap::new(), Span::call_site(), false);
+        let shape = types.column(&t, false, "c").map_err(|e| e.to_string())?;
+        Ok((shape.ty().to_string().replace(' ', ""), types.serialize))
+    }
+
+    #[test]
+    fn void_hstore_and_the_geometric_types_are_sqlxs() {
+        let point = || Type::structure(vec![reylo_engine_core::types::Field::new("x", Type::double(), false), reylo_engine_core::types::Field::new("y", Type::double(), false)]);
+        assert_eq!(column(Dialect::Postgres, point().named("point")), Ok(("::reylo::sqlx::postgres::types::PgPoint".into(), false)));
+        assert_eq!(column(Dialect::Postgres, Type::array(reylo_engine_core::types::Slot::non_null(point().named("point"))).named("polygon")), Ok(("::reylo::sqlx::postgres::types::PgPolygon".into(), false)));
+        // A composite type a schema names `point` is no geometric type.
+        assert!(column(Dialect::Postgres, point().named("public.point")).unwrap_err().contains("no Rust type for public.point"));
+        assert_eq!(column(Dialect::Postgres, Type::opaque("void")), Ok(("()".into(), true)));
+        let map = |label: &str| {
+            use reylo_engine_core::types::{MapType, Slot};
+            Type::new(Kind::Map(MapType { key: Box::new(Slot::non_null(Type::text())), value: Box::new(Slot::nullable(Type::text())), size: None })).named(label)
+        };
+        assert_eq!(column(Dialect::Postgres, map("extensions.hstore")), Ok(("::reylo::sqlx::postgres::types::PgHstore".into(), false)));
+        assert!(column(Dialect::Postgres, Type::opaque("public.ltree")).unwrap_err().contains("no Rust type for public.ltree"));
+    }
+
+    /// Inside a document Postgres writes a geometric type, an oid and a type with no cast to JSON as
+    /// their text, and MySQL a BIT as its bytes' base64; a composite of the user's named `point` is an
+    /// object of its fields.
+    #[test]
+    fn a_value_written_as_text_inside_a_document_is_a_string() {
+        use reylo_engine_core::types::{Field, Slot};
+        let point = || Type::structure(vec![Field::new("x", Type::double(), false), Field::new("y", Type::double(), false)]);
+        let in_json = |t: Type| Type::json_of(Slot::non_null(t));
+        let string = Ok(("::reylo::sqlx::types::Json<::std::string::String>".to_string(), true));
+        assert_eq!(column(Dialect::Postgres, in_json(point().named("point"))), string);
+        assert_eq!(column(Dialect::Postgres, in_json(Type::unsigned(32).named("oid"))), string);
+        assert_eq!(column(Dialect::Postgres, in_json(Type::opaque("ltree"))), string);
+        assert_eq!(column(Dialect::Mysql, in_json(Type::array(Slot::non_null(Type::boolean())).named("bit"))), string);
+        assert_ne!(column(Dialect::Postgres, in_json(point().named("public.point"))), string);
+    }
+
+    #[test]
+    fn a_vector_is_pgvectors_behind_its_feature() {
+        use reylo_engine_core::types::Slot;
+        let vector = Type::array(Slot::non_null(Type::single())).named("extensions.vector");
+        let mut types = Types::new(Dialect::Postgres, Options { pgvector: true, ..Options::default() }, BTreeMap::new(), Span::call_site(), false);
+        let shape = types.column(&vector, false, "embedding").unwrap();
+        assert_eq!((shape.ty().to_string().replace(' ', ""), types.serialize), ("::pgvector::Vector".to_string(), false));
+        assert!(column(Dialect::Postgres, vector).unwrap_err().contains("enable reylo's pgvector feature"));
+    }
+
+    #[test]
+    fn an_array_parameters_elements_are_never_null() {
+        use reylo_engine_core::types::Slot;
+        let ints = Type::array(Slot::nullable(Type::integer(32))).named("_int4");
+        let mut types = Types::new(Dialect::Postgres, Options::default(), BTreeMap::new(), Span::call_site(), false);
+        assert_eq!(types.param(&ints, false, "skip").unwrap().0.ty().to_string().replace(' ', ""), "::std::vec::Vec<i32>");
+        assert_eq!(types.column(&ints, false, "ids").unwrap().ty().to_string().replace(' ', ""), "::std::vec::Vec<::core::option::Option<i32>>");
+    }
+
+    #[test]
+    fn a_quoted_enum_type_is_named_and_found_unquoted() {
+        let t = Type::text_of(vec!["MOVIE".into(), "BOOK".into()]).named("public.\"ResourceKind\"");
+        let mut types = Types::new(Dialect::Postgres, Options::default(), BTreeMap::new(), Span::call_site(), false);
+        let shape = types.column(&t, false, "kind").unwrap();
+        let finished = types.finish(&BTreeSet::new()).unwrap();
+        assert_eq!(finished.named(shape.ty()).to_string(), "ResourceKind");
+        let kinds = Type::array(reylo_engine_core::types::Slot::nullable(t.clone())).named("public.\"_ResourceKind\"");
+        let mut types = Types::new(Dialect::Postgres, Options::default(), BTreeMap::new(), Span::call_site(), false);
+        let shape = types.column(&kinds, false, "kinds").unwrap();
+        let finished = types.finish(&BTreeSet::new()).unwrap();
+        assert_eq!(finished.named(shape.ty()).to_string().replace(' ', ""), "::std::vec::Vec<::core::option::Option<ResourceKind>>");
+        let impls = super::postgres_impls(&format_ident!("ResourceKind"), "public.\"ResourceKind\"").to_string();
+        assert!(impls.contains(r#"found == "ResourceKind""#) && impls.contains(r#"found == "\"ResourceKind\"""#), "{impls}");
+        assert!(impls.contains(r#"array_of ("public.\"ResourceKind\"")"#), "{impls}");
+        assert_eq!(super::qualified("\"a.b\".\"c\"\"d\""), ("\"a.b\"", "\"c\"\"d\""));
+        assert_eq!(super::unquoted("\"c\"\"d\""), "c\"d");
+    }
+
+    #[test]
+    fn a_sqlite_integer_that_may_be_a_real_is_an_i64_inside_a_document_too() {
+        use reylo_engine_core::types::{Field, Slot};
+        let either = Type::union(vec![Type::integer(64), Type::double()]).named("INTEGER");
+        assert_eq!(column(Dialect::Sqlite, either.clone()), Ok(("i64".into(), true)));
+        let built = Type::json_of(Slot::non_null(Type::structure(vec![Field::new("n", either, false)])));
+        let mut types = Types::new(Dialect::Sqlite, Options::default(), BTreeMap::new(), Span::call_site(), false);
+        types.column(&built, false, "c").unwrap();
+        let items = types.items.iter().map(|i| i.to_string().replace(' ', "")).collect::<String>();
+        assert!(items.contains("pubn:i64"), "{items}");
+        // So is each value of a map SQLite builds of one, which the engine writes as an int64 or a double.
+        let map = json!({ "type": "object", "additionalProperties": { "anyOf": [{ "type": "integer", "format": "int64" }, { "type": "number", "format": "double" }] } });
+        let (ty, _) = checked(map);
+        assert!(ty.contains("BTreeMap<::std::string::String,i64>"), "{ty}");
+    }
+
+    #[test]
+    fn a_sqlite_date_is_cast_to_text_not_real() {
+        let declared = |name: &str| Type::union(vec![Type::integer(64), Type::double(), Type::text()]).named(name);
+        assert!(column(Dialect::Sqlite, declared("DATE")).unwrap_err().contains("as `cast(c as text)`"));
+        assert!(column(Dialect::Sqlite, declared("DATETIME")).unwrap_err().contains("as `cast(c as text)`"));
+        assert!(column(Dialect::Sqlite, declared("NUMERIC")).unwrap_err().contains("as `cast(c as real)`"));
     }
 
     #[test]

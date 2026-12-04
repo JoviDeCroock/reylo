@@ -1,0 +1,9 @@
+binary_column.sql: many (p: varbinary) -> { id: int }
+binary_column_first.sql: many (p: varbinary) -> { c: varbinary? }
+cast_binary.sql: many (p: varbinary) -> { c: varbinary? }
+cast_char.sql: many (p: varchar) -> { c: varchar? }
+coalesce_null_number.sql: many (p: unknown) -> { c: varchar } !! reylo6: MySQL types :p from the NULL beside it, as a binary string, so whether what it reaches comes back as text or as bytes depends on how the driver sends the value: cast it, as in CAST(:p AS CHAR) or CAST(:p AS BINARY).
+greatest_null.sql: many (p: unknown) -> { c: varbinary? } !! reylo6: MySQL types :p from the NULL beside it, as a binary string, so whether what it reaches comes back as text or as bytes depends on how the driver sends the value: cast it, as in CAST(:p AS CHAR) or CAST(:p AS BINARY).
+if_null_branch.sql: many (p: unknown) -> { c: varbinary? } !! reylo6: MySQL types :p from the NULL beside it, as a binary string, so whether what it reaches comes back as text or as bytes depends on how the driver sends the value: cast it, as in CAST(:p AS CHAR) or CAST(:p AS BINARY).
+insert_null_beside.sql: none (p: unknown) -> {  } !! reylo6: MySQL types :p from the NULL beside it, as a binary string, so whether what it reaches comes back as text or as bytes depends on how the driver sends the value: cast it, as in CAST(:p AS CHAR) or CAST(:p AS BINARY).
+text_cast_bare.sql: many (p: text) -> { c: varbinary? } !! reylo6: MySQL types :p from the NULL beside it, as a binary string, so whether what it reaches comes back as text or as bytes depends on how the driver sends the value: cast it, as in CAST(:p AS CHAR) or CAST(:p AS BINARY).

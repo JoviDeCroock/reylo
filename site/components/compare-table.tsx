@@ -1,7 +1,7 @@
 'use client';
-import { Popup, PopupContent, PopupTrigger } from 'fumadocs-twoslash/ui';
+import { Popup, PopupContent, PopupTrigger } from 'darjeeling/components';
 import { type CSSProperties, Fragment, type ReactNode } from 'react';
-import { compareCell, compareResults, compareSet, type CompareCell } from '@/lib/compare';
+import { compareCell, compareSet, type CompareCell, type CompareSetName } from '@/lib/compare';
 import cards from 'virtual:compare-cards';
 import type { CompareCard } from '@/lib/compare-cards';
 import { wordmark } from './wordmark';
@@ -17,6 +17,14 @@ const ICONS: Record<CompareCell['state'], ReactNode> = {
   p: <svg className="reylo-compare-p" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.6" fill="none" stroke="currentColor" strokeWidth="1.5" /><path d="M8 2.4a5.6 5.6 0 0 1 0 11.2z" fill="currentColor" /></svg>,
 };
 const WORDS = { y: 'Yes', p: 'Partly', n: 'No' };
+
+/** A yes only in a tool's paid build: the check in yellow, with a small lock at its foot. */
+const PRO = (
+  <span className="reylo-compare-pro">
+    <svg viewBox="4.4 4.4 11.2 11.2" aria-hidden="true"><path d="M5.6 10.4l2.9 2.9 5.9-6.4" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" /></svg>
+    <svg className="reylo-compare-lock" viewBox="0 0 12 12" aria-hidden="true"><path d="M4 5.5V4a2 2 0 0 1 4 0v1.5" fill="none" stroke="currentColor" strokeWidth="1.4" /><rect x="2" y="5.25" width="8" height="5.75" rx="1.25" fill="currentColor" /></svg>
+  </span>
+);
 
 const html = (text: string) => ({ __html: text });
 
@@ -50,14 +58,16 @@ function Card({ card }: { card: CompareCard }) {
   );
 }
 
-/** A cross or half circle: hovered, or tapped on a phone, the docs' popup shows a query the tool got wrong, or why it has the mark. */
-function Mark({ tool, row, label, cell }: { tool: string; row: string; label: string; cell: CompareCell }) {
-  if (cell.state === 'y') return <span className="reylo-compare-mark" role="img" aria-label={WORDS.y}>{ICONS.y}</span>;
-  const card = cards[`${tool}:${row}`];
-  const name = tool === 'reylo' ? 'Reylo' : tool === 'postgrestypedsql' ? 'Postgres Typed SQL' : compareResults.tools[tool]?.name ?? tool;
+/** A cross, a half circle or a paid build's check: hovered, or tapped on a phone, the docs' popup shows a query the tool got wrong, or why it has the mark. A migration table's cell no run has measured yet is empty. */
+function Mark({ tool, row, label, cell, set }: { tool: string; row: string; label: string; cell: CompareCell | undefined; set?: CompareSetName }) {
+  if (!cell) return null;
+  if (cell.state === 'y' && !cell.pro) return <span className="reylo-compare-mark" role="img" aria-label={WORDS.y}>{ICONS.y}</span>;
+  const card = set === 'migrate' ? undefined : cards[`${tool}:${row}`];
+  const { results, name: reylo } = compareSet(set);
+  const name = tool === 'reylo' ? reylo : tool === 'postgrestypedsql' ? 'Postgres Typed SQL' : results.tools[tool]?.name ?? tool;
   return (
     <Popup delay={60}>
-      <PopupTrigger className="reylo-compare-mark" aria-label={`${name}, ${label}: ${WORDS[cell.state]}`}>{ICONS[cell.state]}</PopupTrigger>
+      <PopupTrigger className="reylo-compare-mark" aria-label={`${name}, ${label}: ${cell.pro ? 'Yes, in the paid build' : WORDS[cell.state]}`}>{cell.pro ? PRO : ICONS[cell.state]}</PopupTrigger>
       <PopupContent side="top" sideOffset={6} className={card ? 'reylo-compare-pop reylo-compare-pop-card' : 'reylo-compare-pop'}>
         {card ? <Card card={card} /> : <p><Text>{cell.note ?? ''}</Text></p>}
       </PopupContent>
@@ -80,20 +90,20 @@ function Label({ label, asks }: { label: string; asks?: string }) {
  * The comparison on /compare: Reylo's column first, inside the saber frame, then each tool's marks,
  * from lib/compare-results.json. Each row's rule runs unbroken from edge to edge, under the frame.
  */
-export function CompareTable({ set }: { set?: 'orm' }) {
-  const { tools: compareTools, rows: compareRows } = compareSet(set);
+export function CompareTable({ set }: { set?: CompareSetName }) {
+  const { tools: compareTools, rows: compareRows, sub } = compareSet(set);
   const column = (i: number) => 5 + i;
   let row = 2;
   return (
     <div className="reylo-compare">
       <div className="reylo-compare-scroll">
-        <div className="reylo-compare-grid not-prose" style={{ '--reylo-tools': compareTools.length, '--reylo-span': Math.max(compareTools.length, compareSet().tools.length) } as CSSProperties}>
+        <div className="reylo-compare-grid not-prose" style={{ '--reylo-tools': compareTools.length, '--reylo-span': set === 'migrate' ? compareTools.length : Math.max(compareTools.length, compareSet().tools.length) } as CSSProperties}>
           <div className="reylo-compare-corner" style={{ gridRow: 1, gridColumn: 1 }} />
           <div className="reylo-compare-head" style={{ gridRow: 1, gridColumn: 3 }}>
             <span className="reylo-compare-name reylo-compare-brand">
               <svg viewBox={wordmark.viewBox} role="img" aria-label="Reylo"><path className="reylo-compare-brand-mark" d={wordmark.mark} /><path transform={wordmark.wordTransform} d={wordmark.word} /></svg>
             </span>
-            <span className="reylo-compare-sub">TypeScript</span>
+            <span className="reylo-compare-sub">{sub}</span>
           </div>
           {compareTools.map((t, i) => (
             <div key={t.id} className="reylo-compare-head" style={{ gridRow: 1, gridColumn: column(i) }}>
@@ -107,10 +117,10 @@ export function CompareTable({ set }: { set?: 'orm' }) {
               <Fragment key={r.id}>
                 <div className="reylo-compare-rule" style={{ gridRow: at }} />
                 <div className="reylo-compare-row-label" style={{ gridRow: at, gridColumn: 1 }}><Label label={r.label} asks={r.asks} /></div>
-                <div className="reylo-compare-cell" style={{ gridRow: at, gridColumn: 3 }}><Mark tool="reylo" row={r.id} label={r.label} cell={compareCell('reylo', r.id)} /></div>
+                <div className="reylo-compare-cell" style={{ gridRow: at, gridColumn: 3 }}><Mark tool="reylo" row={r.id} label={r.label} cell={compareCell('reylo', r.id, set)} set={set} /></div>
                 {compareTools.map((t, i) => (
                   <div key={t.id} className="reylo-compare-cell" style={{ gridRow: at, gridColumn: column(i) }}>
-                    <Mark tool={t.id} row={r.id} label={r.label} cell={compareCell(t.id, r.id)} />
+                    <Mark tool={t.id} row={r.id} label={r.label} cell={compareCell(t.id, r.id, set)} set={set} />
                   </div>
                 ))}
               </Fragment>

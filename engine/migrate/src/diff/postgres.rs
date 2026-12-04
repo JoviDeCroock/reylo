@@ -3,12 +3,12 @@
 //! with an empty search_path so that every name is qualified, and every dependency is the server's
 //! own record of it (`pg_depend`): nothing of the database is parsed. The objects are those the
 //! comparator reads, with the same exclusions: the platform's roles' objects, extensions' members,
-//! and Reylo's history table, and also the comments and privileges it does not read. What the plan
+//! and the history tables, Reylo's own and other tools', and also the comments and privileges it does not read. What the plan
 //! creates an object with is then the text `schema.sql` declared it with, where `declare` can match
 //! the two, since the server's rendering of an expression is not always one it reads back to itself.
 
 use super::{Alterer, Change, Kind, Object, Schema, TypeClass};
-use crate::catalog::{not_extension, not_platform, not_platform_schema, project_extension, project_relation, HISTORY_TABLE, PG_USER_NS};
+use crate::catalog::{not_extension, not_platform, not_platform_schema, pg_not_history, pg_not_history_schema, project_extension, project_relation, PG_USER_NS};
 use crate::db::{Db, Row};
 use crate::{Dialect, Error};
 use regex::Regex;
@@ -68,7 +68,7 @@ pub async fn style(db: &mut Db, plan: &mut super::Plan, verbatim: &BTreeSet<Stri
         return Ok(());
     }
     let qualified = format!(" {first}.");
-    for loss in plan.losses.iter_mut().chain(plan.renames.iter_mut().map(|(old, _, _)| old)).chain(plan.narrowings.iter_mut().map(|(id, _)| id)) {
+    for loss in plan.losses.iter_mut().chain(plan.renames.iter_mut().map(|(old, _, _)| old)).chain(plan.narrowings.iter_mut().map(|(id, _)| id)).chain(plan.pairs.iter_mut().map(|(old, _, _, _)| old)) {
         *loss = loss.replacen(&qualified, " ", 1);
     }
     // A comment holding SQL (what to write instead of a guessed rename) is written as SQL is.
@@ -223,24 +223,99 @@ fn table_word(kind: &str) -> &'static str {
 
 /// The schema of the database `db` is connected to.
 pub async fn read(db: &mut Db) -> Result<Schema, Error> {
-    db.exec("set search_path = ''").await?;
-    let result = read_objects(db).await;
-    db.exec("reset search_path").await?;
-    result
+    read_in(db, None).await
 }
 
-async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
+/// The platform's schemas `schemas` of the database `db` is connected to, alone, and all they hold,
+/// whoever owns it: what a shadow database is given of its target's platform, so that a migration
+/// that uses it replays (`references auth.users`). Without what no shadow takes from the platform:
+/// extensions, which a shadow makes itself; privileges, owners and comments; policies, which are
+/// the project's; and a trigger whose function is outside `schemas`, which the project made on the
+/// platform's table (`on_auth_user_created`, calling `public.handle_new_user()`) and its own SQL
+/// makes again.
+pub async fn read_platform(db: &mut Db, schemas: &[String]) -> Result<Schema, Error> {
+    let mut schema = read_in(db, Some(schemas)).await?;
+    schema.objects.retain(|_, o| !matches!(o.kind, Some(Kind::Grant | Kind::Comment | Kind::Policy)));
+    Ok(schema)
+}
+
+/// What the platform's schemas `schemas` hold that [`read_platform`] makes nothing of, each as
+/// `pg_identify_object` names it (`text search configuration auth.search`): the kinds no reading
+/// of Reylo's defines, which a plan can't make.
+pub async fn platform_unread(db: &mut Db, schemas: &[String]) -> Result<Vec<String>, Error> {
+    let named = schemas.iter().map(|n| literal(n)).collect::<Vec<_>>().join(", ");
+    let rows = db
+        .rows(&format!(
+            "select o.type || ' ' || o.identity as what from (
+               select 'pg_ts_config'::regclass as classid, x.oid as objid, x.cfgnamespace as ns from pg_ts_config x
+               union all select 'pg_ts_dict'::regclass, x.oid, x.dictnamespace from pg_ts_dict x
+               union all select 'pg_ts_parser'::regclass, x.oid, x.prsnamespace from pg_ts_parser x
+               union all select 'pg_ts_template'::regclass, x.oid, x.tmplnamespace from pg_ts_template x
+               union all select 'pg_conversion'::regclass, x.oid, x.connamespace from pg_conversion x
+             ) k join pg_namespace n on n.oid = k.ns, lateral pg_identify_object(k.classid, k.objid, 0) o
+             where n.nspname = any(array[{named}]::name[])
+               and not exists (select 1 from pg_depend e where e.classid = k.classid and e.objid = k.objid and e.deptype = 'e')
+             order by 1"
+        ))
+        .await?;
+    Ok(rows.iter().map(|r| r.text("what").to_string()).collect())
+}
+
+async fn read_in(db: &mut Db, platform: Option<&[String]>) -> Result<Schema, Error> {
+    db.exec("set search_path = ''").await?;
+    let result = read_objects(db, platform).await;
+    db.exec("reset search_path").await?;
+    // Every rendering as it reads back, as the catalog compares them: a database made from another's
+    // rendering then reads as the same.
+    result.map(|mut s| {
+        // A comment's text is no SQL.
+        for o in s.objects.values_mut().filter(|o| o.kind != Some(Kind::Comment)) {
+            o.def = crate::catalog::pg_reread(&o.def);
+            for text in o.create.iter_mut().chain(o.extra.iter_mut()) {
+                *text = crate::catalog::pg_reread(text);
+            }
+        }
+        s
+    })
+}
+
+/// The objects of the project's, or with `platform`, those in the platform's schemas it names.
+async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema, Error> {
     let mut s = Schema::default();
     let mut ids = Ids::default();
-    let ns = PG_USER_NS;
-    let history = HISTORY_TABLE;
+    // Each cast of a user's, with its source type's oid.
+    let mut cast_sources: Vec<(String, u32)> = Vec::new();
+    // Reading the platform's schemas, what is in one of them is read whoever owns it, and nothing
+    // in no schema (an extension, a cast, a publication, an event trigger, a foreign server) is.
+    let named = platform.map(|list| format!("array[{}]::name[]", list.iter().map(|n| literal(n)).collect::<Vec<_>>().join(", ")));
+    let ns = match &named {
+        Some(list) => format!("{PG_USER_NS} and n.nspname = any({list})"),
+        None => PG_USER_NS.to_string(),
+    };
+    let ns = ns.as_str();
+    let not_platform = |owner: &str| if platform.is_some() { "true".to_string() } else { not_platform(owner) };
+    let not_platform_schema = |n: &str| if platform.is_some() { "true".to_string() } else { not_platform_schema(n) };
+    let project_relation = |c: &str, n: &str| if platform.is_some() { "true".to_string() } else { project_relation(c, n) };
+    let project_extension = |x: &str, n: &str| if platform.is_some() { "false".to_string() } else { project_extension(x, n) };
+    let database_wide = |owner: &str| if platform.is_some() { "false".to_string() } else { not_platform(owner) };
+    // The history tables, and what comes with them, are left out: `c` or `t` the `pg_class` row. A
+    // table of the platform's is read whatever its name, a history table's (`auth.schema_migrations`).
+    let kept = |condition: String| if platform.is_some() { "true".to_string() } else { condition };
+    let (kept_c, kept_t, kept_rel) = (kept(pg_not_history("c")), kept(pg_not_history("t")), kept(pg_not_history("c")));
+    let pg_not_history_schema = |n: &str| kept(pg_not_history_schema(n));
+    // A trigger's function, `f`: in the platform's schemas, where they are read.
+    let trigger_function = match &named {
+        Some(list) => format!("(select fn.nspname from pg_namespace fn where fn.oid = f.pronamespace) = any({list})"),
+        None => "true".to_string(),
+    };
 
     for r in db
         .rows(&format!(
-            "select n.oid, format('%I', n.nspname) as name, {} as acl from pg_namespace n where {ns} and {} and {}",
+            "select n.oid, format('%I', n.nspname) as name, {} as acl from pg_namespace n where {ns} and {} and {} and {}",
             acl("n.nspacl", 'n', "n.nspowner"),
             not_extension("pg_namespace", "n"),
-            not_platform_schema("n")
+            not_platform_schema("n"),
+            pg_not_history_schema("n")
         ))
         .await?
     {
@@ -397,8 +472,9 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
             "e" => {
                 let labels: Vec<String> = serde_json::from_str(r.text("labels")).unwrap_or_default();
                 let list = labels.iter().map(|l| literal(l)).collect::<Vec<_>>().join(", ");
-                // A label removed or moved changes every column of the type, which blocks what is on them.
-                (format!("enum ({list})"), format!("create type {name} as enum ({list})"), Change::Alter { blocks: true })
+                // A label removed or moved makes the type again, changing every column of it, which
+                // blocks what is on them (the alterer's `remakes`); a label added blocks nothing.
+                (format!("enum ({list})"), format!("create type {name} as enum ({list})"), Change::Alter { blocks: false })
             }
             "d" => {
                 let def = format!(
@@ -432,7 +508,7 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
             for c in db
                 .rows(&format!(
                     "select format('%I.%I', n.nspname, c.relname) as rel, format('%I', a.attname) as col, format_type(a.atttypid, a.atttypmod) as type, pg_get_expr(d.adbin, d.adrelid) as def,
-                      a.attislocal and a.attinhcount = 0 as own
+                      a.attislocal and a.attinhcount = 0 as own, a.attgenerated <> '' as generated
                     from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum
                     where c.relkind in ('r', 'p') and not a.attisdropped and a.attnum > 0
                       and (a.atttypid = {0} or a.atttypid = (select t.typarray from pg_type t where t.oid = {0}))
@@ -442,8 +518,12 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
                 .await?
             {
                 // A column a table has of its own converts with the type; one it holds from another
-                // (a partition's, a child's) converts with that one's, and is kept all the same.
-                if c.flag("own") {
+                // (a partition's, a child's) converts with that one's, and is kept all the same. A
+                // generated column, which the server converts through no text, the plan makes again
+                // around the type: it is carried for the labels its expression uses.
+                if c.flag("generated") {
+                    extra.push(format!("{GENERATED_COLUMN}{}{SEP}{}{SEP}{}{SEP}{}", c.text("rel"), c.text("col"), c.text("type"), c.text("def")));
+                } else if c.flag("own") {
                     extra.push([c.text("rel"), c.text("col"), c.text("type"), c.text("def")].join(SEP));
                 } else {
                     extra.push(format!("{HELD_COLUMN}{}{SEP}{}{SEP}{}{SEP}{}", c.text("rel"), c.text("col"), c.text("type"), c.text("def")));
@@ -475,7 +555,7 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
               (select d.refobjsubid from pg_depend d where d.classid = 'pg_class'::regclass and d.objid = c.oid and d.deptype = 'a' and d.refobjsubid > 0) as owned_att,
               c.relpersistence = 'u' as unlogged
             from pg_sequence s join pg_class c on c.oid = s.seqrelid join pg_namespace n on n.oid = c.relnamespace
-            where {ns} and {} and {}
+            where {ns} and {} and {} and {kept_c}
               and not exists (select 1 from pg_depend d where d.classid = 'pg_class'::regclass and d.objid = c.oid and d.deptype = 'i')",
             acl_in("c.relacl", 's', "c.relowner", Some("c.relnamespace")),
             not_extension("pg_class", "c"),
@@ -540,12 +620,13 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
 
     // Relations: tables, partitioned tables, views, materialized views, foreign tables, composite types.
     let mut relations: BTreeMap<u32, (String, String)> = BTreeMap::new();
+    let table_am = crate::catalog::table_access_method(db.is_dsql());
     let rels = db
         .rows(&format!(
             "select c.oid, c.reltype, format('%I.%I', n.nspname, c.relname) as name, c.relkind as kind, c.relpersistence as persistence,
               c.relrowsecurity as rls, c.relforcerowsecurity as force,
               (select string_agg(o, ', ' order by o) from (select unnest(c.reloptions) as o union all select 'toast.' || unnest(tc.reloptions) from pg_class tc where tc.oid = c.reltoastrelid) x) as options,
-              (select nullif(a.amname, 'heap') from pg_am a where a.oid = c.relam) as am,
+              (select {table_am} from pg_am a where a.oid = c.relam) as am,
               pg_get_expr(c.relpartbound, c.oid) as bound,
               (select string_agg(format('%I.%I', pn.nspname, pc.relname), ', ' order by i.inhseqno) from pg_inherits i join pg_class pc on pc.oid = i.inhparent join pg_namespace pn on pn.oid = pc.relnamespace where i.inhrelid = c.oid) as parent,
               case when c.relkind = 'p' then pg_get_partkeydef(c.oid) end as partkey,
@@ -559,7 +640,7 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
                 when 'i' then (select format('using index %I', ic.relname) from pg_index i join pg_class ic on ic.oid = i.indexrelid where i.indrelid = c.oid and i.indisreplident) end end as replica,
               (select i.indexrelid from pg_index i where i.indrelid = c.oid and i.indisreplident) as replica_index
             from pg_class c join pg_namespace n on n.oid = c.relnamespace
-            where c.relkind in ('r', 'p', 'v', 'm', 'f', 'c') and {ns} and {} and {} and c.relname <> '{history}'
+            where c.relkind in ('r', 'p', 'v', 'm', 'f', 'c') and {ns} and {} and {} and {kept_c}
               and not exists (select 1 from pg_depend e where e.classid = 'pg_type'::regclass and e.objid = c.reltype and e.deptype = 'e')",
             acl_in("c.relacl", 'r', "c.relowner", Some("c.relnamespace")),
             acl_in("t.typacl", 'T', "t.typowner", Some("t.typnamespace")),
@@ -609,9 +690,10 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
     // child's inherited checks), by name and definition: a table that joins or leaves another keeps
     // those the server carries across (`constraints_carried`).
     let mut constraint_lines: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+    let constraint_def = crate::catalog::constraint_def(db.is_dsql());
     for r in db
         .rows(&format!(
-            "select co.conrelid as reloid, format('%I', co.conname) as name, pg_get_constraintdef(co.oid, false) as def,
+            "select co.conrelid as reloid, format('%I', co.conname) as name, {constraint_def} as def,
               case when co.contype in ('p', 'u') then (select string_agg(o, ', ' order by o) from pg_class ic, unnest(ic.reloptions) o where ic.oid = co.conindid) end as index_options
             from pg_constraint co join pg_class c on c.oid = co.conrelid join pg_namespace n on n.oid = c.relnamespace
             where (not co.conislocal or co.coninhcount > 0) and co.contype in ('p', 'u', 'x', 'f', 'c') and {ns}",
@@ -623,16 +705,23 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
     for r in db
         .rows(&format!(
             "select co.oid, co.conindid, format('%I.%I', n.nspname, c.relname) as rel, c.oid as reloid, format('%I', co.conname) as name,
-              pg_get_constraintdef(co.oid, false) as def, co.condeferrable as deferrable, co.condeferred as deferred, co.convalidated as validated, co.contype as type,
+              {constraint_def} as def, co.condeferrable as deferrable, co.condeferred as deferred, co.convalidated as validated, co.contype as type,
               case when co.contype = 'f' then
-                (select string_agg(format_type(a.atttypid, null), ', ' order by k.n) from unnest(co.conkey) with ordinality k(num, n) join pg_attribute a on a.attrelid = co.conrelid and a.attnum = k.num)
-                || ' to ' || (select string_agg(format_type(a.atttypid, null), ', ' order by k.n) from unnest(co.confkey) with ordinality k(num, n) join pg_attribute a on a.attrelid = co.confrelid and a.attnum = k.num)
+                (select string_agg(format_type(a.atttypid, null)
+                  || case when a.attcollation <> t.typcollation then ' collate ' || (select format('%I.%I', cn.nspname, cl.collname) from pg_collation cl join pg_namespace cn on cn.oid = cl.collnamespace where cl.oid = a.attcollation) else '' end, ', ' order by k.n) from unnest(co.conkey) with ordinality k(num, n) join pg_attribute a on a.attrelid = co.conrelid and a.attnum = k.num join pg_type t on t.oid = a.atttypid)
+                || ' to ' || (select string_agg(format_type(a.atttypid, null)
+                  || case when a.attcollation <> t.typcollation then ' collate ' || (select format('%I.%I', cn.nspname, cl.collname) from pg_collation cl join pg_namespace cn on cn.oid = cl.collnamespace where cl.oid = a.attcollation) else '' end, ', ' order by k.n) from unnest(co.confkey) with ordinality k(num, n) join pg_attribute a on a.attrelid = co.confrelid and a.attnum = k.num join pg_type t on t.oid = a.atttypid)
               end as linked,
+              case when co.contype = 'f' then
+                (select string_agg(format(E'\n-- computes %s %s as %s', side, k.n, encode(textsend(pg_get_expr(ad.adbin, ad.adrelid)), 'hex')), '' order by side, k.n)
+                  from (select 'own' as side, co.conrelid as rel, co.conkey as keys union all select 'referenced', co.confrelid, co.confkey) s cross join lateral unnest(s.keys) with ordinality k(num, n)
+                  join pg_attribute a on a.attrelid = s.rel and a.attnum = k.num join pg_attrdef ad on ad.adrelid = a.attrelid and ad.adnum = a.attnum where a.attgenerated = 's')
+              end as computed,
               case when co.contype in ('p', 'u') then (select string_agg(o, ', ' order by o) from pg_class ic, unnest(ic.reloptions) o where ic.oid = co.conindid) end as index_options,
               case when co.contype in ('p', 'u', 'x') then (select format('%I.%I', inn.nspname, ic.relname) from pg_class ic join pg_namespace inn on inn.oid = ic.relnamespace where ic.oid = co.conindid) end as index_name,
               c.relkind = 'p' and co.contype in ('p', 'u', 'x') and not coalesce((select i.indisvalid from pg_index i where i.indexrelid = co.conindid), true) as alone
             from pg_constraint co join pg_class c on c.oid = co.conrelid join pg_namespace n on n.oid = c.relnamespace
-            where co.contype not in ('n', 't') and co.conislocal and co.coninhcount = 0 and {ns} and c.relname <> '{history}' and {} and {}
+            where co.contype not in ('n', 't') and co.conislocal and co.coninhcount = 0 and {ns} and {kept_c} and {} and {}
             order by co.contype, co.conname",
             project_relation("c", "n"),
             not_extension("pg_constraint", "co")
@@ -669,9 +758,11 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
         if inline {
             inline_constraints.entry(oid(&r, "reloid")).or_default().push(format!("constraint {name} {def}"));
         }
-        // A foreign key holds while the types of the columns it links compare; a change of either
-        // side's type makes it again around the change, so that both columns can change between.
-        let linked = r.get("linked").map(|l| format!("\n-- links {l}")).unwrap_or_default();
+        // A foreign key holds while the values of the columns it links compare; a change of either
+        // side's type, collation or stored expression makes it again around the change, so that
+        // both columns can change between. A stored expression that goes keeps the values; each is
+        // written as its text in hex, on one line that no line of it can stand in for.
+        let linked = r.get("linked").map(|l| format!("\n-- links {l}{}", r.get("computed").unwrap_or_default())).unwrap_or_default();
         // A key's index storage parameters change in place on its index; anything else about it
         // makes it again.
         // A partitioned table's key index takes no options in place: it is made again.
@@ -696,13 +787,15 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
 
     // Columns, by relation.
     let mut columns: BTreeMap<u32, Vec<Row>> = BTreeMap::new();
+    let compressed = crate::catalog::compressed(db.is_dsql());
     for r in db
         .rows(&format!(
             "select a.attrelid as rel, a.attnum as num, format('%I', a.attname) as name, format_type(a.atttypid, a.atttypmod) as type, a.attnotnull as notnull,
               pg_get_expr(d.adbin, d.adrelid) as def, d.oid as defoid, a.attidentity as identity, {} as identity_options, a.attgenerated as generated, a.attislocal as local, a.attinhcount > 0 as inherited,
               (select format('%I.%I', sn.nspname, sc.relname) from pg_depend sd join pg_class sc on sc.oid = sd.objid join pg_namespace sn on sn.oid = sc.relnamespace
-                where sd.classid = 'pg_class'::regclass and sd.refclassid = 'pg_class'::regclass and sd.refobjid = a.attrelid and sd.refobjsubid = a.attnum and sd.deptype = 'i'
-                  and (sc.relnamespace <> c.relnamespace or sc.relname <> left(c.relname || '_' || a.attname || '_seq', 63))) as identity_name,
+                where sd.classid = 'pg_class'::regclass and sd.refclassid = 'pg_class'::regclass and sd.refobjid = a.attrelid and sd.refobjsubid = a.attnum and sd.deptype = 'i') as identity_name,
+              (select sc.relname from pg_depend sd join pg_class sc on sc.oid = sd.objid
+                where sd.classid = 'pg_class'::regclass and sd.refclassid = 'pg_class'::regclass and sd.refobjid = a.attrelid and sd.refobjsubid = a.attnum and sd.deptype = 'i' and sc.relnamespace = c.relnamespace) as identity_own_name,
               case when a.attcollation <> t.typcollation then (select format('%I.%I', cn.nspname, co.collname) from pg_collation co join pg_namespace cn on cn.oid = co.collnamespace where co.oid = a.attcollation) end as collation,
               col_description(a.attrelid, a.attnum) as comment, {} as nn_valid, {} as acl,
               (select format('%I.%I', sn.nspname, sc.relname) || chr(31) || case when sc.relpersistence <> c.relpersistence then sc.relpersistence::text else '' end || chr(31) || coalesce(obj_description(sc.oid, 'pg_class'), '')
@@ -710,13 +803,13 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
                 where sd.classid = 'pg_class'::regclass and sd.refclassid = 'pg_class'::regclass and sd.refobjid = a.attrelid and sd.refobjsubid = a.attnum and sd.deptype = 'i' and a.attidentity <> '') as identity_sequence,
               case when a.attstorage <> t.typstorage then case a.attstorage when 'p' then 'plain' when 'e' then 'external' when 'm' then 'main' else 'extended' end end as storage,
               case t.typstorage when 'p' then 'plain' when 'e' then 'external' when 'm' then 'main' else 'extended' end as type_storage,
-              case a.attcompression when 'p' then 'pglz' when 'l' then 'lz4' end as compression,
+              case when {compressed} then case a.attcompression when 'p' then 'pglz' when 'l' then 'lz4' end end as compression,
               case when coalesce(a.attstattarget, -1) >= 0 then a.attstattarget end as stattarget,
               (select string_agg(o, ', ' order by o) from unnest(a.attoptions) o where left(o, 10) = 'n_distinct') as attoptions,
               case when a.attfdwoptions is not null then {} end as fdwoptions
             from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace join pg_type t on t.oid = a.atttypid
             left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum
-            where a.attnum > 0 and not a.attisdropped and c.relkind in ('r', 'p', 'v', 'm', 'f', 'c') and {ns} and {} and {} and c.relname <> '{history}'
+            where a.attnum > 0 and not a.attisdropped and c.relkind in ('r', 'p', 'v', 'm', 'f', 'c') and {ns} and {} and {} and {kept_c}
             order by a.attrelid, a.attnum",
             // Postgres 18 records a column's NOT NULL as a constraint, which may be kept from the
             // table's children (NO INHERIT).
@@ -741,9 +834,15 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
     // Each table's columns' defaults and not nulls, by name: a partition's that differ are its own.
     let names: BTreeMap<u32, String> = rels.iter().map(|r| (oid(r, "oid"), r.text("name").to_string())).collect();
     let mut column_states: BTreeMap<(String, String), (Option<String>, bool)> = BTreeMap::new();
+    // Each generated column's expression, which a partition may give otherwise.
+    let mut generations: BTreeMap<(String, String), String> = BTreeMap::new();
     for (rel, cols) in &columns {
         for c in cols {
-            column_states.insert((names.get(rel).cloned().unwrap_or_default(), c.text("name").to_string()), (c.get("def").filter(|_| c.text("generated").is_empty()).map(String::from), c.flag("notnull")));
+            let key = (names.get(rel).cloned().unwrap_or_default(), c.text("name").to_string());
+            if !c.text("generated").is_empty() {
+                generations.insert(key.clone(), c.text("def").to_string());
+            }
+            column_states.insert(key, (c.get("def").filter(|_| c.text("generated").is_empty()).map(String::from), c.flag("notnull")));
         }
     }
     for r in &rels {
@@ -871,12 +970,14 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
             // column is made without it, and it is added after, by its name, not valid.
             let unvalidated = c.flag("notnull") && !c.flag("nn_valid") && !c.flag("noinherit");
             let full = column_def(c, kind == "c");
-            // An identity's sequence named otherwise than Postgres would name it is made under its
-            // name; which name it has is no part of the definition compared.
-            let named = c.get("identity_name").map(|n| named_identity(&full, n)).unwrap_or_else(|| full.clone());
+            // An identity's sequence named otherwise than Postgres would name it (in another schema,
+            // or not as `makeObjectName` makes it of the table's and the column's names) is made under
+            // its name; which name it has is no part of the definition compared.
+            let identity_name = c.get("identity_name").filter(|_| c.get("identity_own_name").is_none_or(|own| own != declared::object_name(&unquoted(split_last(&name).1), Some(&unquoted(c.text("name"))), "seq")));
+            let named = identity_name.map(|n| named_identity(&full, n)).unwrap_or_else(|| full.clone());
             // A not null of its own named otherwise than Postgres would name it (`constraint
             // a_required not null`) is made under that name.
-            let declared = c.get("nn_name").filter(|n| matches!(kind, "r" | "p") && !c.flag("inherited") && !generated_not_null(n, &name, c.text("name"))).map(String::from);
+            let declared = c.get("nn_name").filter(|n| matches!(kind, "r" | "p") && !c.flag("inherited") && !generated_not_null(n, &name, &unquoted(c.text("name")))).map(String::from);
             // One left unvalidated is added after, by its name, as below.
             let named = match declared.as_deref().filter(|_| !unvalidated) {
                 Some(n) if named.ends_with(" not null") => format!("{} constraint {n} not null", named.trim_end_matches(" not null")),
@@ -903,7 +1004,10 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
                 _ => made.clone(),
             };
             let from_parent = if c.flag("inherited") || partition { "inherited" } else { "" };
-            table_columns.push(format!("{TABLE_COLUMN}{col_id}{SEP}{held}{SEP}{}{SEP}alter table {name} add column {} {added}{SEP}{}{SEP}{from_parent}", c.text("name"), c.text("name"), c.text("nn_name")));
+            table_columns.push(format!("{TABLE_COLUMN}{col_id}{SEP}{held}{SEP}{}{SEP}alter table {name} add column {} {added}{SEP}{}{SEP}{from_parent}{SEP}{}{SEP}{}", c.text("name"), c.text("name"), c.text("nn_name"), if c.flag("notnull") { "not null" } else { "" }, if c.text("generated").is_empty() { "" } else { "generated" }));
+            // Each column below changes in place. Only a change of its type or collation is refused
+            // under a view, rule, policy or trigger on it, which the alterer's `remakes` says; a
+            // default, a not null, an identity or a generated expression changes under them.
             // A typed table's columns are its type's attributes, made, changed and dropped through
             // the type; a default or a not null of one is the table's own, written `with options`.
             if let Some(ty) = r.get("of_type") {
@@ -920,7 +1024,7 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
                     // Where the type gains the attribute under the table, what the table says of it.
                     create: [c.get("def").filter(|_| c.text("generated").is_empty() && c.text("identity").is_empty()).map(|d| format!("{at} set default {d}")), c.flag("notnull").then(|| format!("{at} set not null"))].into_iter().flatten().collect(),
                     inline: true,
-                    change: Change::Alter { blocks: true },
+                    change: Change::Alter { blocks: false },
                     extra: vec![TYPED.to_string()],
                     deps: [format!("column {ty}.{}", c.text("name"))].into_iter().collect(),
                     ..Object::default()
@@ -974,7 +1078,8 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
                         .get("nn_name")
                         .map(|n| format!("not null name {n}"))
                         .into_iter()
-                        .chain(c.get("identity_name").map(|n| format!("{IDENTITY_SEQUENCE}{n}")))
+                        .chain(identity_name.map(|n| format!("{IDENTITY_SEQUENCE}{n}")))
+                        .chain(c.get("identity_name").map(|n| format!("{IDENTITY_SEQUENCE_IS}{n}")))
                         .chain((kind == "p").then(|| "partitioned".to_string()))
                         .chain((!c.text("generated").is_empty()).then(|| super::GENERATED.to_string()))
                         .chain((c.flag("inherited") && !partition).then(|| "inherited".to_string()))
@@ -989,7 +1094,7 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
                     deps: if c.flag("inherited") && !partition { holders(c.text("name")) } else { BTreeSet::new() },
                     drop: vec![if kind == "c" { format!("alter type {name} drop attribute {}{cascade}", c.text("name")) } else { format!("alter table {name} drop column {}", c.text("name")) }],
                     inline: true,
-                    change: Change::Alter { blocks: true },
+                    change: Change::Alter { blocks: false },
                     ..Object::default()
                 });
                 // Its identity's sequence, logged otherwise than its table or commented, which the
@@ -1037,7 +1142,7 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
                     owner: Some(id.clone()),
                     def: def.clone(),
                     inline: true,
-                    change: Change::Alter { blocks: true },
+                    change: Change::Alter { blocks: false },
                     extra: vec!["inherited".to_string(), format!("{PARENTS}{}", r.text("parent")), format!("{TABLE_PARENTS}{}", r.text("parent"))],
                     deps: holders(c.text("name")),
                     ..Object::default()
@@ -1060,17 +1165,39 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
                     if mine.1 && !not_null {
                         said.push("not null".to_string());
                     }
+                    // A generation expression of its own, which a partition made takes with it.
+                    let parent_expression = r.get("parent").and_then(|p| generations.get(&(p.to_string(), c.text("name").to_string())));
+                    if !c.text("generated").is_empty() && parent_expression.is_some_and(|e| c.text("def") != e.as_str()) {
+                        said.insert(0, format!("generated always as ({}) {}", c.text("def"), if c.text("generated") == "s" { "stored" } else { "virtual" }));
+                    }
                     if !said.is_empty() {
                         overrides.push(format!("{} {}", c.text("name"), said.join(" ")));
                     }
                 }
+                // A generation expression of its own, which a column made again on its table leaves
+                // the table's: set again after.
+                let own_expression = r
+                    .get("parent")
+                    .and_then(|p| generations.get(&(p.to_string(), c.text("name").to_string())))
+                    .filter(|parent| !c.text("generated").is_empty() && c.text("def") != parent.as_str())
+                    .map(|_| {
+                        if version >= 170000 {
+                            format!("alter table {name} alter column {} set expression as ({})", c.text("name"), c.text("def"))
+                        } else {
+                            // Before Postgres 17 nothing sets it again: the migration stops rather than
+                            // leave the partition computing its table's.
+                            let why = format!("Postgres before 17 can't give {name}.{} its own generation expression again", c.text("name"));
+                            dollar_block(&format!("begin raise exception using message = {}; end", literal(&why)))
+                        }
+                    });
                 s.add(Object {
                     id: col_id,
                     kind: Some(Kind::Column),
                     owner: Some(id.clone()),
                     def: def.clone(),
+                    create: own_expression.into_iter().collect(),
                     inline: true,
-                    change: Change::Alter { blocks: true },
+                    change: Change::Alter { blocks: false },
                     extra: std::iter::once("partition".to_string()).chain((kind == "p").then(|| "partitioned".to_string())).chain(c.get("nn_name").map(|n| format!("not null name {n}"))).collect(),
                     deps: r.get("parent").map(|p| format!("column {p}.{}", c.text("name"))).into_iter().collect(),
                     ..Object::default()
@@ -1219,9 +1346,10 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
         grants(&mut s, r.text("acl"), r.text("name"), &column, "sequence");
     }
 
+    let index_def = crate::catalog::index_def(db.is_dsql());
     let indexes = db
         .rows(&format!(
-            "select i.indexrelid as oid, i.indrelid as rel, format('%I.%I', n.nspname, c.relname) as name, pg_get_indexdef(i.indexrelid) as def,
+            "select i.indexrelid as oid, i.indrelid as rel, format('%I.%I', n.nspname, c.relname) as name, {index_def} as def,
               (select h.inhparent from pg_inherits h where h.inhrelid = i.indexrelid) as parent,
               exists (select 1 from pg_constraint co where co.conindid = i.indexrelid) as keyed,
               exists (select 1 from pg_inherits h where h.inhparent = i.indexrelid) as attached,
@@ -1229,7 +1357,7 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
               i.indisvalid as valid, t.relkind = 'p' as partitioned, i.indisclustered as clustered, format('%I.%I', tn.nspname, t.relname) as table_name,
               (select string_agg(a.attnum || '=' || a.attstattarget, ',' order by a.attnum) from pg_attribute a where a.attrelid = i.indexrelid and coalesce(a.attstattarget, -1) >= 0) as stattargets
             from pg_index i join pg_class c on c.oid = i.indexrelid join pg_namespace n on n.oid = c.relnamespace join pg_class t on t.oid = i.indrelid join pg_namespace tn on tn.oid = t.relnamespace
-            where {ns} and {} and {} and t.relname <> '{history}'",
+            where {ns} and {} and {} and {kept_t}",
             not_extension("pg_class", "c"),
             project_relation("t", "n")
         ))
@@ -1493,9 +1621,10 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
         .rows(&format!(
             "select tg.oid, format('%I', tg.tgname) as name, format('%I.%I', n.nspname, c.relname) as rel, c.oid as reloid, pg_get_triggerdef(tg.oid, false) as def, tg.tgenabled as enabled
             from pg_trigger tg join pg_class c on c.oid = tg.tgrelid join pg_namespace n on n.oid = c.relnamespace join pg_proc f on f.oid = tg.tgfoid
-            where not tg.tgisinternal and tg.tgparentid = 0 and {ns} and {} and {}",
+            where not tg.tgisinternal and tg.tgparentid = 0 and {ns} and {} and {} and {trigger_function} and {kept_rel} and not {}",
             not_extension("pg_class", "c"),
-            not_platform("f.proowner")
+            not_platform("f.proowner"),
+            crate::catalog::pg_tool_trigger("tg")
         ))
         .await?
     {
@@ -1528,8 +1657,9 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
             "select format('%I', tg.tgname) as name, format('%I.%I', n.nspname, c.relname) as rel, c.oid as reloid, tg.tgenabled as enabled, tg.tgparentid as parent,
               (select p.tgenabled from pg_trigger p where p.oid = tg.tgparentid) as parent_enabled
             from pg_trigger tg join pg_class c on c.oid = tg.tgrelid join pg_namespace n on n.oid = c.relnamespace
-            where tg.tgparentid <> 0 and tg.tgenabled <> (select p.tgenabled from pg_trigger p where p.oid = tg.tgparentid) and {ns} and {}",
-            not_extension("pg_class", "c")
+            where tg.tgparentid <> 0 and tg.tgenabled <> (select p.tgenabled from pg_trigger p where p.oid = tg.tgparentid) and {ns} and {} and {kept_rel} and not {}",
+            not_extension("pg_class", "c"),
+            crate::catalog::pg_tool_trigger("tg")
         ))
         .await?
     {
@@ -1557,12 +1687,12 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
     }
 
     for r in db
-        .rows(
+        .rows(&format!(
             "select p.oid, format('%I', p.polname) as name, format('%I.%I', n.nspname, c.relname) as rel, c.oid as reloid, p.polcmd as cmd, p.polpermissive as permissive,
               (select string_agg(case when r = 0 then 'public' else quote_ident(pg_get_userbyid(r)) end, ', ' order by 1) from unnest(p.polroles) r) as roles,
               pg_get_expr(p.polqual, p.polrelid) as qual, pg_get_expr(p.polwithcheck, p.polrelid) as check
-            from pg_policy p join pg_class c on c.oid = p.polrelid join pg_namespace n on n.oid = c.relnamespace",
-        )
+            from pg_policy p join pg_class c on c.oid = p.polrelid join pg_namespace n on n.oid = c.relnamespace where {ns} and {kept_rel}",
+        ))
         .await?
     {
         let (rel, name) = (r.text("rel"), r.text("name"));
@@ -1597,7 +1727,7 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
     for r in db
         .rows(&format!(
             "select r.oid, r.ev_class, format('%I', r.rulename) as name, format('%I.%I', n.nspname, c.relname) as rel, pg_get_ruledef(r.oid, false) as def, r.rulename = '_RETURN' as view, r.ev_enabled as enabled
-            from pg_rewrite r join pg_class c on c.oid = r.ev_class join pg_namespace n on n.oid = c.relnamespace where {ns} and {}",
+            from pg_rewrite r join pg_class c on c.oid = r.ev_class join pg_namespace n on n.oid = c.relnamespace where {ns} and {} and {kept_rel}",
             project_relation("c", "n")
         ))
         .await?
@@ -1632,7 +1762,8 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
         .rows(&format!(
             "select s.oid, format('%I.%I', n.nspname, s.stxname) as name, pg_get_statisticsobjdef(s.oid) as def, s.stxrelid as rel,
               nullif(coalesce(s.stxstattarget::int, -1), -1) as target
-            from pg_statistic_ext s join pg_namespace n on n.oid = s.stxnamespace where {ns} and {}",
+            from pg_statistic_ext s join pg_namespace n on n.oid = s.stxnamespace where {ns} and {} and {}",
+            crate::catalog::on_a_kept_table("s"),
             format!("({} or {})", not_platform("s.stxowner"), not_platform_schema("n"))
         ))
         .await?
@@ -1792,19 +1923,23 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
         });
     }
 
+    let user_casts = crate::catalog::user_cast(db.is_dsql(), "c");
     for r in db
         .rows(&format!(
-            "select c.oid, format_type(c.castsource, null) as src, format_type(c.casttarget, null) as tgt, case when c.castfunc <> 0 then format('%s', c.castfunc::regprocedure) end as func,
+            "select c.oid, c.castsource, format_type(c.castsource, null) as src, format_type(c.casttarget, null) as tgt, case when c.castfunc <> 0 then format('%s', c.castfunc::regprocedure) end as func,
               c.castcontext as context, c.castmethod as method
-            from pg_cast c where c.oid >= 16384 and {} and not {}",
+            from pg_cast c where {} and {} and not {} and {}",
+            user_casts,
             not_extension("pg_cast", "c"),
-            made_with("pg_cast", "c")
+            made_with("pg_cast", "c"),
+            if platform.is_some() { "false" } else { "true" }
         ))
         .await?
     {
         let head = format!("({} as {})", r.text("src"), r.text("tgt"));
         let id = format!("cast {head}");
         ids.casts.insert(oid(&r, "oid"), id.clone());
+        cast_sources.push((id.clone(), oid(&r, "castsource")));
         let how = match (r.text("method"), r.get("func")) {
             ("f", Some(f)) => format!("with function {f}"),
             ("i", _) => "with inout".to_string(),
@@ -1828,7 +1963,7 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
             option_pairs("w.fdwoptions"),
             acl("w.fdwacl", 'F', "w.fdwowner"),
             crate::catalog::not_extension("pg_foreign_data_wrapper", "w"),
-            not_platform("w.fdwowner")
+            database_wide("w.fdwowner")
         ))
         .await?
     {
@@ -1862,7 +1997,7 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
               (select string_agg(format('%I %L', split_part(o, '=', 1), substr(o, strpos(o, '=') + 1)), ', ') from unnest(s.srvoptions) o) as options, {} as acl
             from pg_foreign_server s join pg_foreign_data_wrapper w on w.oid = s.srvfdw where {}",
             acl("s.srvacl", 'S', "s.srvowner"),
-            not_platform("s.srvowner")
+            database_wide("s.srvowner")
         ))
         .await?
     {
@@ -1887,7 +2022,7 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
               (select string_agg(quote_literal(t), ', ' order by t) from unnest(et.evttags) t) as tags
             from pg_event_trigger et where {} and {}",
             crate::catalog::not_extension("pg_event_trigger", "et"),
-            not_platform("et.evtowner")
+            database_wide("et.evtowner")
         ))
         .await?
     {
@@ -1925,26 +2060,49 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
     } else {
         ("''", "null::json", "'[]'::json")
     };
+    // Another tool's schemas and tables are in no publication's list, and another tool's publication is read as none.
+    let schemas = schemas.replace("where pn.pnpubid = p.oid)", &format!("where pn.pnpubid = p.oid and {PG_USER_NS})"));
+    let (published, tool_publication) = (crate::catalog::pg_published("c", "n"), crate::catalog::pg_tool_publication("p"));
     // Postgres 18 publishes a table's stored generated columns where a publication says so.
     let generated = if version >= 180000 { "p.pubgencols = 's'" } else { "false" };
+    // Postgres 19 publishes all sequences, and all tables but those an EXCEPT names, which it keeps among the publication's tables, marked.
+    let (all_sequences, listed_only, excepted) = if version >= 190000 {
+        ("p.puballsequences", "and not pr.prexcept", "format('%s', (select json_agg(format('%I.%I', n.nspname, c.relname) order by format('%I.%I', n.nspname, c.relname)) from pg_publication_rel pr join pg_class c on c.oid = pr.prrelid join pg_namespace n on n.oid = c.relnamespace where pr.prpubid = p.oid and pr.prexcept))")
+    } else {
+        ("false", "", "'null'")
+    };
+    // The tables of another tool's an EXCEPT of the live publication names, which a change to what it
+    // covers names again.
+    let unlisted_except = if version >= 190000 {
+        format!("format('%s', (select json_agg(format('%I.%I', n.nspname, c.relname)) from pg_publication_rel pr join pg_class c on c.oid = pr.prrelid join pg_namespace n on n.oid = c.relnamespace where pr.prpubid = p.oid and pr.prexcept and not {published}))")
+    } else {
+        "'null'".to_string()
+    };
+    let excepted = excepted.replace("and pr.prexcept))", &format!("and pr.prexcept and {published}))"));
     for r in db
         .rows(&format!(
-            "select p.oid, format('%I', p.pubname) as name, p.puballtables as all_tables, p.pubviaroot as via_root, {generated} as generated,
+            "select p.oid, format('%I', p.pubname) as name, p.puballtables as all_tables, {all_sequences} as all_sequences, {excepted} as excepted, p.pubviaroot as via_root, {generated} as generated,
               concat_ws(', ', case when p.pubinsert then 'insert' end, case when p.pubupdate then 'update' end, case when p.pubdelete then 'delete' end, case when p.pubtruncate then 'truncate' end) as publish,
-              format('%s', (select json_agg(json_build_array(format('%I.%I', n.nspname, c.relname), format('%I.%I', n.nspname, c.relname) || {columns}, {listed}) order by format('%I.%I', n.nspname, c.relname)) from pg_publication_rel pr join pg_class c on c.oid = pr.prrelid join pg_namespace n on n.oid = c.relnamespace where pr.prpubid = p.oid)) as tables,
-              format('%s', {schemas}) as schemas
-            from pg_publication p where {}",
-            not_platform("p.pubowner")
+              format('%s', (select json_agg(json_build_array(format('%I.%I', n.nspname, c.relname), format('%I.%I', n.nspname, c.relname) || {columns}, {listed}) order by format('%I.%I', n.nspname, c.relname)) from pg_publication_rel pr join pg_class c on c.oid = pr.prrelid join pg_namespace n on n.oid = c.relnamespace where pr.prpubid = p.oid {listed_only} and {published})) as tables,
+              format('%s', {schemas}) as schemas,
+              {unlisted_except} as unlisted_except
+            from pg_publication p where {} and not {tool_publication}",
+            database_wide("p.pubowner")
         ))
         .await?
     {
         let name = r.text("name");
         let tables: Vec<(String, String, Vec<String>)> = serde_json::from_str(r.text("tables")).unwrap_or_default();
         let in_schemas: Vec<String> = serde_json::from_str(r.text("schemas")).unwrap_or_default();
+        let excepted: Vec<String> = serde_json::from_str(r.text("excepted")).unwrap_or_default();
         let mut what = Vec::new();
         if r.flag("all_tables") {
-            what.push("all tables".to_string());
+            what.push(if excepted.is_empty() { "all tables".to_string() } else { format!("all tables except (table {})", excepted.iter().map(|t| format!("only {t}")).collect::<Vec<_>>().join(", ")) });
         }
+        if r.flag("all_sequences") {
+            what.push("all sequences".to_string());
+        }
+        let all = what.join(", ");
         // Each table it holds as itself alone: Postgres lists a table's inheriting children as tables
         // of their own where a publication takes them, so a table named without `only` would bring
         // children the target leaves out.
@@ -1973,10 +2131,15 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
             .iter()
             .flat_map(|(t, _, listed)| std::iter::once(format!("table {t}")).chain(listed.iter().map(move |c| format!("column {t}.{c}"))))
             .chain(in_schemas.iter().map(|n| format!("schema {n}")))
+            .chain(excepted.iter().map(|t| format!("table {t}")))
             .collect();
         let mut objects: Vec<String> = tables.iter().map(|(_, t, _)| format!("table only {t}")).collect();
         objects.extend(in_schemas.iter().map(|n| format!("tables in schema {n}")));
-        let extra = vec![format!("all {}", r.flag("all_tables")), format!("objects {}", objects.join(", ")), format!("with {}", with.join(", ")), format!("publish {}", r.text("publish"))];
+        let mut extra = vec![format!("all {all}"), format!("objects {}", objects.join(", ")), format!("with {}", with.join(", ")), format!("publish {}", r.text("publish"))];
+        let unlisted_except: Vec<String> = serde_json::from_str(r.text("unlisted_except")).unwrap_or_default();
+        if !unlisted_except.is_empty() {
+            extra.push(format!("unlisted except {}", unlisted_except.iter().map(|t| format!("only {t}")).collect::<Vec<_>>().join(", ")));
+        }
         ids.publications.insert(oid(&r, "oid"), format!("publication {name}"));
         // After the tables it names, among the last objects made.
         s.add(Object {
@@ -2156,7 +2319,7 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
         .rows(&format!(
             "select format('%s', k.classid::regclass) as cls, k.objid, o.type, o.identity, format('%I', pg_get_userbyid(k.owner)) as owner
             from ({}) k, lateral pg_identify_object(k.classid, k.objid, 0) o where k.owner <> {}",
-            crate::catalog::owned_objects(HISTORY_TABLE),
+            crate::catalog::owned_objects(),
             crate::catalog::runner()
         ))
         .await?
@@ -2235,6 +2398,169 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
                 if let Some(o) = s.objects.get_mut(&from) {
                     o.deps.insert(to);
                 }
+            }
+        }
+    }
+    // Each conversion a stored expression makes by a function of a user's, read from the expression's
+    // own tree, a `FuncExpr` whose form is a cast's, where the server records a dependency on the
+    // function: its printed text can't tell a cast from a call. Where a cast now converts that way,
+    // the expression converts by that cast, and is made after it; where none does, the cast it was
+    // made with has been replaced or dropped since, and its `::`, as the server prints it, would now
+    // convert by another, or by none, so it can't be made again.
+    let mut by_cast: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    if !db.is_dsql() {
+        for r in db
+            .rows(
+                r"select distinct format('%s', d.classid::regclass) as cls, d.objid, d.objsubid, format('%s', f.oid::regprocedure) as func, format_type(f.proargtypes[0], null) as src, format_type(m[1]::oid, null) as tgt,
+                  (select string_agg(c.oid::text, ',') from pg_cast c where c.castfunc = f.oid and c.casttarget = m[1]::oid) as casts,
+                  (select format('%s', c.castfunc::regprocedure) from pg_cast c where c.castsource = f.proargtypes[0] and c.casttarget = m[1]::oid and c.castfunc <> 0) as now
+                from pg_depend d join pg_proc f on d.refclassid = 'pg_proc'::regclass and f.oid = d.refobjid
+                cross join lateral regexp_matches(coalesce(case d.classid
+                    when 'pg_class'::regclass then (select coalesce(i.indexprs::text, '') || ' ' || coalesce(i.indpred::text, '') from pg_index i where i.indexrelid = d.objid)
+                    when 'pg_rewrite'::regclass then (select w.ev_action::text || ' ' || coalesce(w.ev_qual::text, '') from pg_rewrite w where w.oid = d.objid)
+                    when 'pg_attrdef'::regclass then (select a.adbin::text from pg_attrdef a where a.oid = d.objid)
+                    when 'pg_constraint'::regclass then (select k.conbin::text from pg_constraint k where k.oid = d.objid)
+                    when 'pg_policy'::regclass then (select coalesce(p.polqual::text, '') || ' ' || coalesce(p.polwithcheck::text, '') from pg_policy p where p.oid = d.objid)
+                    when 'pg_trigger'::regclass then (select t.tgqual::text from pg_trigger t where t.oid = d.objid)
+                    when 'pg_proc'::regclass then (select coalesce(g.prosqlbody::text, '') || ' ' || coalesce(g.proargdefaults::text, '') from pg_proc g where g.oid = d.objid)
+                    when 'pg_statistic_ext'::regclass then (select x.stxexprs::text from pg_statistic_ext x where x.oid = d.objid)
+                  end, ''), '\{FUNCEXPR :funcid ' || f.oid || ' :funcresulttype (\d+) [^{]*?:funcformat [12] ', 'g') m
+                where d.deptype = 'n' and d.objid >= 16384 and f.oid >= 16384",
+            )
+            .await?
+        {
+            let Some(id) = ids.of(r.text("cls"), oid(&r, "objid"), r.text("objsubid").parse().unwrap_or(0)) else { continue };
+            // One function may convert from several sources to one target, each a cast of its own, and
+            // an extension's cast is the extension's: every one there is stands for the conversion.
+            match r.get("casts") {
+                Some(casts) => {
+                    let made = casts.split(',').filter_map(|c| ids.of("pg_cast", c.parse().unwrap_or(0), 0));
+                    by_cast.entry(id).or_default().extend(made);
+                }
+                None => {
+                    let now = match r.get("now") {
+                        Some(now) => format!("which the cast between them has replaced with {now}"),
+                        None => "which no cast uses now".to_string(),
+                    };
+                    let why = format!("It converts {} to {} by {}, {now}, so made again it would convert another way", r.text("src"), r.text("tgt"), r.text("func"));
+                    if let Some(o) = s.objects.get_mut(&id) {
+                        o.unmakeable.get_or_insert(why);
+                    }
+                }
+            }
+        }
+    }
+    // What may convert by a cast of a user's is made after it ([`Object::casts`]): an expression that
+    // converts by it, as its tree shows, and, by a guess, an expression, column or function that holds
+    // a value of the cast's source type (it depends on the type, or on a column of it), as a cast
+    // with inout or no function leaves no record, nor does a function whose body is a string. Each
+    // guess is taken only where it closes no circle with the records and the edges taken before it,
+    // the conversions the trees show first, so that a guess never pushes out an edge a conversion
+    // needs, nor reverses an order the records give (a cast's function that calls a function of its
+    // source type).
+    // A source of an array type is known by its id once array types have theirs, above.
+    let cast_from: BTreeMap<String, String> = cast_sources.iter().filter_map(|(c, source)| ids.types.get(source).map(|t| (c.clone(), t.clone()))).collect();
+    let holds = |o: &Object| -> BTreeSet<String> {
+        let mut types: BTreeSet<String> = o.deps.clone();
+        for d in &o.deps {
+            if let Some(c) = s.objects.get(d).filter(|c| c.kind == Some(Kind::Column)) {
+                types.extend(c.deps.iter().cloned());
+            }
+        }
+        types
+    };
+    let mut edges: Vec<(String, String)> = by_cast.iter().flat_map(|(o, cs)| cs.iter().map(move |c| (o.clone(), c.clone()))).collect();
+    for o in s.objects.values() {
+        if matches!(o.kind, Some(Kind::Index | Kind::View | Kind::Constraint | Kind::Column | Kind::ColumnSetting | Kind::Policy | Kind::Trigger | Kind::Rule | Kind::Statistics | Kind::Function)) {
+            let held = holds(o);
+            edges.extend(cast_from.iter().filter(|(c, source)| **c != o.id && held.contains(*source)).map(|(c, _)| (o.id.clone(), c.clone())));
+        }
+    }
+    let reaches = |casts: &BTreeMap<String, BTreeSet<String>>, from: &str, to: &str| -> bool {
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        let mut next: Vec<&str> = vec![from];
+        while let Some(at) = next.pop() {
+            if at == to {
+                return true;
+            }
+            if !seen.insert(at) {
+                continue;
+            }
+            if let Some(o) = s.objects.get(at) {
+                next.extend(o.deps.iter().map(String::as_str));
+                if o.inline {
+                    next.extend(o.owner.as_deref());
+                }
+            }
+            next.extend(casts.get(at).into_iter().flatten().map(String::as_str));
+        }
+        false
+    };
+    let mut casts: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (o, c) in edges {
+        if !reaches(&casts, &c, &o) {
+            casts.entry(o).or_default().insert(c);
+        }
+    }
+    for (id, casts) in casts {
+        if let Some(o) = s.objects.get_mut(&id) {
+            o.casts = casts;
+        }
+    }
+    // What holds a value of a relation's row type in a stored expression, as a dependency on the
+    // type records it: on the row type itself, or on a type carrying it (an array, a domain, a range,
+    // a composite type or a table with a column of it). Postgres refuses to rewrite the relation (a
+    // change of a column's type, a column added with a default) under a view's query or a column's
+    // default that does, and under a function's SQL-standard body or argument default that does, a
+    // parameter of the row type the body reads included (14.25, 15.20, 16.16, 17.12, 18.7 and
+    // later). A function depends on the types of its arguments and result too, which its stored text
+    // names by oid only where its body or a default holds them. A generated column is made again
+    // around a change of what it reads, as its own rule says.
+    for r in db
+        .rows(
+            "with recursive edges(inner_type, outer_type) as (
+                select typelem, oid from pg_type where typelem <> 0 and typsubscript = 'array_subscript_handler'::regproc
+                union all select typbasetype, oid from pg_type where typtype = 'd'
+                union all select rngsubtype, rngtypid from pg_range
+                union all select rngtypid, rngmultitypid from pg_range
+                union all select a.atttypid, c.reltype from pg_attribute a join pg_class c on c.oid = a.attrelid where a.attnum > 0 and not a.attisdropped and c.reltype <> 0
+              ), carried(type, rel) as (
+                select reltype, oid from pg_class where reltype <> 0 and oid >= 16384
+                union select e.outer_type, c.rel from carried c join edges e on e.inner_type = c.type
+              )
+            select distinct format('%s', d.classid::regclass) as cls, d.objid, c.rel
+            from pg_depend d join carried c on d.refclassid = 'pg_type'::regclass and d.refobjid = c.type
+              left join pg_proc p on d.classid = 'pg_proc'::regclass and p.oid = d.objid
+              left join pg_attrdef ad on d.classid = 'pg_attrdef'::regclass and ad.oid = d.objid
+            where d.deptype = 'n' and d.classid in ('pg_proc'::regclass, 'pg_rewrite'::regclass, 'pg_attrdef'::regclass)
+              and not exists (select 1 from pg_attribute a where a.attrelid = ad.adrelid and a.attnum = ad.adnum and a.attgenerated <> '')
+              and (d.classid <> 'pg_proc'::regclass or concat(p.prosqlbody::text, ' ', p.proargdefaults::text) ~ (E'\\\\m' || c.type || E'\\\\M'))",
+        )
+        .await?
+    {
+        let (Some(holder), Some(rel)) = (ids.of(r.text("cls"), oid(&r, "objid"), 0), ids.of("pg_class", oid(&r, "rel"), 0)) else { continue };
+        if let Some(o) = s.objects.get_mut(&holder).filter(|o| matches!(o.kind, Some(Kind::Function | Kind::View | Kind::Rule | Kind::Column))) {
+            let line = format!("{}{rel}", super::HOLDS_ROW);
+            if !o.extra.contains(&line) {
+                o.extra.push(line);
+            }
+        }
+    }
+    // A table's copy of another's check is no object of its own, but holds what it calls: the
+    // table carries that, read off the copy itself, whichever ancestor the check came down from.
+    for r in db
+        .rows(
+            "select co.conrelid, format('%s', d.refclassid::regclass) as rcls, d.refobjid, d.refobjsubid
+            from pg_constraint co join pg_depend d on d.classid = 'pg_constraint'::regclass and d.objid = co.oid and d.deptype = 'n'
+            where co.contype = 'c' and co.coninhcount > 0 and not (d.refclassid = 'pg_class'::regclass and d.refobjid = co.conrelid) and d.refobjid >= 16384",
+        )
+        .await?
+    {
+        let (Some(table), Some(read)) = (ids.of("pg_class", oid(&r, "conrelid"), 0), ids.of(r.text("rcls"), oid(&r, "refobjid"), r.text("refobjsubid").parse().unwrap_or(0))) else { continue };
+        if let Some(o) = s.objects.get_mut(&table) {
+            let line = format!("{COPY_READS}{read}");
+            if !o.extra.contains(&line) {
+                o.extra.push(line);
             }
         }
     }
@@ -2353,8 +2679,8 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
     }
     // What names an enum's label uses it, as a default or a check does: a view, a policy, a
     // trigger's condition, an index's predicate, a function, and a partition's bound over a column
-    // of the type. A label added in the plan that one of them uses can't be added in place: Postgres
-    // refuses a value added in the transaction that uses it.
+    // of the type. A label added in the plan that one of them uses is committed before them, a
+    // migration of its own: Postgres refuses a value in the transaction that adds it.
     // The columns a partitioned table is partitioned by.
     let mut keys: BTreeSet<String> = BTreeSet::new();
     for r in db
@@ -2381,8 +2707,8 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
             }
         }
     }
-    // An enum a table is partitioned by can't be made again under it: a label its partitions use
-    // is added and committed before them, and each partition waits for the type's change.
+    // A partition of a table partitioned by an enum waits for the type's change, which commits a
+    // label its bound names before it.
     let mut keyed: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for o in s.objects.values().filter(|o| keys.contains(&o.id)) {
         for t in o.deps.iter().filter(|d| enum_type(d)) {
@@ -2403,9 +2729,6 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
         if let Some(o) = s.objects.get_mut(&id) {
             o.deps.extend(types);
         }
-    }
-    for t in keyed.into_values().flatten() {
-        uses.entry(t).or_default().push(PARTITION_KEY.to_string());
     }
     for (id, lines) in uses {
         if let Some(o) = s.objects.get_mut(&id) {
@@ -2437,11 +2760,36 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
     };
     // A composite type's attribute changes only with no column of the type: each carries the
     // columns, which its change moves through their text.
+    // A column of it a table holds from another (a child's, a partition's) moves with that one's,
+    // but a default of its own, which no cast takes to text or to the type set aside, comes off
+    // first and back after: each carried as a held column, with its default.
+    let held = |s: &Schema, ty: &str| -> Vec<String> {
+        s.objects
+            .values()
+            .filter(|c| c.kind == Some(Kind::Column) && c.deps.contains(ty) && c.owner.as_deref().is_some_and(|w| w.starts_with("table ")) && c.extra.iter().any(|l| l == "partition" || l == "inherited"))
+            .filter_map(|c| {
+                let parts = parse_column(&c.def);
+                let default = parts.default?;
+                split(&c.id).map(|(t, n)| format!("{HELD_COLUMN}{t}{SEP}{n}{SEP}{}{SEP}{default}", parts.ty))
+            })
+            .collect()
+    };
     let mut used: BTreeMap<String, String> = BTreeMap::new();
+    let mut held_by: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for a in s.objects.values().filter(|o| o.def.starts_with("composite (") || (o.kind == Some(Kind::Column) && o.owner.as_deref().is_some_and(|w| w.starts_with("type ")))) {
-        let fields = users(&s, if a.kind == Some(Kind::Type) { a.id.as_str() } else { a.owner.as_deref().unwrap_or_default() });
+        let ty = if a.kind == Some(Kind::Type) { a.id.as_str() } else { a.owner.as_deref().unwrap_or_default() };
+        let fields = users(&s, ty);
         if !fields.is_empty() {
             used.insert(a.id.clone(), format!("{USED_BY}{}", fields.join(SEP)));
+        }
+        let lines = held(&s, ty);
+        if !lines.is_empty() {
+            held_by.insert(a.id.clone(), lines);
+        }
+    }
+    for (id, lines) in held_by {
+        if let Some(o) = s.objects.get_mut(&id) {
+            o.extra.extend(lines);
         }
     }
     // A domain carries its own columns, which a change of its base type moves.
@@ -2534,6 +2882,21 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
         let rest: BTreeSet<String> = s.objects.keys().filter(|k| **k != id && k.contains(&inside)).cloned().collect();
         if let Some(o) = s.objects.get_mut(&id) {
             o.after.extend(rest);
+        }
+    }
+    // A table's revoke of what it is given as it is made takes its columns' privileges too, so a
+    // column's grant comes after it.
+    let as_made: Vec<(String, String)> = s.objects.values().filter(|o| o.extra.iter().any(|l| l == super::AS_MADE)).filter_map(|o| Some((o.owner.clone()?, o.id.clone()))).collect();
+    let column_grants: Vec<(String, String)> = s
+        .objects
+        .values()
+        .filter(|o| o.kind == Some(Kind::Grant) && o.create.iter().any(|c| c.starts_with("grant ") && c.contains(" on table ")))
+        .filter_map(|o| Some((o.id.clone(), s.objects.get(o.owner.as_ref()?).filter(|c| c.kind == Some(Kind::Column))?.owner.clone()?)))
+        .collect();
+    for (id, table) in column_grants {
+        let revokes: Vec<String> = as_made.iter().filter(|(t, _)| *t == table).map(|(_, r)| r.clone()).collect();
+        if let Some(o) = s.objects.get_mut(&id) {
+            o.after.extend(revokes);
         }
     }
     // An enum or a domain made again takes its grants, revokes, owner and comment back, which a new
@@ -2703,13 +3066,62 @@ pub fn derived_renames(current: &Schema, target: &Schema, renamed: &[(String, St
     for (old, new, old_table, new_table) in renamed {
         let related = |o: &Object| o.owner.as_deref() == Some(old_table.as_str()) || o.goes_with.as_ref().is_some_and(|c| current.objects.get(c).is_some_and(|c| c.owner.as_deref() == Some(old_table.as_str())));
         let new_rel = new_table.strip_prefix("table ").unwrap_or(new_table);
+        let old_rel = old_table.strip_prefix("table ").unwrap_or(old_table);
+        // The names the renames below give the table's constraints, which no other may be given.
+        let mut given: Vec<String> = Vec::new();
         for o in current.objects.values().filter(|o| matches!(o.kind, Some(Kind::Constraint | Kind::Index | Kind::Sequence)) && related(o)) {
             let Some((word, rest)) = o.id.split_once(' ') else { continue };
             let (prefix, name) = last(rest);
-            let wanted = crate::diff::swap_name(&name, old, new);
+            let made = renamed_name(&name, old, new);
+            let wanted = declared::quote_ident(&made);
             let at = if o.kind == Some(Kind::Constraint) { new_rel.to_string() } else { prefix.clone() };
-            if wanted == name || !target.objects.get(&format!("{word} {at}.{wanted}")).is_some_and(|t| t.kind == o.kind) {
+            // Renamed only onto what the target has under that name for the renamed table, and only
+            // where the target doesn't keep it under the name it has: an index on the table, or a
+            // sequence the same column owns or takes its default from. A name the target gives
+            // something else is let go.
+            // The table's columns that own the sequence or take values from it, under the new name.
+            let users: Vec<String> = current
+                .objects
+                .values()
+                .filter(|c| c.kind == Some(Kind::Column) && c.owner.as_deref() == Some(old_table.as_str()) && (c.deps.contains(&o.id) || o.goes_with.as_deref() == Some(c.id.as_str())))
+                .map(|c| c.id.replacen(&format!("column {old_rel}."), &format!("column {new_rel}."), 1))
+                .collect();
+            // How surely the target's object is this one: an index on the table; a sequence the column
+            // that owned it still draws from, else one another column of the table draws from, else
+            // one a column names. The name that holds it more surely wins.
+            let owner = o.goes_with.as_ref().map(|c| c.replacen(&format!("column {old_rel}."), &format!("column {new_rel}."), 1));
+            let hold = |t: &Object| -> u8 {
+                if t.kind != o.kind {
+                    return 0;
+                }
+                match o.kind {
+                    Some(Kind::Index) => u8::from(t.owner.as_deref() == Some(new_table.as_str())),
+                    // A column draws from it where it owns it or its default calls nextval on it; the
+                    // column that owned it drawing outranks another, and either a mere reference.
+                    Some(Kind::Sequence) => users
+                        .iter()
+                        .map(|u| {
+                            let column = target.objects.get(u);
+                            let refers = column.is_some_and(|c| c.deps.contains(&t.id));
+                            let draws = t.goes_with.as_deref() == Some(u.as_str()) || (refers && column.is_some_and(|c| draws_from(&c.def, &t.id)));
+                            match (draws, refers) {
+                                (true, _) if owner.as_deref() == Some(u.as_str()) => 4,
+                                (true, _) => 2,
+                                (false, true) => 1,
+                                _ => 0,
+                            }
+                        })
+                        .max()
+                        .unwrap_or(0),
+                    _ => 1,
+                }
+            };
+            let (kept, there) = (target.objects.get(&o.id).map_or(0, hold), target.objects.get(&format!("{word} {at}.{wanted}")).map_or(0, hold));
+            if made == unquoted(&name) || there == 0 || kept >= there {
                 continue;
+            }
+            if o.kind == Some(Kind::Constraint) {
+                given.push(made);
             }
             out.push(match o.kind {
                 Some(Kind::Constraint) => format!("alter table {at} rename constraint {name} to {wanted}"),
@@ -2720,39 +3132,84 @@ pub fn derived_renames(current: &Schema, target: &Schema, renamed: &[(String, St
         // Each identity's sequence, which Postgres names after the table and keeps through its
         // rename, where the target's is named after the new one. A partition's identity is its
         // parent's, with no sequence of its own.
-        let old_rel = old_table.strip_prefix("table ").unwrap_or(old_table);
         let (schema, _) = last(old_rel);
         for o in current.objects.values().filter(|o| o.kind == Some(Kind::Column) && o.owner.as_deref() == Some(old_table.as_str()) && parse_column(&o.def).identity.is_some() && !o.extra.iter().any(|l| l == "partition")) {
             let Some(column) = o.id.strip_prefix(&format!("column {old_rel}.")) else { continue };
             let Some(t) = target.objects.get(&format!("column {new_rel}.{column}")).filter(|t| parse_column(&t.def).identity.is_some()) else { continue };
             let column = column.strip_prefix('"').and_then(|c| c.strip_suffix('"')).map(|c| c.replace("\"\"", "\"")).unwrap_or_else(|| column.to_string());
-            let chosen = |table: &str| {
-                let mut name = format!("{table}_{column}_seq");
-                while name.len() > 63 {
-                    name.pop();
-                }
-                format!("{schema}.{}", declared::quote_ident(&name))
-            };
-            let (was, now) = (identity_sequence(o).unwrap_or_else(|| chosen(old)), identity_sequence(t).unwrap_or_else(|| chosen(new)));
+            let chosen = |table: &str| format!("{schema}.{}", declared::quote_ident(&declared::object_name(&unquoted(table), Some(&column), "seq")));
+            let actual = |o: &Object| o.extra.iter().find_map(|l| l.strip_prefix(IDENTITY_SEQUENCE_IS)).map(String::from).or_else(|| identity_sequence(o));
+            let (was, now) = (actual(o).unwrap_or_else(|| chosen(old)), actual(t).unwrap_or_else(|| chosen(new)));
             if was != now {
                 out.push(format!("alter sequence {was} rename to {}", last(&now).1));
             }
         }
-        // Each column's not null, which Postgres 18 names after the table too.
-        for o in current.objects.values().filter(|o| o.kind == Some(Kind::Column) && o.owner.as_deref() == Some(old_table.as_str())) {
+        // Each column's not null, which Postgres 18 names after the table too. One the target has no
+        // column for, which the plan renames or drops, takes the name Postgres would give it under
+        // the new table where Postgres named it, so that the column reads as one made there, unless
+        // a constraint of the table holds that name.
+        let columns: Vec<&Object> = current.objects.values().filter(|o| o.kind == Some(Kind::Column) && o.owner.as_deref() == Some(old_table.as_str())).collect();
+        // Its own constraints, and those it holds as copies of another table's, an inherited check's.
+        let copied: Vec<String> = current.objects.get(old_table.as_str()).map_or(vec![], |t| t.extra.iter().filter_map(|l| l.strip_prefix(COPIED_CONSTRAINT)?.split(SEP).next()).map(unquoted).collect());
+        let held = |wanted: &str| {
+            columns.iter().any(|c| not_null_name(c).is_some_and(|n| unquoted(&n) == unquoted(wanted)))
+                || copied.contains(&unquoted(wanted))
+                || current.objects.values().any(|c| c.kind == Some(Kind::Constraint) && related(c) && c.id.split_once(' ').is_some_and(|(_, rest)| unquoted(&last(rest).1) == unquoted(wanted)))
+        };
+        // A kept column's not null takes the target's name; those renames go last, after the others
+        // have let go of the names they hold, and what they give no other is given.
+        let mut kept_renames = Vec::new();
+        for o in &columns {
             let Some(column) = o.id.strip_prefix(&format!("column {old_rel}.")) else { continue };
-            let Some(name) = not_null_name(o) else { continue };
-            let wanted = crate::diff::swap_name(&name, old, new);
-            if wanted != name && target.objects.get(&format!("column {new_rel}.{column}")).and_then(not_null_name).as_deref() == Some(wanted.as_str()) {
-                out.push(format!("alter table {new_rel} rename constraint {name} to {wanted}"));
+            let (Some(name), Some(kept)) = (not_null_name(o), target.objects.get(&format!("column {new_rel}.{column}"))) else { continue };
+            let made = renamed_name(&name, old, new);
+            if made != unquoted(&name) && not_null_name(kept).is_some_and(|n| unquoted(&n) == made) {
+                kept_renames.push(format!("alter table {new_rel} rename constraint {name} to {}", declared::quote_ident(&made)));
+                given.push(made);
             }
         }
+        // One the target has no column for: the name Postgres would make, as it holds it, with a
+        // number after its label where that is held or given, as Postgres numbers it.
+        for o in &columns {
+            let Some(column) = o.id.strip_prefix(&format!("column {old_rel}.")) else { continue };
+            let Some(name) = not_null_name(o) else { continue };
+            if target.objects.contains_key(&format!("column {new_rel}.{column}")) {
+                continue;
+            }
+            let column = unquoted(column);
+            if !generated_not_null(&name, old_rel, &column) {
+                continue;
+            }
+            let made = (0..100).map(|n| not_null_named(new_rel, &column, &if n == 0 { "not_null".to_string() } else { format!("not_null{n}") })).find(|m| *m == unquoted(&name) || (!held(m) && !given.contains(m)));
+            if let Some(made) = made.filter(|m| *m != unquoted(&name)) {
+                out.push(format!("alter table {new_rel} rename constraint {name} to {}", declared::quote_ident(&made)));
+                given.push(made);
+            }
+        }
+        out.extend(kept_renames);
     }
     out
 }
 
+/// Whether a column's definition calls `nextval` on the sequence `sequence` (its id), named as the
+/// definition names it: whole, or without its schema.
+fn draws_from(def: &str, sequence: &str) -> bool {
+    static NEXTVAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"nextval\('((?:[^']|'')+)'").expect("a valid pattern"));
+    let Some(name) = sequence.strip_prefix("sequence ") else { return false };
+    let (schema, last) = split_last(name);
+    NEXTVAL.captures_iter(def).any(|c| {
+        // The argument is a string literal, a quote in it written twice.
+        let name = c[1].replace("''", "'");
+        let (s, l) = split_last(&name);
+        unquoted(l) == unquoted(last) && (s.is_empty() || unquoted(s) == unquoted(schema))
+    })
+}
+
 /// What precedes the name of an identity's sequence where it isn't the one Postgres would choose.
 const IDENTITY_SEQUENCE: &str = "identity sequence ";
+
+/// What precedes the name of an identity's sequence, whichever it is: what a table's rename renames.
+const IDENTITY_SEQUENCE_IS: &str = "sequence of the identity ";
 
 /// The name of an identity column's sequence, where Postgres wouldn't have chosen it.
 fn identity_sequence(o: &Object) -> Option<String> {
@@ -2802,7 +3259,7 @@ pub async fn inherited_renames(db: &mut Db, target: &BTreeMap<String, BTreeSet<S
         let (Some(have), Some(want)) = (now.get(rel), target.get(rel)) else { continue };
         let schema = split_last(rel).0;
         for name in have.iter().filter(|n| !want.contains(*n)) {
-            let wanted = crate::diff::swap_name(name, old, new);
+            let wanted = renamed_name(name, old, new);
             if wanted != *name && want.contains(&wanted) && !have.contains(&wanted) {
                 out.push(format!("alter index {schema}.{} rename to {}", quote(name), quote(&wanted)));
             }
@@ -2898,7 +3355,30 @@ fn grants_of(s: &mut Schema, privileges: &str, name: &str, id: Option<&str>, on:
     let implied: BTreeSet<_> = lists.get(2).cloned().flatten().unwrap_or_default().iter().map(key).collect();
     let grant = |grantee: &str, privilege: &str, grantable: bool| format!("grant {} on {on} {name} to {grantee}{}", privilege.to_lowercase(), if grantable { " with grant option" } else { "" });
     let revoke = |grantee: &str, privilege: &str| format!("revoke {} on {on} {name} from {grantee}", privilege.to_lowercase());
+    // The default privileges that give it a privilege as it is made, by the ids they are read
+    // under: its owner's, everywhere and in its schema. One the plan makes is there only after
+    // the objects it makes, which it gives nothing.
+    let class = match on {
+        "table" => Some("tables"),
+        "sequence" => Some("sequences"),
+        "function" | "procedure" => Some("functions"),
+        "type" | "domain" => Some("types"),
+        "schema" => Some("schemas"),
+        _ => None,
+    };
+    let role = if owner == "current_user" { String::new() } else { format!("for role {owner} ") };
+    let schema = if on == "schema" { None } else { schema_of(name) };
+    let giving = |grantee: &str, privilege: &str| -> BTreeSet<String> {
+        let Some(class) = class else { return BTreeSet::new() };
+        let tail = format!("grant {} on {class} to {grantee}", privilege.to_lowercase());
+        let mut out = BTreeSet::from([format!("default privileges {role}{tail}")]);
+        if let Some(schema) = schema {
+            out.insert(format!("default privileges {role}in schema {schema} {tail}"));
+        }
+        out
+    };
     for (grantee, privilege, grantable) in have.difference(&default) {
+        let inline = implied.contains(&(grantee.clone(), privilege.clone(), *grantable));
         s.add(Object {
             id: format!("grant {privilege} on {name} to {grantee}"),
             kind: Some(Kind::Grant),
@@ -2906,13 +3386,16 @@ fn grants_of(s: &mut Schema, privileges: &str, name: &str, id: Option<&str>, on:
             def: grantable.to_string(),
             create: vec![grant(grantee, privilege, *grantable)],
             drop: vec![revoke(grantee, privilege)],
-            inline: implied.contains(&(grantee.clone(), privilege.clone(), *grantable)),
+            inline,
+            after: if inline { giving(grantee, privilege) } else { BTreeSet::new() },
             ..Object::default()
         });
     }
     // What the owner's default privileges grant it as it is made, and it doesn't have: revoked
-    // after it is made, which an object already there has no need of.
-    for (grantee, privilege, grantable) in implied.iter().filter(|g| !have.contains(g) && !default.contains(g)) {
+    // after it is made, which an object already there has no need of. One it has with or without
+    // grant option is no such privilege.
+    let holds = |set: &BTreeSet<(String, String, bool)>, g: &(String, String, bool)| set.iter().any(|h| h.0 == g.0 && h.1 == g.1);
+    for (grantee, privilege, grantable) in implied.iter().filter(|g| !holds(&have, g) && !holds(&default, g)) {
         s.add(Object {
             id: format!("revoke {privilege} on {name} from {grantee}"),
             kind: Some(Kind::Grant),
@@ -2920,6 +3403,23 @@ fn grants_of(s: &mut Schema, privileges: &str, name: &str, id: Option<&str>, on:
             def: grantable.to_string(),
             create: vec![revoke(grantee, privilege)],
             drop: vec![grant(grantee, privilege, *grantable)],
+            extra: vec![super::AS_MADE.to_string()],
+            after: giving(grantee, privilege),
+            ..Object::default()
+        });
+    }
+    // What they grant it with grant option, which it has without: the option revoked after it is
+    // made, leaving the privilege.
+    for (grantee, privilege, _) in implied.iter().filter(|g| g.2 && have.contains(&(g.0.clone(), g.1.clone(), false)) && !have.contains(*g)) {
+        s.add(Object {
+            id: format!("revoke grant option for {privilege} on {name} from {grantee}"),
+            kind: Some(Kind::Grant),
+            owner: id.map(String::from),
+            def: true.to_string(),
+            create: vec![format!("revoke grant option for {} on {on} {name} from {grantee}", privilege.to_lowercase())],
+            drop: vec![grant(grantee, privilege, true)],
+            extra: vec![super::AS_MADE.to_string()],
+            after: giving(grantee, privilege),
             ..Object::default()
         });
     }
@@ -2934,6 +3434,21 @@ fn grants_of(s: &mut Schema, privileges: &str, name: &str, id: Option<&str>, on:
             ..Object::default()
         });
     }
+}
+
+/// The schema a qualified name as written (`public.t`, `"a.b".f(public.t)`) is in: what precedes
+/// its first dot outside quotes.
+fn schema_of(name: &str) -> Option<&str> {
+    let mut quoted = false;
+    for (k, c) in name.char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            '.' if !quoted => return Some(&name[..k]),
+            '(' if !quoted => return None,
+            _ => {}
+        }
+    }
+    None
 }
 
 /// One object per privilege a column grants of its own (`grant select (email) on table users to
@@ -3114,22 +3629,115 @@ fn dollar_block(body: &str) -> String {
     format!("do {tag} {body} {tag}")
 }
 
-/// Whether `name` is one Postgres gives a not null it makes on `table`'s `column`: its name for it,
-/// or with a number after where another constraint of the schema held that name.
-fn generated_not_null(name: &str, table: &str, column: &str) -> bool {
-    let name = unquoted(name);
-    let made = default_not_null(table, column);
-    name.strip_prefix(made.as_str()).is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_digit()))
+/// The columns the sequence `s` (SQL that gives it as a `regclass`) gives values to, each as its
+/// table (`rel`) and name (`attname`), whether it holds them as they are (`plain`): an identity, an
+/// integer column the sequence is owned by, or one whose default is it alone. A domain whose
+/// default calls it is a row that isn't.
+pub(crate) fn sequence_columns(s: &str) -> String {
+    let integer = "a.atttypid in ('int2'::regtype, 'int4'::regtype, 'int8'::regtype)";
+    format!(
+        "select d.refobjid::regclass as rel, a.attname, {integer} as plain from pg_depend d join pg_attribute a on a.attrelid = d.refobjid and a.attnum = d.refobjsubid \
+        where d.classid = 'pg_class'::regclass and d.objid = {s} and d.refclassid = 'pg_class'::regclass and d.deptype in ('a', 'i') \
+        union all select ad.adrelid::regclass, a.attname, {integer} and r.relkind in ('r', 'p') and pg_get_expr(ad.adbin, ad.adrelid) = format('nextval(%L::regclass)', {s}::text) \
+        from pg_depend d join pg_attrdef ad on ad.oid = d.objid join pg_attribute a on a.attrelid = ad.adrelid and a.attnum = ad.adnum join pg_class r on r.oid = ad.adrelid \
+        where d.classid = 'pg_attrdef'::regclass and d.refclassid = 'pg_class'::regclass and d.refobjid = {s} \
+        union all select null, null, false from pg_depend d where d.classid = 'pg_type'::regclass and d.refclassid = 'pg_class'::regclass and d.refobjid = {s}"
+    )
 }
 
-/// The name Postgres gives a not null it makes on a table's column, as it holds it.
-fn default_not_null(table: &str, column: &str) -> String {
-    let name = format!("{}_{}_not_null", unquoted(split_last(table).1), unquoted(column));
-    let mut end = name.len().min(63);
-    while !name.is_char_boundary(end) {
-        end -= 1;
+/// What precedes the expression that gives the sequence in the first block of `moved_to_start`, and
+/// what follows it, by which a file's hazards find the block and the sequence it reads for.
+pub(crate) const SEQUENCE_READ: (&str, &str) = ("do $reylo$ declare s regclass := ", "; goal numeric := ");
+
+/// Whether a sequence's start moved from `was` to `is` in the direction it counts.
+fn ahead(was: &str, is: &str, descending: bool) -> bool {
+    match (was.parse::<i128>(), is.parse::<i128>()) {
+        (Ok(a), Ok(b)) => if descending { b < a } else { b > a },
+        _ => false,
     }
-    name[..end].to_string()
+}
+
+/// A sequence moved forward to a `start` it hasn't reached, and past every value of each column it
+/// gives values to, but never back, which would give again a value it gave: two blocks, the first
+/// before the alter of the sequence and the second after it. The first reads the columns, each
+/// table locked against writes (not reads) until the migration commits, so that no row written
+/// after it is passed over (a table the role may not lock leaves the sequence where it is), and
+/// keeps where the sequence is to go for the second (a setting of the
+/// transaction); the second, under the alter's lock, which holds back every `nextval`, reads where
+/// the sequence stands and restarts it there, which a failed migration undoes. It moves only where
+/// each column holds the sequence's values as they are: an identity, an integer column it is owned
+/// by, or one whose default is it alone. Where one makes something else of them (`'INV-' ||
+/// nextval(…)`, a view's default, a domain's), where its rows are isn't known, and it stays where it
+/// is. A value past the rows outside the new bounds, `low` to `high`, is passed over, as rows there
+/// can't be got past.
+fn moved_to_start(sequence: &str, start: &str, increment: &str, low: &str, high: &str) -> [String; 2] {
+    let (edge, past, beyond) = if increment.starts_with('-') { ("min", "- 1", "<") } else { ("max", "+ 1", ">") };
+    let columns = sequence_columns("s");
+    let first = dollar_block(&format!(
+        "declare s regclass := {sequence}; goal numeric := {start}; reach numeric; c record; \
+        begin for c in {columns} loop if not c.plain then return; end if; \
+        begin execute format('lock table %s in share mode', c.rel); exception when insufficient_privilege then return; end; execute format('select {edge}(%I)::numeric {past} from %s', c.attname, c.rel) into reach; \
+        if reach {beyond} goal and reach between {low} and {high} then goal := reach; end if; end loop; \
+        perform set_config('reylo.sequence_goal', goal::text, true); end"
+    ));
+    let second = dollar_block(&format!(
+        "declare s regclass := {sequence}; goal numeric := nullif(current_setting('reylo.sequence_goal', true), '')::numeric; stands numeric; \
+        begin perform set_config('reylo.sequence_goal', '', true); if goal is null then return; end if; \
+        execute format('select case when is_called then last_value::numeric + ({increment}) else last_value end from %s', s) into stands; \
+        if goal {beyond} stands then execute format('alter sequence %s restart with %s', s, goal); end if; end"
+    ));
+    [first, second]
+}
+
+/// Whether `name` is one Postgres gives a not null it makes on `table`'s `column`, the column's name
+/// as Postgres holds it: its name for it, or the one it gives where another constraint of the schema
+/// held that name, with a number after its label.
+fn generated_not_null(name: &str, table: &str, column: &str) -> bool {
+    let name = unquoted(name);
+    let number = name.len() - name.bytes().rev().take_while(u8::is_ascii_digit).count();
+    name[..number].ends_with("_not_null") && not_null_named(table, column, &name[number - "not_null".len()..]) == name
+}
+
+/// The name Postgres gives a not null it makes on a table's column, the column's name and its own as
+/// Postgres holds them.
+fn default_not_null(table: &str, column: &str) -> String {
+    not_null_named(table, column, "not_null")
+}
+
+/// The name Postgres makes of a table's name, a column's and `label` (`not_null`, or `not_null1` where
+/// that was taken).
+fn not_null_named(table: &str, column: &str, label: &str) -> String {
+    declared::object_name(&unquoted(split_last(table).1), Some(column), label)
+}
+
+/// Whether `after`, a name as a line of the catalog writes it, is what a table's rename from `old` to
+/// `new` makes of `before`, under the same schema where either has one.
+pub fn renamed_as(before: &str, after: &str, old: &str, new: &str) -> bool {
+    let ((a_schema, a), (b_schema, b)) = (split_last(before), split_last(after));
+    a_schema == b_schema && renamed_name(a, old, new) == unquoted(b)
+}
+
+/// What `name`, of something on a table renamed from `old` to `new`, is to be called after it, as
+/// Postgres holds names: one Postgres made from the table's name (`users_pkey`, `users_email_key`,
+/// `users_id_seq`, `users_email_not_null1`) is made again from the new name as Postgres makes it, and
+/// any other has the old name's words in it swapped for the new.
+fn renamed_name(name: &str, old: &str, new: &str) -> String {
+    let (name, old, new) = (unquoted(name), unquoted(old), unquoted(new));
+    // The old name as it stands in `name`: whole, or shortened where Postgres shortened it.
+    for cut in (1..=old.len()).rev().filter(|&n| old.is_char_boundary(n)) {
+        let Some(rest) = name.strip_prefix(&old[..cut]).and_then(|r| r.strip_prefix('_')) else { continue };
+        let end = rest.len() - rest.bytes().rev().take_while(u8::is_ascii_digit).count();
+        let word = &rest[..end];
+        for label in ["not_null", "pkey", "fkey", "check", "excl", "idx", "seq", "key"] {
+            let columns = if word == label { Some(None) } else { word.strip_suffix(label).and_then(|c| c.strip_suffix('_')).map(Some) };
+            let Some(columns) = columns else { continue };
+            let numbered = &rest[end - label.len()..];
+            if declared::object_name(&old, columns, numbered) == name {
+                return declared::object_name(&new, columns, numbered);
+            }
+        }
+    }
+    crate::diff::swap_name(&name, &old, &new)
 }
 
 /// A name as Postgres holds it, from how it is written: a quoted one without its quotes.
@@ -3190,8 +3798,11 @@ const ATTRIBUTE: &str = "attribute of ";
 /// Whether a line an enum carries is one of its columns (its table, name, type and default), not
 /// what else it carries.
 fn is_column_line(l: &str) -> bool {
-    ![AROUND, AGAIN, USES, DOMAIN, ATTRIBUTE, PARTITION_KEY, TYPED_TABLE, HELD_COLUMN].iter().any(|p| l.starts_with(p))
+    ![AROUND, AGAIN, USES, DOMAIN, ATTRIBUTE, TYPED_TABLE, HELD_COLUMN, GENERATED_COLUMN].iter().any(|p| l.starts_with(p))
 }
+
+/// What an enum carries of a generated column of it, which the plan makes again around its change.
+const GENERATED_COLUMN: &str = "generated column ";
 
 /// What an enum carries of a column of it a table holds from another (a partition's, a child's):
 /// its table, name, type and default, the default its own.
@@ -3202,9 +3813,6 @@ const HELD_COLUMN: &str = "held column ";
 /// converted as any column, and is of the type again after: a typed table's column changes only
 /// with its type's attribute, which takes no conversion through text.
 const TYPED_TABLE: &str = "typed table ";
-
-/// What an enum a table is partitioned by carries: it can't be made again.
-const PARTITION_KEY: &str = "partition key";
 
 /// A column of a table as the table carries it: its id, what holds it (`own`, `inherited`,
 /// `partition`, `typed`), its name and the statement that adds it.
@@ -3247,7 +3855,21 @@ fn columns_joined(from: &Object, to: &Object) -> Vec<(String, String)> {
         return Vec::new();
     }
     let had: BTreeSet<&str> = from.extra.iter().filter_map(|l| l.strip_prefix(TABLE_COLUMN)?.split(SEP).next()).collect();
-    held_columns(to).into_iter().filter(|(id, _, _)| !had.contains(id.as_str())).map(|(id, _, add)| (id, add)).collect()
+    let mut joined: Vec<(String, String)> = held_columns(to).into_iter().filter(|(id, _, _)| !had.contains(id.as_str())).map(|(id, _, add)| (id, add)).collect();
+    // A table of a type, which takes no column of its own, adds those it is to have of its own as
+    // well as from another here too, once it leaves the type.
+    let of = |o: &Object| o.extra.iter().find_map(|l| l.strip_prefix("of ")).map(String::from);
+    if of(from).is_some() && of(from) != of(to) {
+        joined.extend(to.extra.iter().filter_map(|l| {
+            let f: Vec<&str> = l.strip_prefix(TABLE_COLUMN)?.split(SEP).collect();
+            let (id, held, add, from_parent) = (*f.first()?, *f.get(1)?, *f.get(3)?, f.get(5).copied().unwrap_or_default());
+            (held == "own" && from_parent == "inherited" && !had.contains(id)).then(|| (id.to_string(), add.to_string()))
+        }));
+    }
+    // A generated column after the columns it reads.
+    let generated = generated_columns(to);
+    joined.sort_by_key(|(id, _)| generated.contains(id));
+    joined
 }
 
 /// The columns a table that leaves another or a type had from it and is no longer to have, each its
@@ -3261,14 +3883,38 @@ fn columns_left(from: &Object, to: &Object) -> Vec<(String, String)> {
     let has: BTreeSet<&str> = to.extra.iter().filter_map(|l| l.strip_prefix(TABLE_COLUMN)?.split(SEP).next()).collect();
     // A generated column before the columns it reads.
     let mut left: Vec<(String, String, String)> = held_columns(from).into_iter().filter(|(id, _, _)| !has.contains(id.as_str())).collect();
-    left.sort_by_key(|(_, _, add)| !add.contains(" generated always as ("));
+    // A table made a table of a type drops its own columns it had from another as well here too:
+    // the type it then takes refuses a column of its own, and the other held them till now.
+    let of = |o: &Object| o.extra.iter().find_map(|l| l.strip_prefix("of ")).map(String::from);
+    if of(to).is_some() && of(from) != of(to) {
+        left.extend(from.extra.iter().filter_map(|l| {
+            let f: Vec<&str> = l.strip_prefix(TABLE_COLUMN)?.split(SEP).collect();
+            let (id, held, name, add, from_parent) = (*f.first()?, *f.get(1)?, *f.get(2)?, *f.get(3)?, f.get(5).copied().unwrap_or_default());
+            (held == "own" && from_parent == "inherited" && !has.contains(id)).then(|| (id.to_string(), name.to_string(), add.to_string()))
+        }));
+    }
+    let generated = generated_columns(from);
+    left.sort_by_key(|(id, _, _)| !generated.contains(id));
     left.into_iter().map(|(id, column, _)| (id, format!("alter table {name} drop column if exists {column}"))).collect()
+}
+
+/// The generated columns a table carries, by id.
+fn generated_columns(o: &Object) -> BTreeSet<String> {
+    o.extra
+        .iter()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.strip_prefix(TABLE_COLUMN)?.split(SEP).collect();
+            (f.get(7) == Some(&"generated")).then(|| f[0].to_string())
+        })
+        .collect()
 }
 
 /// A table's own constraint (its id, name and definition), and its copy of another table's (its
 /// name and definition).
 const OWN_CONSTRAINT: &str = "constraint of table ";
 const COPIED_CONSTRAINT: &str = "constraint copied to table ";
+/// What a table's copy of another's check calls, by id.
+const COPY_READS: &str = "copied check reads ";
 
 /// The constraints a table's joining or leaving another carries across, by the server's rules: one
 /// it leaves keeps its copies of the other's as its own, and one it joins takes its own that match
@@ -3451,6 +4097,15 @@ struct Column {
     not_valid: bool,
 }
 
+/// Whether changing column `from` to `to` in place sets its default again, from its text: where the
+/// default changes, or the column's type or collation does, or the function the default calls. The
+/// alterer sets it again on these terms, and a default that can't be read again is refused on them.
+fn default_set_again(from: &Object, to: &Object) -> bool {
+    let (a, b) = (parse_column(&from.def), parse_column(&to.def));
+    let calls = |def: &str| def.split_once(CALLS).map(|(_, c)| c.to_string());
+    b.default.is_some() && (a.default != b.default || a.ty != b.ty || a.collation != b.collation || calls(&from.def) != calls(&to.def))
+}
+
 fn parse_column(def: &str) -> Column {
     let mut c = Column::default();
     let mut rest = bare(def).to_string();
@@ -3594,7 +4249,7 @@ fn carried_over(from: &Object, to: &Object) -> (Vec<String>, Vec<String>) {
         }
         moved
     };
-    let (domains_before, domains_after) = domains_moved(from, to, &both);
+    let (domains_before, domains_after) = domains_moved(from, to, &both, &Moved::through_text);
     before.extend(domains_before);
     after.extend(domains_after);
     before.extend(attributes_moved(from, to));
@@ -3617,6 +4272,11 @@ impl Moved {
         self.had_default.then(|| format!("alter table {} alter column {} drop default", self.table, self.column))
     }
 
+    /// The column moved to its type again through its text: an enum's labels, or a type's own text.
+    fn through_text(&self) -> String {
+        format!("alter table {} alter column {} type {} using {}::text::{}", self.table, self.column, self.ty, self.column, self.ty)
+    }
+
     fn default_back(&self) -> Option<String> {
         (!self.default.is_empty()).then(|| format!("alter table {} alter column {} set default {}", self.table, self.column, self.default))
     }
@@ -3630,7 +4290,7 @@ fn carried(o: &Object, what: &str) -> Vec<Vec<String>> {
 /// The domains over a type made again that `from` and `to` both carry, made again as the target
 /// has them (the old set aside and dropped at the end), with their grants and comment, and their
 /// columns moved to them: the statements before the old type is dropped, and the drops.
-fn domains_moved(from: &Object, to: &Object, both: &dyn Fn(&[String], &[String]) -> Vec<Moved>) -> (Vec<String>, Vec<String>) {
+fn domains_moved(from: &Object, to: &Object, both: &dyn Fn(&[String], &[String]) -> Vec<Moved>, moving: &dyn Fn(&Moved) -> String) -> (Vec<String>, Vec<String>) {
     let (mut before, mut after) = (Vec::new(), Vec::new());
     let had = carried(from, DOMAIN);
     for d in carried(to, DOMAIN) {
@@ -3643,7 +4303,7 @@ fn domains_moved(from: &Object, to: &Object, both: &dyn Fn(&[String], &[String])
         before.extend(metadata.split(";\n").filter(|m| !m.is_empty()).map(String::from));
         for m in both(had_users, users) {
             before.extend(m.defaultless());
-            before.push(format!("alter table {} alter column {} type {} using {}::text::{}", m.table, m.column, m.ty, m.column, m.ty));
+            before.push(moving(&m));
             before.extend(m.default_back());
         }
         after.push(format!("drop domain {}", if schema.is_empty() { set_aside } else { format!("{schema}.{set_aside}") }));
@@ -3675,6 +4335,11 @@ fn attribute_columns(from: &Object, to: &Object) -> Vec<Moved> {
 /// The columns of its own a domain carries, as fields.
 fn columns_of(o: &Object) -> Vec<String> {
     o.extra.iter().find_map(|l| l.strip_prefix(COLUMNS_OF)).map(|l| l.split(SEP).map(String::from).collect()).unwrap_or_default()
+}
+
+/// A domain's base type, without its collation.
+fn domain_base(o: &Object) -> String {
+    o.extra.iter().find_map(|l| l.strip_prefix("base ")).map(|b| b.split(" collate ").next().unwrap_or(b).to_string()).unwrap_or_default()
 }
 
 /// Whether a domain's base type changes, which makes it again.
@@ -3728,6 +4393,38 @@ fn through_text(columns: &[Moved], statements: &[String]) -> Vec<String> {
     out
 }
 
+/// The defaults of a type's columns that tables hold from others (a child's, a partition's), which
+/// move with those others' columns: each taken off its own table before the move, and set back after
+/// where the target keeps it.
+fn held_defaults(from: &Object, to: &Object) -> (Vec<String>, Vec<String>) {
+    let lines = |o: &Object| -> Vec<Vec<String>> { o.extra.iter().filter_map(|l| l.strip_prefix(HELD_COLUMN)).map(|h| h.split(SEP).map(String::from).collect()).collect() };
+    let target = lines(to);
+    let (mut off, mut back) = (Vec::new(), Vec::new());
+    for h in lines(from) {
+        let [table, column, _, default] = &h[..] else { continue };
+        if default.is_empty() {
+            continue;
+        }
+        off.push(format!("alter table only {table} alter column {column} drop default"));
+        // One the target changes is the column's own change to set, after what it calls.
+        if let Some(d) = target.iter().find(|g| g.first() == Some(table) && g.get(1) == Some(column)).and_then(|g| g.get(3)).filter(|d| *d == default) {
+            back.push(format!("alter table only {table} alter column {column} set default {d}"));
+        }
+    }
+    (off, back)
+}
+
+/// `through_text` around a type's change, with the defaults of the columns tables hold from those
+/// it moves taken off before and set back after.
+fn through_text_held(from: &Object, to: &Object, statements: &[String]) -> Vec<String> {
+    let columns = columns_both(&used_by(from), &used_by(to));
+    if columns.is_empty() {
+        return through_text(&columns, statements);
+    }
+    let (off, back) = held_defaults(from, to);
+    [off, through_text(&columns, statements), back].concat()
+}
+
 /// Where a composite type's attributes would end in another order than the target's (an attribute
 /// added before others, which Postgres adds last, or several added, which the plan would add by
 /// their names), the attributes from the first out of place on, which are dropped and added again
@@ -3763,10 +4460,12 @@ fn reorder_attributes(from: &Object, to: &Object) -> Option<(Vec<String>, Vec<St
     let aside = if bare.ends_with('"') { format!("{}__old\"", bare.trim_end_matches('"')) } else { format!("{bare}__old") };
     let aside = if schema.is_empty() { aside } else { format!("{schema}.{aside}") };
     let mut out = Vec::new();
+    let (held_off, held_back) = if moved_columns.is_empty() { Default::default() } else { held_defaults(from, to) };
     // The copy is of the type as it is when this runs, after the plan drops what the target lacks.
     if !moved_columns.is_empty() {
         out.push(format!("create type {aside} as ({})", a.iter().filter(|(n, _)| bn.contains(n)).map(|(n, d)| format!("{n} {d}")).collect::<Vec<_>>().join(", ")));
     }
+    out.extend(held_off);
     for m in &moved_columns {
         out.extend(m.defaultless());
         out.push(format!("alter table {} alter column {} type {aside} using {}::text::{aside}", m.table, m.column, m.column));
@@ -3782,6 +4481,7 @@ fn reorder_attributes(from: &Object, to: &Object) -> Option<(Vec<String>, Vec<St
         out.push(format!("alter table {} alter column {} type {} using case when {} then null else row({})::{} end", m.table, m.column, m.ty, null_test(&m.column), fields.join(", "), m.ty));
         out.extend(m.default_back());
     }
+    out.extend(held_back);
     if !moved_columns.is_empty() {
         out.push(format!("drop type {aside}"));
     }
@@ -3795,13 +4495,12 @@ struct EnumChange {
     before: Vec<String>,
     after: Vec<String>,
     /// Whether the target uses a label it adds (a default, a check), which a label added in a
-    /// transaction can't be in it, as one of a type made in it can.
+    /// transaction can't be in it: the labels are added and committed before what uses them, a
+    /// migration of its own, rather than the type made again, which copies every table with a
+    /// column of it.
     used: bool,
     /// Whether a label goes or moves.
     reorders: bool,
-    /// Whether a table is partitioned by the type, which then stays: a label used is added, and
-    /// committed before what uses it, a migration of its own.
-    keyed: bool,
 }
 
 impl EnumChange {
@@ -3811,13 +4510,12 @@ impl EnumChange {
         let kept: Vec<&String> = b.iter().filter(|l| a.contains(l)).collect();
         let used = b.iter().filter(|l| !a.contains(l)).any(|l| to.extra.iter().filter(|x| !x.starts_with(AGAIN)).any(|x| names_label(x, l)));
         let reorders = kept.len() != a.len() || kept.iter().zip(&a).any(|(x, y)| *x != y);
-        let keyed = to.extra.iter().any(|l| l == PARTITION_KEY);
-        EnumChange { before: a, after: b, used, reorders, keyed }
+        EnumChange { before: a, after: b, used, reorders }
     }
 
     /// Whether the type is made again, rather than given its new labels in place.
     fn remakes(&self) -> bool {
-        (self.used && !self.keyed) || self.reorders
+        self.reorders
     }
 }
 
@@ -3848,26 +4546,93 @@ pub struct PostgresAlterer {
     pub strings: BTreeSet<String>,
     /// Every other cast the server has, made only when written (`::`).
     pub explicit: BTreeSet<(String, String)>,
+    /// The enums and domains of the schema a plan starts from and of the one it reaches.
+    pub types: std::cell::RefCell<[BTreeMap<String, TypeOf>; 2]>,
+}
+
+/// What a type a column's values convert by is: an enum, whose values convert to another enum's by
+/// their labels, or a domain, whose values are those of its base type.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TypeOf {
+    Enum,
+    Domain(String),
+}
+
+/// How a column's values of one type become another's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Conversion {
+    /// The server converts them itself, in assignment: no `using`.
+    Assigned,
+    /// By a cast the server has, written.
+    Cast,
+    /// Through their text, which the server has no cast for: kept only from one enum to another,
+    /// by its labels; any other pair `narrows` refuses, since the text of a value need not mean
+    /// the same as the other type (an integer of milliseconds read as seconds of an interval).
+    Text,
 }
 
 impl PostgresAlterer {
-    /// The casts the server behind `db` makes in assignment.
+    /// The casts the server behind `db` makes in assignment, named as the schema's columns name
+    /// their types: read under an empty search_path, which qualifies every type outside pg_catalog.
     pub async fn read(db: &mut Db, version: i64) -> Result<PostgresAlterer, Error> {
-        let rows = db.rows("select format_type(castsource, null) as s, format_type(casttarget, null) as t, castcontext as c from pg_cast").await?;
+        db.exec("set search_path = ''").await?;
+        let read = async {
+            let rows = db.rows("select format_type(castsource, null) as s, format_type(casttarget, null) as t, castcontext as c from pg_cast").await?;
+            let strings = db.rows("select format_type(oid, null) as t from pg_type where typcategory = 'S'").await?;
+            Ok::<_, Error>((rows, strings))
+        }
+        .await;
+        db.exec("reset search_path").await?;
+        let (rows, strings) = read?;
         let assignment = rows.iter().filter(|r| r.text("c") != "e").map(|r| (r.text("s").to_string(), r.text("t").to_string())).collect();
         let explicit = rows.iter().filter(|r| r.text("c") == "e").map(|r| (r.text("s").to_string(), r.text("t").to_string())).collect();
-        let strings = db.rows("select format_type(oid, null) as t from pg_type where typcategory = 'S'").await?.iter().map(|r| r.text("t").to_string()).collect();
-        Ok(PostgresAlterer { version, assignment, strings, explicit })
+        let strings = strings.iter().map(|r| r.text("t").to_string()).collect();
+        Ok(PostgresAlterer { version, assignment, strings, explicit, types: Default::default() })
     }
 
-    /// Whether a written cast takes a value of type `from` to `to`: one the server has, or the
-    /// conversion of a string type's text into any type.
-    fn casts(&self, from: &str, to: &str) -> bool {
-        static MODIFIER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\(\d+(,\d+)?\)").expect("a valid pattern"));
-        let bare = |t: &str| MODIFIER.replace_all(t, "").into_owned();
-        let (from, to) = (bare(from), bare(to));
+    /// A type as its values are, with whether it is an enum: a domain as the type under it, as far
+    /// down as domains go, in the schema the plan starts from or (`target`) the one it reaches.
+    fn underlying(&self, ty: &str, target: bool) -> (String, bool) {
+        let types = self.types.borrow();
+        let known = &types[usize::from(target)];
+        let (mut element, mut array) = (ty.to_string(), false);
+        let mut is_enum = false;
+        for _ in 0..=known.len() {
+            // A domain over an array is an array of the array's element.
+            if let Some(e) = element.strip_suffix("[]") {
+                element = e.to_string();
+                array = true;
+            }
+            match known.get(&element) {
+                Some(TypeOf::Domain(base)) => element = base.clone(),
+                Some(TypeOf::Enum) => {
+                    is_enum = true;
+                    break;
+                }
+                None => break,
+            }
+        }
+        if array {
+            element.push_str("[]");
+        }
+        (element, is_enum)
+    }
+
+    /// How a column's values of type `from` become `to`. The same type with another modifier
+    /// (`varchar(10)`, PostGIS's `geometry(Point,4326)`, an interval's fields) is assigned, the server
+    /// checking each value against it.
+    fn conversion(&self, from: &str, to: &str) -> Conversion {
+        let ((from, _), (to, _)) = (self.underlying(from, false), self.underlying(to, true));
+        let (from, to) = (unmodified(&from), unmodified(&to));
         let (from_elem, to_elem) = (from.trim_end_matches("[]"), to.trim_end_matches("[]"));
-        self.assigns(&from, &to) || self.strings.contains(from_elem) || self.explicit.contains(&(from_elem.to_string(), to_elem.to_string()))
+        let assigns = from.ends_with("[]") == to.ends_with("[]") && (from_elem == to_elem || self.strings.contains(to_elem) || self.assignment.contains(&(from_elem.to_string(), to_elem.to_string())));
+        if assigns {
+            Conversion::Assigned
+        } else if self.strings.contains(from_elem) || self.explicit.contains(&(from_elem.to_string(), to_elem.to_string())) || self.assignment.contains(&(from_elem.to_string(), to_elem.to_string())) {
+            Conversion::Cast
+        } else {
+            Conversion::Text
+        }
     }
 
     /// Whether a column of type `from` becomes `to` without an explicit cast: the same type with
@@ -3875,15 +4640,97 @@ impl PostgresAlterer {
     /// That conversion refuses a value the new type cannot hold (a string too long for its
     /// `varchar(n)`, an integer out of range), where an explicit cast would cut it to fit.
     fn assigns(&self, from: &str, to: &str) -> bool {
-        static MODIFIER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\(\d+(,\d+)?\)").expect("a valid pattern"));
-        let bare = |t: &str| MODIFIER.replace_all(t, "").into_owned();
-        let (from, to) = (bare(from), bare(to));
-        let (from_elem, to_elem) = (from.trim_end_matches("[]"), to.trim_end_matches("[]"));
-        if from.ends_with("[]") != to.ends_with("[]") {
-            return false;
-        }
-        from_elem == to_elem || self.strings.contains(to_elem) || self.assignment.contains(&(from_elem.to_string(), to_elem.to_string()))
+        self.conversion(from, to) == Conversion::Assigned
     }
+
+    /// Where the server has no cast from `from` to `to`, and the values would go through their text
+    /// with no meaning to keep, what that loses, as `narrows` says it. One enum's labels go to
+    /// another's: a value with no label there fails the change.
+    fn no_cast(&self, from: &str, to: &str) -> Option<String> {
+        let ((x, x_enum), (y, y_enum)) = (self.underlying(from, false), self.underlying(to, true));
+        let enums = x_enum && y_enum && x.ends_with("[]") == y.ends_with("[]");
+        (self.conversion(from, to) == Conversion::Text && !enums).then(|| super::NO_CAST.to_string())
+    }
+
+    /// What a change of a column's values from `from` to `to` loses without failing, written after
+    /// the types: a narrower type (a domain's base type's), or their text with no cast.
+    fn loss(&self, from: &str, to: &str) -> Option<String> {
+        let (x, y) = (self.underlying(from, false).0, self.underlying(to, true).0);
+        super::narrowing(&type_class(&x), &type_class(&y)).map(|why| format!("which {why}")).or_else(|| self.no_cast(from, to))
+    }
+}
+
+/// A type without its modifier, as `pg_cast` names it: `numeric(10,2)` as `numeric`, PostGIS's
+/// `geometry(Point,4326)` as `geometry`, `timestamp(3) with time zone` as `timestamp with time zone`,
+/// and an interval of some fields (`interval day`, `interval second(3)`) as `interval`.
+fn unmodified(ty: &str) -> String {
+    static MODIFIER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\([^()]*\)").expect("a valid pattern"));
+    static INTERVAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^interval [a-z ]+").expect("a valid pattern"));
+    let ty = MODIFIER.replace_all(ty, "").into_owned();
+    let array = if ty.ends_with("[]") { "[]" } else { "" };
+    let element = ty.trim_end_matches("[]");
+    if INTERVAL.is_match(element) {
+        return format!("interval{array}");
+    }
+    ty
+}
+
+/// Whether every value of the Postgres type `from` is one of `to` as it is, as format_type writes
+/// them, so that converting a column refuses none: a string or bit string no longer than its new
+/// length, a numeric with as many digits each side of the point, a time or interval of any
+/// precision, a wider integer or float, an integer in a float or a numeric of its digits, and any
+/// value as a string type with no length (`strings`), which takes its text.
+fn holds_every(from: &str, to: &str, strings: &BTreeSet<String>) -> bool {
+    if from == to {
+        return true;
+    }
+    match (from.strip_suffix("[]"), to.strip_suffix("[]")) {
+        (Some(f), Some(t)) => return holds_every(f, t, strings),
+        (None, None) => {}
+        _ => return false,
+    }
+    let (f, t) = (unmodified(from), unmodified(to));
+    if t == to && strings.contains(&t) {
+        return true;
+    }
+    let (Some(m), Some(n)) = (modifiers(from), modifiers(to)) else { return false };
+    // Whether a numeric of `whole` digits before the point and `scale` after fits the new numeric.
+    let numeric_fits = |whole: i64, scale: i64| match n.as_slice() {
+        [] => true,
+        [p] => scale == 0 && *p >= whole,
+        [p, s] => *s >= scale && p - s >= whole,
+        _ => false,
+    };
+    if f == t {
+        return match t.as_str() {
+            "character varying" | "character" | "bit varying" => match (m.as_slice(), n.as_slice()) {
+                ([a], [b]) => b >= a,
+                (_, []) => t != "character",
+                _ => false,
+            },
+            "numeric" => match m.as_slice() {
+                [p] => numeric_fits(*p, 0),
+                [p, s] => numeric_fits(p - s, *s),
+                _ => n.is_empty(),
+            },
+            "timestamp with time zone" | "timestamp without time zone" | "time with time zone" | "time without time zone" | "interval" => true,
+            _ => false,
+        };
+    }
+    match (type_class(from), type_class(to)) {
+        (TypeClass::Int(p), TypeClass::Int(q)) | (TypeClass::Float(p), TypeClass::Float(q)) => p <= q,
+        (TypeClass::Int(_), TypeClass::Float(_)) => true,
+        (TypeClass::Int(bits), TypeClass::Numeric(_)) => numeric_fits(if bits <= 16 { 5 } else if bits <= 32 { 10 } else { 19 }, 0),
+        _ => false,
+    }
+}
+
+/// The numbers in a type's modifier, `[10, 2]` of `numeric(10,2)`, none for a type without one; None
+/// where it holds anything but numbers (PostGIS's `geometry(Point,4326)`).
+fn modifiers(ty: &str) -> Option<Vec<i64>> {
+    let Some((_, rest)) = ty.split_once('(') else { return Some(Vec::new()) };
+    let inside = rest.split(')').next()?;
+    inside.split(',').map(|n| n.trim().parse::<i64>().ok()).collect()
 }
 
 /// A Postgres column type, as format_type writes it, for a change that may lose values.
@@ -3904,7 +4751,7 @@ fn type_class(ty: &str) -> TypeClass {
         "numeric" => TypeClass::Numeric(params.map(|(_, s)| s.unwrap_or(0))),
         "date" => TypeClass::Date,
         "timestamp with time zone" | "timestamp without time zone" => TypeClass::Timestamp { zone: base.ends_with("with time zone"), precision: params.map_or(6, |(p, _)| p) },
-        "time with time zone" | "time without time zone" => TypeClass::Time { precision: params.map_or(6, |(p, _)| p) },
+        "time with time zone" | "time without time zone" => TypeClass::Time { zone: base.ends_with("with time zone"), precision: params.map_or(6, |(p, _)| p) },
         "text" | "character varying" | "character" | "name" | "citext" | "\"char\"" => TypeClass::Text,
         "json" => TypeClass::Json,
         "jsonb" => TypeClass::Jsonb,
@@ -3915,6 +4762,14 @@ fn type_class(ty: &str) -> TypeClass {
 }
 
 impl Alterer for PostgresAlterer {
+    fn reads_again(&self, from: &Object, to: &Object) -> bool {
+        match to.kind {
+            // A NOT NULL added leaves a column's expressions as the server stored them.
+            Some(Kind::Column) => default_set_again(from, to) || parse_column(&from.def).generated != parse_column(&to.def).generated,
+            _ => true,
+        }
+    }
+
     /// A SQL function's body is checked as it's made, against the functions, procedures and
     /// operators it calls, but the server records none of what it calls (a `begin atomic` body
     /// aside), so where the plan makes those too it can't put them first. Its bodies are checked when
@@ -3923,6 +4778,20 @@ impl Alterer for PostgresAlterer {
         static ROUTINE: std::sync::LazyLock<regex::Regex> =
             std::sync::LazyLock::new(|| regex::Regex::new(r"(?is)^create\s+(or\s+replace\s+)?(function|procedure|operator)\b").expect("a valid pattern"));
         static SQL_BODY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?is)\blanguage\s+sql\b").expect("a valid pattern"));
+        // A transaction of nothing but new enum labels joins the one before it, which they need not
+        // wait for: the labels of two enums the plan uses commit together, one migration before
+        // what uses them.
+        let mut k = 0;
+        while let Some(at) = statements[k..].iter().position(|s| s == super::COMMIT).map(|p| p + k) {
+            let end = statements[at + 1..].iter().position(|s| s == super::COMMIT).map(|p| p + at + 1);
+            let labels_only = end.is_some_and(|end| end > at + 1 && statements[at + 1..end].iter().all(|s| s.starts_with("--") || (s.starts_with("alter type ") && s.contains(" add value "))));
+            if labels_only {
+                statements.remove(at);
+                k = at;
+            } else {
+                k = at + 1;
+            }
+        }
         let checked = |s: &String| ROUTINE.is_match(s) && SQL_BODY.is_match(s) && !s.to_ascii_lowercase().contains("begin atomic");
         // One alone may read what the plan drops later or never makes (a table `schema.sql` dropped
         // after it), which the server checked as `schema.sql` ran.
@@ -3935,15 +4804,121 @@ impl Alterer for PostgresAlterer {
 
     fn narrows(&self, from: &Object, to: &Object) -> Option<String> {
         let (a, b) = (parse_column(&from.def).ty, parse_column(&to.def).ty);
+        // A domain's values are its base type's, an array's or not.
+        let (ua, ub) = (self.underlying(&a, false).0, self.underlying(&b, true).0);
         // An array's elements change as values of their type do, a value made an array of one
         // among them.
-        if a.ends_with("[]") && !b.ends_with("[]") {
+        if ua.ends_with("[]") && !ub.ends_with("[]") {
             return Some(format!("changes from {a} to {b}, which keeps only each array's first element"));
         }
         let element = |t: &str| t.strip_suffix("[]").unwrap_or(t).to_string();
-        let (x, y) = if b.ends_with("[]") { (element(&a), element(&b)) } else { (a.clone(), b.clone()) };
-        let why = super::narrowing(&type_class(&x), &type_class(&y))?;
-        Some(format!("changes from {a} to {b}, which {why}"))
+        let (x, y) = if ub.ends_with("[]") { (element(&ua), element(&ub)) } else { (ua, ub) };
+        let why = self.loss(&x, &y)?;
+        Some(format!("changes from {a} to {b}, {why}"))
+    }
+
+    fn refuses(&self, from: &Object, to: &Object) -> Option<String> {
+        if from.kind != Some(Kind::Column) {
+            return None;
+        }
+        let (a, b) = (parse_column(&from.def).ty, parse_column(&to.def).ty);
+        if a == b {
+            return None;
+        }
+        // A domain's values are its base type's, and a domain's checks may refuse one its base takes.
+        let (x, y) = (self.underlying(&a, false).0, self.underlying(&b, true).0);
+        (y != b || !holds_every(&x, &y, &self.strings)).then(|| format!("from {a} to {b}"))
+    }
+
+    fn refuses_columns(&self, from: &Object, to: &Object) -> Vec<String> {
+        let named = |moved: Vec<Moved>| moved.into_iter().map(|m| format!("column {}.{}", m.table, m.column)).collect::<Vec<_>>();
+        if from.kind == Some(Kind::Type) && from.def.starts_with("enum (") && to.def.starts_with("enum (") {
+            // An enum made again moves its columns to it by their labels, which one it drops fails;
+            // one that only adds or moves labels holds every value.
+            let change = EnumChange::of(from, to);
+            if !change.before.iter().any(|l| !change.after.contains(l)) {
+                return Vec::new();
+            }
+            let own = |o: &Object| -> Vec<String> { o.extra.iter().filter(|l| is_column_line(l)).flat_map(|l| l.split(SEP).map(String::from)).collect() };
+            let mut columns = self.converts(from, to);
+            columns.extend(named(columns_both(&own(from), &own(to))));
+            return columns;
+        }
+        let mut columns = self.converts(from, to);
+        // A domain's new check or not null is checked on the columns of its own too.
+        if from.kind == Some(Kind::Type) && domain_validates(from, to) {
+            columns.extend(named(columns_both(&columns_of(from), &columns_of(to))));
+        }
+        columns
+    }
+
+    fn narrows_columns(&self, from: &Object, to: &Object) -> Vec<(String, String)> {
+        // A domain's base type changing converts its columns' values as theirs would.
+        if !domain_rebased(from, to) {
+            return Vec::new();
+        }
+        let (a, b) = (domain_base(from), domain_base(to));
+        let name = to.id.strip_prefix("type ").unwrap_or(&to.id);
+        // The columns that held its values, by their names before the change (one the change also
+        // renames is the planner's to follow): its own and those of the domains over it, which move
+        // as its values convert, and those of the composite types with an attribute of it, which
+        // move through their text, so that even a cast the server has isn't what converts them.
+        let names = |l: &[String]| -> Vec<String> { l.chunks(4).filter(|c| c.len() == 4).map(|c| format!("column {}.{}", c[0], c[1])).collect() };
+        let mut converted = names(&columns_of(from));
+        let remade = carried(to, DOMAIN);
+        for h in carried(from, DOMAIN) {
+            if let [domain, _, _, users @ ..] = &h[..] {
+                if remade.iter().any(|d| d.first() == Some(domain)) {
+                    converted.extend(names(users));
+                }
+            }
+        }
+        let attributes = carried(to, ATTRIBUTE);
+        let in_text: Vec<String> = carried(from, ATTRIBUTE).iter().filter(|h| attributes.iter().any(|a| a.get(..2) == h.get(..2))).flat_map(|h| names(h.get(3..).unwrap_or_default())).collect();
+        let why = self.loss(&a, &b);
+        // Through text, a new base type reads the old one's text with its own input, which needn't
+        // take it (money's `$12.34` as numeric) or mean the same (a real's shortest decimal read as
+        // a double, a time's offset dropped): it does from one enum's labels to another's, and for
+        // the widenings whose text the wider type reads exactly, which are the ones taken.
+        let ((x, x_enum), (y, y_enum)) = (self.underlying(&a, false), self.underlying(&b, true));
+        let strings = ["text", "character varying"];
+        // A length or a scale on the new type cuts what its input reads (`'abc '` as `varchar(3)`).
+        let widens = unmodified(&y) == y && match (type_class(&x), type_class(&y)) {
+            (TypeClass::Int(p), TypeClass::Int(q)) => p <= q,
+            (TypeClass::Int(_) | TypeClass::Numeric(_), TypeClass::Numeric(_)) => true,
+            (TypeClass::Text, TypeClass::Text) => strings.contains(&unmodified(&x).as_str()) && strings.contains(&unmodified(&y).as_str()),
+            _ => false,
+        };
+        let keeps = x == y || (x_enum && y_enum && x.ends_with("[]") == y.ends_with("[]")) || widens;
+        let why_in_text = why.clone().or_else(|| (!keeps).then(|| super::THROUGH_TEXT.to_string()));
+        let mut out: Vec<(String, String)> = Vec::new();
+        for (columns, why) in [(converted, why), (in_text, why_in_text)] {
+            let Some(why) = why else { continue };
+            for id in columns {
+                if !out.iter().any(|(c, _)| *c == id) {
+                    out.push((id, format!("changes from {a} to {b} with its domain {name}, {why}")));
+                }
+            }
+        }
+        out
+    }
+
+    fn know(&self, from: &Schema, to: &Schema) {
+        let types = |s: &Schema| -> BTreeMap<String, TypeOf> {
+            s.objects
+                .values()
+                .filter(|o| o.kind == Some(Kind::Type))
+                .filter_map(|o| {
+                    let name = o.id.strip_prefix("type ")?.to_string();
+                    if o.def.starts_with("enum (") {
+                        return Some((name, TypeOf::Enum));
+                    }
+                    let base = o.def.starts_with("domain ").then(|| o.extra.iter().find_map(|l| l.strip_prefix("base ")))??;
+                    Some((name, TypeOf::Domain(base.split(" collate ").next().unwrap_or(base).to_string())))
+                })
+                .collect()
+        };
+        *self.types.borrow_mut() = [types(from), types(to)];
     }
 
     fn remakes(&self, from: &Object, to: &Object) -> bool {
@@ -4048,7 +5023,36 @@ impl Alterer for PostgresAlterer {
         let columns: Vec<String> = to.extra.iter().filter_map(|l| l.strip_prefix(TABLE_COLUMN)?.split(SEP).nth(2)).map(String::from).collect();
         let mut out: Vec<String> = parents.iter().flat_map(|p| copies.iter().map(move |c| format!("constraint {p}.{c}"))).collect();
         out.extend(parents.iter().flat_map(|p| columns.iter().map(move |c| format!("column {p}.{c}"))));
+        // A parent's check may be a copy itself, of an ancestor's: what the copies call, as the
+        // target records them, is made first too.
+        out.extend(to.extra.iter().filter_map(|l| l.strip_prefix(COPY_READS)).map(String::from));
         out
+    }
+
+    fn copies_read(&self, from: &Object, to: &Object) -> Vec<String> {
+        // A table that leaves a parent drops its copies of the parent's checks after it leaves. One
+        // it added itself before it joined is its own as well, which the parent's drop leaves: what
+        // the check calls, as the copy's own records say, goes after the table's change.
+        if from.kind != Some(Kind::Table) || !joins_or_leaves(from, to).1 {
+            return Vec::new();
+        }
+        from.extra.iter().filter_map(|l| l.strip_prefix(COPY_READS)).map(String::from).collect()
+    }
+
+    fn binds(&self, from: &Object, to: &Object) -> bool {
+        // A table made a table of a type, whose columns then change only with the type's attributes.
+        let of = |o: &Object| o.extra.iter().find_map(|l| l.strip_prefix("of ")).map(String::from);
+        to.kind == Some(Kind::Table) && of(to).is_some() && of(from) != of(to)
+    }
+
+    fn loses(&self, from: &Object, to: &Object) -> Vec<String> {
+        // A table that leaves another drops itself the columns it had from it that the target
+        // lacks, with their values; a generated column's are its expression's, which go with none.
+        if from.kind != Some(Kind::Table) {
+            return Vec::new();
+        }
+        let generated = generated_columns(from);
+        columns_left(from, to).into_iter().map(|(id, _)| id).filter(|id| !generated.contains(id)).collect()
     }
 
     fn releases(&self, from: &Object, to: &Object) -> bool {
@@ -4121,7 +5125,9 @@ impl Alterer for PostgresAlterer {
         let only = if (to.extra.iter().any(|l| l == "partitioned") && parse_column(&from.def).ty == parse_column(&to.def).ty) || to.extra.iter().any(|l| l == INHERITED_FROM) { "only " } else { "" };
         let at = format!("alter table {only}{table} alter column {name}");
         let drop = parse_column(&from.def).default.map(|_| format!("{at} drop default"));
-        let set = parse_column(&to.def).default.map(|d| format!("{at} set default {d}"));
+        // Set under the name the column has then, where the plan renames it.
+        let now = format!("alter table {only}{} alter column {}", to.owner.as_deref()?.strip_prefix("table ")?, super::last_written(to.id.strip_prefix("column ")?));
+        let set = parse_column(&to.def).default.map(|d| format!("{now} set default {d}"));
         Some((drop.into_iter().collect(), set.into_iter().collect()))
     }
 
@@ -4151,6 +5157,52 @@ impl Alterer for PostgresAlterer {
         Some(out)
     }
 
+    fn renamed_under(&self, from: &Object, renamed: &BTreeMap<String, String>) -> Option<String> {
+        if !matches!(from.kind, Some(Kind::Constraint | Kind::Index)) {
+            return None;
+        }
+        let own = from.owner.as_deref()?.strip_prefix("table ")?;
+        // A foreign key's referenced columns are another table's, which it depends on, or its own
+        // table's where it names that; else a table the plan doesn't read, whose names it can't tell.
+        let referenced = from.deps.iter().filter_map(|d| column_of(d)).map(|(t, _)| t).find(|t| t != own).or_else(|| references(&from.def).is_none_or(|r| r == own || own.ends_with(&format!(".{r}"))).then(|| own.to_string()));
+        let names = |table: &str| -> BTreeMap<String, String> { renamed.iter().filter_map(|(old, new)| Some((column_of(old)?, column_of(new)?))).filter(|((t, _), _)| t == table).map(|((_, old), (_, new))| (catalog_name(&old), new)).collect() };
+        renamed_key(&from.def, &names(own), referenced.map(|r| names(&r)).as_ref())
+    }
+
+    fn fills(&self, column: &Object, schema: &Schema) -> bool {
+        // The server fills each row with the column's value as it adds one with a default, an
+        // identity or a generated expression, a constant default included, or of a domain with a
+        // default or a constraint, its base domains' included.
+        fn constrained(schema: &Schema, id: &str) -> bool {
+            schema.objects.get(id).filter(|t| t.def.starts_with("domain ")).is_some_and(|t| t.extra.iter().any(|l| l.starts_with("default ") || l.starts_with("check ") || l == "not null") || t.deps.iter().any(|d| constrained(schema, d)))
+        }
+        let c = parse_column(&column.def);
+        column.kind == Some(Kind::Column) && (c.default.is_some() || c.identity.is_some() || c.generated.is_some() || column.deps.iter().any(|d| constrained(schema, d)))
+    }
+
+    fn validates(&self, from: &Object, to: &Object) -> bool {
+        domain_validates(from, to)
+    }
+
+    fn keeps_values(&self, from: &Object, to: &Object) -> bool {
+        // A default, a not null and an identity change no value the column holds.
+        let values = |def: &str| {
+            let c = parse_column(def);
+            (c.ty, c.collation, c.generated)
+        };
+        from.kind == Some(Kind::Column) && values(&from.def) == values(&to.def)
+    }
+
+    fn keeps(&self, from: &Object, to: &Object) -> bool {
+        // A foreign key, alike but for stored expressions its columns lose, which keep their values.
+        let parts = |def: &str| -> (String, Vec<String>) {
+            let mut parts = def.split("\n-- computes ").map(String::from);
+            (parts.next().unwrap_or_default(), parts.collect())
+        };
+        let ((a, was), (b, is)) = (parts(&from.def), parts(&to.def));
+        from.kind == Some(Kind::Constraint) && a.starts_with("FOREIGN KEY") && a == b && is.len() < was.len() && is.iter().all(|e| was.contains(e))
+    }
+
     fn alter(&self, from: &Object, to: &Object) -> Option<Vec<String>> {
         let (table, name) = match to.kind? {
             Kind::Column => {
@@ -4173,7 +5225,7 @@ impl Alterer for PostgresAlterer {
                 let a = parse_column(&from.def);
                 let tables: Vec<&str> = to.extra.iter().filter_map(|l| l.strip_prefix(TYPED_TABLE)?.split_once(SEP)).map(|(t, _)| t).filter(|t| from.extra.iter().any(|l| l.strip_prefix(TYPED_TABLE).is_some_and(|f| f.split(SEP).next() == Some(*t)))).collect();
                 if !cascade.is_empty() && !tables.is_empty() && a.ty != b.ty && !self.assigns(&a.ty, &b.ty) {
-                    let value = if self.casts(&a.ty, &b.ty) { format!("{name}::{}", b.ty) } else { format!("{name}::text::{}", b.ty) };
+                    let value = if self.conversion(&a.ty, &b.ty) == Conversion::Cast { format!("{name}::{}", b.ty) } else { format!("{name}::text::{}", b.ty) };
                     let mut out: Vec<String> = tables.iter().map(|t| format!("alter table {t} not of")).collect();
                     // Its default, which the conversion takes no `using` to, goes first: the column's
                     // own change sets the target's after.
@@ -4182,9 +5234,9 @@ impl Alterer for PostgresAlterer {
                     out.extend(tables.iter().map(|t| format!("alter table {t} alter column {name} type {}{collate} using {value}", b.ty)));
                     out.push(format!("alter type {ty} alter attribute {name} type {}{collate}", b.ty));
                     out.extend(tables.iter().map(|t| format!("alter table {t} of {ty}")));
-                    return Some(through_text(&columns_both(&used_by(from), &used_by(to)), &out));
+                    return Some(through_text_held(from, to, &out));
                 }
-                Some(through_text(&columns_both(&used_by(from), &used_by(to)), &[format!("alter type {ty} alter attribute {name} type {}{collate}{cascade}", b.ty)]))
+                Some(through_text_held(from, to, &[format!("alter type {ty} alter attribute {name} type {}{collate}{cascade}", b.ty)]))
             }
             // A partition's column changes with its parent's, but for a default or a not null of
             // its own, set after the parent's.
@@ -4214,7 +5266,10 @@ impl Alterer for PostgresAlterer {
                     (x, Some(y)) if x.as_ref() != Some(y) || a.ty != b.ty => out.push(format!("{at} set default {y}")),
                     _ => {}
                 }
-                if a.not_null != b.not_null {
+                // A not null a parent gave, on a table that leaves its parents, goes with the table's
+                // change, once it leaves.
+                let left = from.extra.iter().any(|l| l == "inherited") && !to.extra.iter().any(|l| l.starts_with(TABLE_PARENTS));
+                if a.not_null != b.not_null && !(left && !b.not_null) {
                     out.push(format!("{at} {} not null", if b.not_null { "set" } else { "drop" }));
                 }
                 Some(out)
@@ -4293,7 +5348,6 @@ impl Alterer for PostgresAlterer {
                 if recalls && a.generated.is_some() && a.generated == b.generated {
                     return None;
                 }
-                let reset = type_changes || recalls;
                 if a.identity.is_some() && b.identity.is_none() {
                     out.push(format!("{at} drop identity"));
                 }
@@ -4312,43 +5366,44 @@ impl Alterer for PostgresAlterer {
                 if type_changes {
                     out.extend(unmake);
                     let collate = b.collation.as_deref().map(|c| format!(" collate {c}")).unwrap_or_default();
-                    let element = b.ty.strip_suffix("[]").filter(|_| !a.ty.ends_with("[]"));
-                    let first = a.ty.strip_suffix("[]").filter(|_| !b.ty.ends_with("[]"));
+                    // A domain's values are its base type's, an array's or not.
+                    let (ua, ub) = (self.underlying(&a.ty, false).0, self.underlying(&b.ty, true).0);
+                    let element = ub.strip_suffix("[]").filter(|_| !ua.ends_with("[]"));
+                    let first = ua.strip_suffix("[]").filter(|_| !ub.ends_with("[]"));
                     if let Some(from_element) = first {
                         // An array becomes its first element, which `narrows` says loses the rest.
                         let first = first_element(&name);
-                        let value = if self.assigns(from_element, &b.ty) {
-                            first
-                        } else if self.casts(from_element, &b.ty) {
-                            format!("({first})::{}", b.ty)
-                        } else {
-                            format!("({first})::text::{}", b.ty)
+                        let value = match self.conversion(from_element, &b.ty) {
+                            Conversion::Assigned => first,
+                            Conversion::Cast => format!("({first})::{}", b.ty),
+                            Conversion::Text => format!("({first})::text::{}", b.ty),
                         };
                         out.push(format!("{at} type {}{collate} using {value}", b.ty));
                     } else if let Some(element) = element {
                         // A value becomes an array of one element, and a null stays null. Where the
                         // server converts the value in assignment, it does here too, refusing one
                         // the element's type can't hold rather than cutting it to fit.
-                        let value = if self.assigns(&a.ty, element) {
-                            name.clone()
-                        } else if self.casts(&a.ty, element) {
-                            format!("{name}::{element}")
-                        } else {
-                            format!("{name}::text::{element}")
+                        let value = match self.conversion(&a.ty, element) {
+                            Conversion::Assigned => name.clone(),
+                            Conversion::Cast => format!("{name}::{element}"),
+                            Conversion::Text => format!("{name}::text::{element}"),
                         };
                         out.push(format!("{at} type {}{collate} using case when {} then null else array[{value}] end", b.ty, null_test(&name)));
-                    } else if self.assigns(&a.ty, &b.ty) {
-                        out.push(format!("{at} type {}{collate}", b.ty));
-                    } else if self.casts(&a.ty, &b.ty) {
-                        out.push(format!("{at} type {}{collate} using {name}::{}", b.ty, b.ty));
                     } else {
-                        // No cast between them (one enum to another): through their text.
-                        let text = if b.ty.ends_with("[]") { "text[]" } else { "text" };
-                        out.push(format!("{at} type {}{collate} using {name}::{text}::{}", b.ty, b.ty));
+                        match self.conversion(&a.ty, &b.ty) {
+                            Conversion::Assigned => out.push(format!("{at} type {}{collate}", b.ty)),
+                            Conversion::Cast => out.push(format!("{at} type {}{collate} using {name}::{}", b.ty, b.ty)),
+                            // No cast between them: through their text, by an enum's labels (any
+                            // other pair `narrows` refuses until accepted).
+                            Conversion::Text => {
+                                let text = if b.ty.ends_with("[]") { "text[]" } else { "text" };
+                                out.push(format!("{at} type {}{collate} using {name}::{text}::{}", b.ty, b.ty));
+                            }
+                        }
                     }
                     out.extend(remake);
                 }
-                if b.default.is_some() && (a.default != b.default || reset) {
+                if default_set_again(from, to) {
                     if let Some(d) = declared_default {
                         b.default = Some(d);
                     }
@@ -4432,15 +5487,31 @@ impl Alterer for PostgresAlterer {
                         if ox.contains_key("cycle") != oy.contains_key("cycle") {
                             set.push(if oy.contains_key("cycle") { "set cycle".into() } else { "set no cycle".into() });
                         }
+                        // A start moved ahead moves the sequence where it hasn't got that far, as a
+                        // table made from the schema starts there: the table read before the alter,
+                        // the sequence moved after it, under its lock.
+                        let moved = (ahead(&ex["start with"], &ey["start with"], descending) && !disjoint).then(|| {
+                            let sequence = format!("pg_get_serial_sequence({}, {})", literal(&table), literal(&unquoted(&name)));
+                            moved_to_start(&sequence, &ey["start with"], &ey["increment by"], &ey["minvalue"], &ey["maxvalue"])
+                        });
+                        if let Some([read, _]) = &moved {
+                            out.push(read.clone());
+                        }
                         if !set.is_empty() {
                             out.push(format!("{at} {}", set.join(" ")));
+                        }
+                        if let Some([_, restart]) = moved {
+                            out.push(restart);
                         }
                     }
                     _ => {}
                 }
                 // A NOT NULL kept from the table's children is added as a constraint of its own, and
-                // so is one left unvalidated, by its name; setting not null validates one.
-                if a.not_null && (!b.not_null || a.no_inherit != b.no_inherit || (b.not_valid && !a.not_valid)) {
+                // so is one left unvalidated, by its name; setting not null validates one. One a
+                // parent gives, on a table that leaves its parents, goes with the table's change,
+                // once it leaves: the server drops none a parent gives.
+                let left = from.extra.iter().any(|l| l == "inherited") && !to.extra.iter().any(|l| l.starts_with(TABLE_PARENTS));
+                if a.not_null && (!b.not_null || a.no_inherit != b.no_inherit || (b.not_valid && !a.not_valid)) && !(left && !b.not_null) {
                     out.push(format!("{at} drop not null"));
                 }
                 if b.not_null && b.not_valid && (!a.not_null || !a.not_valid) {
@@ -4449,7 +5520,7 @@ impl Alterer for PostgresAlterer {
                 } else if b.not_null && (!a.not_null || a.no_inherit != b.no_inherit || (a.not_valid && !b.not_valid)) && !not_null_done {
                     // A not null the target names otherwise than Postgres would is added under its name.
                     let named = declared(to)
-                        .or_else(|| to.extra.iter().find_map(|l| l.strip_prefix("not null name ")).filter(|n| !generated_not_null(n, &table, &name)).map(String::from))
+                        .or_else(|| to.extra.iter().find_map(|l| l.strip_prefix("not null name ")).filter(|n| !generated_not_null(n, &table, &unquoted(&name))).map(String::from))
                         .filter(|_| !a.not_null || a.no_inherit != b.no_inherit);
                     out.push(match named {
                         Some(n) if b.no_inherit => format!("alter table {table} add constraint {n} not null {name} no inherit"),
@@ -4463,7 +5534,7 @@ impl Alterer for PostgresAlterer {
                 // column's rename and a table's joining rename theirs.
                 let dropped = out.iter().any(|s| s.ends_with(" drop not null"));
                 if a.not_null && b.not_null && !dropped && (declared(from).is_some() || declared(to).is_some()) {
-                    let made = default_not_null(&table, &name);
+                    let made = default_not_null(&table, &unquoted(&name));
                     let made = if made.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') { made } else { crate::db::ident(&made) };
                     let want = declared(to).unwrap_or(made);
                     if let Some(now) = not_null_name(from).filter(|now| unquoted(now) != unquoted(&want)) {
@@ -4563,7 +5634,7 @@ impl Alterer for PostgresAlterer {
                         },
                     }
                 }
-                if change.used && change.keyed {
+                if change.used {
                     out.push(super::COMMIT.to_string());
                 }
                 Some(out)
@@ -4573,20 +5644,30 @@ impl Alterer for PostgresAlterer {
                 // A domain's default, NOT NULL and checks change in place; its base type does not.
                 let part = |o: &Object, what: &str| o.extra.iter().find_map(|l| l.strip_prefix(what)).map(String::from);
                 let name = to.id.strip_prefix("type ")?;
-                // Its base type changes by making it again under its name, its columns moved to the
-                // new one through their text, and its grants and comment set again.
+                // Its base type changes by making it again under its name, its columns (and those of
+                // the domains over it) moved to the new one as the old base type's values become the
+                // new one's, and its grants and comment set again.
                 if part(from, "base ") != part(to, "base ") {
+                    let (old_base, new_base) = (domain_base(from), domain_base(to));
+                    let conversion = self.conversion(&old_base, &new_base);
+                    let moving = |m: &Moved| match conversion {
+                        Conversion::Assigned => format!("alter table {} alter column {} type {}", m.table, m.column, m.ty),
+                        // The server casts the old domain's values to the new one through their base
+                        // types, whatever arrays and domains over it the column's type wraps them in.
+                        Conversion::Cast => format!("alter table {} alter column {} type {} using {}::{}", m.table, m.column, m.ty, m.column, m.ty),
+                        Conversion::Text => m.through_text(),
+                    };
                     let (schema, bare) = split_last(name);
                     let aside = if bare.ends_with('"') { format!("{}__old\"", bare.trim_end_matches('"')) } else { format!("{bare}__old") };
                     let mut out = vec![format!("alter domain {name} rename to {aside}")];
                     out.extend(to.create.iter().cloned());
                     out.extend(to.extra.iter().filter_map(|l| l.strip_prefix(AGAIN)).map(String::from));
-                    let (domains_before, domains_after) = domains_moved(from, to, &columns_both);
+                    let (domains_before, domains_after) = domains_moved(from, to, &columns_both, &moving);
                     out.extend(domains_before);
                     out.extend(attributes_moved(from, to));
                     for m in columns_both(&columns_of(from), &columns_of(to)) {
                         out.extend(m.defaultless());
-                        out.push(format!("alter table {} alter column {} type {} using {}::text::{}", m.table, m.column, m.ty, m.column, m.ty));
+                        out.push(moving(&m));
                         out.extend(m.default_back());
                     }
                     out.extend(domains_after);
@@ -4649,7 +5730,20 @@ impl Alterer for PostgresAlterer {
                         literal(name)
                     ));
                 }
+                // A start moved ahead moves it where it hasn't got that far: the columns it gives
+                // values to read before the alter, it moved after, under the alter's lock.
+                let start = ey.get("start with").cloned().unwrap_or_default();
+                let moved = (ahead(ex.get("start with").map_or("", |s| s.as_str()), &start, descending) && !disjoint).then(|| {
+                    let bound = |key: &str| ey.get(key).cloned().unwrap_or_default();
+                    moved_to_start(&literal(name), &start, ey.get("increment by").map_or("1", |i| i.as_str()), &bound("minvalue"), &bound("maxvalue"))
+                });
+                if let Some([read, _]) = &moved {
+                    out.push(read.clone());
+                }
                 out.push(format!("alter sequence {name} {}{}", to.def, if disjoint { " restart" } else { "" }));
+                if let Some([_, restart]) = moved {
+                    out.push(restart);
+                }
                 Some(out)
             }
             Kind::Extension => {
@@ -4688,6 +5782,18 @@ impl Alterer for PostgresAlterer {
                 }
                 out.extend(columns_left(from, to).into_iter().map(|(_, drop)| drop));
                 out.extend(constraints_carried(from, to).1);
+                // A not null a column had from the parents it leaves, all of them, which the target
+                // lacks, is the table's own once it leaves, and goes then.
+                if !had.is_empty() && has.is_empty() {
+                    let lines = |o: &Object| -> Vec<Vec<String>> { o.extra.iter().filter_map(|l| l.strip_prefix(TABLE_COLUMN)).map(|l| l.split(SEP).map(String::from).collect()).collect() };
+                    let not_null = |f: &Vec<String>| f.get(6).is_some_and(|n| n == "not null");
+                    let target = lines(to);
+                    for f in lines(from).iter().filter(|f| f.get(5).map(String::as_str) == Some("inherited") && f.get(1).map(String::as_str) != Some("partition") && not_null(f)) {
+                        if target.iter().any(|t| t.first() == f.first() && !not_null(t)) {
+                            out.push(format!("alter table {name} alter column {} drop not null", f[2]));
+                        }
+                    }
+                }
                 // A not null of a column kept as it leaves, or as it joins, is under the other's name:
                 // given the target's.
                 if joins_or_leaves(from, to) != (false, false) {
@@ -4749,13 +5855,24 @@ impl Alterer for PostgresAlterer {
                 Some(out)
             }
             Kind::Statistics if to.id.starts_with("publication ") => {
-                // What a publication publishes changes in place; whether it is all tables does not.
+                // What a publication publishes changes in place, and so, on Postgres 19, does what a
+                // publication of all tables or all sequences covers. Whether it covers all of either
+                // or names its tables does not.
                 let name = to.id.strip_prefix("publication ")?;
                 let part = |o: &Object, what: &str| o.extra.iter().find_map(|l| l.strip_prefix(what)).map(String::from).unwrap_or_default();
-                if part(from, "all ") != part(to, "all ") {
-                    return None;
-                }
                 let mut out = Vec::new();
+                // An EXCEPT the live publication names for another tool's table, which no file lists,
+                // stays named.
+                let unlisted_except = part(from, "unlisted except ");
+                match (part(from, "all "), part(to, "all ")) {
+                    (a, b) if a == b => {}
+                    (a, b) if a.is_empty() || b.is_empty() => return None,
+                    (_, b) if unlisted_except.is_empty() => out.push(format!("alter publication {name} set {b}")),
+                    (_, b) => {
+                        let b = if b.contains("all tables except (table ") { b.replacen("all tables except (table ", &format!("all tables except (table {unlisted_except}, "), 1) } else { b.replacen("all tables", &format!("all tables except (table {unlisted_except})"), 1) };
+                        out.push(format!("alter publication {name} set {b}"));
+                    }
+                }
                 match (part(from, "objects "), part(to, "objects ")) {
                     (a, b) if a == b => {}
                     (a, b) if b.is_empty() => out.push(format!("alter publication {name} drop {}", without_lists(&a))),
@@ -4878,6 +5995,151 @@ impl Alterer for PostgresAlterer {
     }
 }
 
+/// A column's id split into its table (`public.t`) and its name as written.
+fn column_of(id: &str) -> Option<(String, String)> {
+    let rest = id.strip_prefix("column ")?;
+    let name = super::last_written(rest);
+    Some((rest.strip_suffix(name.as_str())?.strip_suffix('.')?.to_string(), name))
+}
+
+/// The table a foreign key's definition references, as it writes it (`parents`, `public.parents`).
+fn references(def: &str) -> Option<String> {
+    let tokens = crate::sql::tokenize(def, Dialect::Postgres);
+    let at = tokens.iter().position(|t| is_keyword(t) && t.text == "REFERENCES")?;
+    let end = tokens[at + 1..].iter().position(|t| t.text == "(").map(|k| at + 1 + k)?;
+    Some(def[tokens.get(at + 1)?.start..tokens[end - 1].end].to_string())
+}
+
+/// Whether a word of a definition the server wrote is a keyword, which it writes in capitals, and
+/// not a name, which it writes in lowercase or quotes.
+fn is_keyword(t: &crate::sql::Token) -> bool {
+    t.kind == crate::sql::TokenKind::Word && t.text.bytes().any(|b| b.is_ascii_uppercase())
+}
+
+/// A name as the catalog holds it: a word folded to lowercase, a quoted name unquoted.
+fn catalog_name(written: &str) -> String {
+    match crate::sql::tokenize(written, Dialect::Postgres).first() {
+        Some(t) => token_name(t).unwrap_or_default(),
+        None => String::new(),
+    }
+}
+
+fn token_name(t: &crate::sql::Token) -> Option<String> {
+    use crate::sql::TokenKind::{Quoted, Word};
+    match t.kind {
+        Word => Some(t.text.to_ascii_lowercase()),
+        Quoted => Some(t.text.get(1..t.text.len().saturating_sub(1)).unwrap_or_default().replace("\"\"", "\"")),
+        _ => None,
+    }
+}
+
+/// A key's or an index's definition (`PRIMARY KEY (id)`, `FOREIGN KEY (a) REFERENCES t(id)`,
+/// `CREATE INDEX i ON public.t USING btree (a)`) once the server renames the columns of its own table
+/// that `own` names, and of the table its foreign key references that `referenced` names (each by
+/// its name as the catalog holds it, to the new one as written): the names in its column lists
+/// follow. None where a renamed column's name is anywhere else in it (an expression, a predicate),
+/// which this can't tell is that column.
+fn renamed_key(def: &str, own: &BTreeMap<String, String>, referenced: Option<&BTreeMap<String, String>>) -> Option<String> {
+    let unread = BTreeMap::new();
+    use crate::sql::TokenKind::{Quoted, Symbol, Word};
+    let tokens = crate::sql::tokenize(def, Dialect::Postgres);
+    let symbol = |k: usize, s: &str| tokens.get(k).is_some_and(|t| t.kind == Symbol && t.text == s);
+    // A keyword as the server writes it, in capitals: a name it writes is lowercase or quoted.
+    let upper = |k: usize| tokens.get(k).filter(|t| is_keyword(t)).map(|t| t.text.clone()).unwrap_or_default();
+    // Each column name of a list: its token, and the names it is renamed by.
+    let mut columns: BTreeMap<usize, &BTreeMap<String, String>> = BTreeMap::new();
+    let mut k = 0;
+    let mut depth = 0;
+    while k < tokens.len() {
+        // Lists open only at the top, before a predicate: what is in parentheses or after WHERE is
+        // an expression.
+        if symbol(k, "(") || symbol(k, ")") {
+            depth += if symbol(k, "(") { 1 } else { -1 };
+            k += 1;
+            continue;
+        }
+        if depth != 0 || upper(k) == "WHERE" {
+            if depth == 0 {
+                break;
+            }
+            k += 1;
+            continue;
+        }
+        // Where a list of columns opens, and whose they are.
+        let list = match upper(k).as_str() {
+            "KEY" if matches!(upper(k.wrapping_sub(1)).as_str(), "PRIMARY" | "FOREIGN") && symbol(k + 1, "(") => Some((k + 1, own)),
+            "INCLUDE" if symbol(k + 1, "(") => Some((k + 1, own)),
+            "UNIQUE" => {
+                let mut at = k + 1;
+                if upper(at) == "NULLS" {
+                    at += if upper(at + 1) == "NOT" { 3 } else { 2 };
+                }
+                symbol(at, "(").then_some((at, own))
+            }
+            // An index's (or an exclusion constraint's) elements, after its access method.
+            "USING" if tokens.get(k + 1).is_some_and(|t| t.kind == Word) && symbol(k + 2, "(") => Some((k + 2, own)),
+            "REFERENCES" => {
+                let mut at = k + 1;
+                while tokens.get(at).is_some_and(|t| matches!(t.kind, Word | Quoted)) && symbol(at + 1, ".") {
+                    at += 2;
+                }
+                if symbol(at + 1, "(") && referenced.is_none() {
+                    return None;
+                }
+                symbol(at + 1, "(").then_some((at + 1, referenced.unwrap_or(&unread)))
+            }
+            _ => None,
+        };
+        let Some((open, names)) = list else {
+            k += 1;
+            continue;
+        };
+        // Each element's column is its first name, or the one after PERIOD, unless it is a call.
+        let mut depth = 0;
+        let mut start = open + 1;
+        let mut at = open;
+        while at < tokens.len() {
+            if symbol(at, "(") {
+                depth += 1;
+            } else if symbol(at, ")") || symbol(at, ",") {
+                if depth == 1 {
+                    let first = if upper(start) == "PERIOD" && at > start + 1 { start + 1 } else { start };
+                    if first < at && matches!(tokens[first].kind, Word | Quoted) && !is_keyword(&tokens[first]) && !symbol(first + 1, "(") && !symbol(first + 1, ".") {
+                        columns.insert(first, names);
+                    }
+                    start = at + 1;
+                }
+                if symbol(at, ")") {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
+            at += 1;
+        }
+        k = at + 1;
+    }
+    let mut out = String::with_capacity(def.len());
+    let mut from = 0;
+    for (k, t) in tokens.iter().enumerate() {
+        let Some(name) = token_name(t).filter(|_| !is_keyword(t)) else { continue };
+        match columns.get(&k) {
+            Some(names) => {
+                if let Some(new) = names.get(&name) {
+                    out.push_str(&def[from..t.start]);
+                    out.push_str(new);
+                    from = t.end;
+                }
+            }
+            None if own.contains_key(&name) || referenced.is_some_and(|r| r.contains_key(&name)) => return None,
+            None => {}
+        }
+    }
+    out.push_str(&def[from..]);
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4886,6 +6148,83 @@ mod tests {
     fn a_do_block_is_quoted_by_a_tag_its_body_lacks() {
         assert_eq!(dollar_block("begin end"), "do $reylo$ begin end $reylo$");
         assert_eq!(dollar_block("select 'uses $reylo$ and $reylo1$'"), "do $reylo2$ select 'uses $reylo$ and $reylo1$' $reylo2$");
+    }
+
+    #[test]
+    fn a_key_follows_its_renamed_columns() {
+        let names = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> { pairs.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect() };
+        let none = names(&[]);
+        assert_eq!(renamed_key("PRIMARY KEY (id)", &names(&[("id", "parent_id")]), Some(&none)).as_deref(), Some("PRIMARY KEY (parent_id)"));
+        let fk = "FOREIGN KEY (parent_id) REFERENCES parents(id) ON DELETE CASCADE\n-- links uuid to uuid";
+        assert_eq!(renamed_key(fk, &none, Some(&names(&[("id", "parent_id")]))).as_deref(), Some("FOREIGN KEY (parent_id) REFERENCES parents(parent_id) ON DELETE CASCADE\n-- links uuid to uuid"));
+        // Each list is its own table's: the referencing column of the same name stays.
+        assert_eq!(renamed_key("FOREIGN KEY (id) REFERENCES public.parents(id)", &none, Some(&names(&[("id", "x")]))).as_deref(), Some("FOREIGN KEY (id) REFERENCES public.parents(x)"));
+        assert_eq!(renamed_key("UNIQUE NULLS NOT DISTINCT (\"Code\") INCLUDE (id)", &names(&[("Code", "\"Slug\"")]), Some(&none)).as_deref(), Some("UNIQUE NULLS NOT DISTINCT (\"Slug\") INCLUDE (id)"));
+        assert_eq!(renamed_key("FOREIGN KEY (id, PERIOD valid_at) REFERENCES t(id, PERIOD valid_at)", &none, Some(&names(&[("valid_at", "during")]))).as_deref(), Some("FOREIGN KEY (id, PERIOD valid_at) REFERENCES t(id, PERIOD during)"));
+        assert_eq!(renamed_key("CREATE INDEX i ON public.t USING btree (a DESC NULLS LAST) INCLUDE (b)", &names(&[("a", "c"), ("b", "d")]), Some(&none)).as_deref(), Some("CREATE INDEX i ON public.t USING btree (c DESC NULLS LAST) INCLUDE (d)"));
+        // A renamed column anywhere else is left for the plan to make again.
+        assert_eq!(renamed_key("CREATE INDEX i ON public.t USING btree (a) WHERE (a > 0)", &names(&[("a", "b")]), Some(&none)), None);
+        assert_eq!(renamed_key("CREATE INDEX i ON public.t USING btree (lower(a))", &names(&[("a", "b")]), Some(&none)), None);
+        assert_eq!(renamed_key("FOREIGN KEY (a, c) REFERENCES p(x) ON DELETE SET NULL (a)", &names(&[("a", "b")]), Some(&none)), None);
+        // A foreign key to a table the plan doesn't read keeps its own.
+        assert_eq!(renamed_key("FOREIGN KEY (id) REFERENCES ext.codes(id)", &names(&[("id", "code")]), None), None);
+        assert_eq!(references("FOREIGN KEY (id) REFERENCES public.parents(id) ON DELETE CASCADE").as_deref(), Some("public.parents"));
+        // A column named as a keyword is a name, and a keyword in an expression opens no list.
+        assert_eq!(renamed_key("PRIMARY KEY (key)", &names(&[("key", "api_key")]), Some(&none)).as_deref(), Some("PRIMARY KEY (api_key)"));
+        assert_eq!(renamed_key("CREATE INDEX i ON public.t USING btree (period DESC)", &names(&[("period", "p")]), Some(&none)).as_deref(), Some("CREATE INDEX i ON public.t USING btree (p DESC)"));
+        assert_eq!(renamed_key("CREATE INDEX i ON public.t USING btree (c) WHERE include(a, a => 1)", &names(&[("a", "b")]), Some(&none)), None);
+        assert_eq!(renamed_key("CREATE INDEX i ON public.t USING btree (c) WHERE (a > 0) INCLUDE (a)", &names(&[("a", "b")]), Some(&none)), None);
+        assert_eq!(renamed_key("CHECK ((a > 0))", &names(&[("a", "b")]), Some(&none)), None);
+    }
+
+    #[test]
+    fn holds_every_value_of_a_type_only_where_none_can_fail() {
+        let strings: BTreeSet<String> = ["text", "character varying", "character", "citext"].iter().map(|s| s.to_string()).collect();
+        let holds = |a: &str, b: &str| holds_every(a, b, &strings);
+        for (a, b) in [
+            ("character varying(10)", "character varying(20)"),
+            ("character varying(10)", "text"),
+            ("character varying(10)", "character varying"),
+            ("integer", "text"),
+            ("character(4)", "character(8)"),
+            ("bit varying(4)", "bit varying"),
+            ("numeric(10,2)", "numeric(12,2)"),
+            ("numeric(10,2)", "numeric(11,3)"),
+            ("numeric(10,2)", "numeric"),
+            ("numeric(4)", "numeric(6,2)"),
+            ("smallint", "integer"),
+            ("integer", "bigint"),
+            ("integer", "double precision"),
+            ("real", "double precision"),
+            ("integer", "numeric(10,0)"),
+            ("bigint", "numeric"),
+            ("timestamp(6) with time zone", "timestamp(0) with time zone"),
+            ("interval", "interval day"),
+            ("integer[]", "bigint[]"),
+        ] {
+            assert!(holds(a, b), "{a} to {b} refuses no value");
+        }
+        for (a, b) in [
+            ("character varying(10)", "character varying(5)"),
+            ("text", "character varying(5)"),
+            ("character varying", "character varying(5)"),
+            ("character(4)", "character varying(4)"),
+            ("bit(4)", "bit(8)"),
+            ("numeric(10,2)", "numeric(5,2)"),
+            ("numeric(10,2)", "numeric(10,3)"),
+            ("numeric", "numeric(10,2)"),
+            ("bigint", "integer"),
+            ("double precision", "real"),
+            ("numeric", "double precision"),
+            ("integer", "numeric(5,0)"),
+            ("text", "integer"),
+            ("json", "jsonb"),
+            ("geometry(Point,4326)", "geometry(Point,3857)"),
+            ("vector(3)", "vector(4)"),
+            ("integer[]", "integer"),
+        ] {
+            assert!(!holds(a, b), "{a} to {b} may refuse a value");
+        }
     }
 
     #[test]
@@ -4925,7 +6264,7 @@ mod tests {
 
     #[test]
     fn a_value_made_an_array_narrows_as_its_element_does() {
-        let alterer = PostgresAlterer { version: 180000, assignment: BTreeSet::new(), strings: BTreeSet::new(), explicit: BTreeSet::new() };
+        let alterer = PostgresAlterer { version: 180000, assignment: BTreeSet::new(), strings: BTreeSet::new(), explicit: BTreeSet::new(), types: Default::default() };
         let column = |def: &str| Object { id: "column public.t.c".into(), kind: Some(Kind::Column), def: def.into(), ..Object::default() };
         let narrows = |a: &str, b: &str| alterer.narrows(&column(a), &column(b));
         assert!(narrows("timestamp without time zone", "date[]").is_some_and(|w| w.contains("keeps only the date")));
@@ -4934,5 +6273,113 @@ mod tests {
         assert_eq!(narrows("integer", "integer[]"), None);
         assert!(narrows("integer[]", "integer").is_some_and(|w| w.contains("first element")));
         assert_eq!(narrows("bytea", "bytea[]"), None);
+    }
+
+    #[test]
+    fn a_type_without_its_modifier_is_the_one_pg_cast_names() {
+        assert_eq!(unmodified("numeric(10,2)"), "numeric");
+        assert_eq!(unmodified("public.geometry(Point,4326)"), "public.geometry");
+        assert_eq!(unmodified("timestamp(3) with time zone"), "timestamp with time zone");
+        assert_eq!(unmodified("interval day"), "interval");
+        assert_eq!(unmodified("interval second(3)[]"), "interval[]");
+        assert_eq!(unmodified("character varying(20)[]"), "character varying[]");
+    }
+
+    #[test]
+    fn a_type_change_with_no_cast_narrows_but_from_one_enum_to_another() {
+        let pair = |s: &str, t: &str| (s.to_string(), t.to_string());
+        let alterer = PostgresAlterer {
+            version: 180000,
+            assignment: [pair("integer", "bigint"), pair("numeric", "integer"), pair("real", "double precision"), pair("public.geometry", "public.geography")].into_iter().collect(),
+            strings: ["text".to_string(), "character varying".to_string()].into_iter().collect(),
+            explicit: [pair("integer", "bytea")].into_iter().collect(),
+            types: Default::default(),
+        };
+        let typed = |id: &str, def: &str, extra: &[&str]| Object { id: id.into(), kind: Some(Kind::Type), def: def.into(), extra: extra.iter().map(|l| l.to_string()).collect(), ..Object::default() };
+        let mut from = Schema::default();
+        let mut to = Schema::default();
+        for (s, extra) in [(&mut from, "base integer"), (&mut to, "base interval")] {
+            for o in [
+                typed("type public.a", "enum ('x')", &[]),
+                typed("type public.b", "enum ('x', 'y')", &[]),
+                typed("type public.cents", "domain not null", &["base numeric(10,2)"]),
+                typed("type public.d", "domain not null", &[extra]),
+                typed("type public.tags", "domain not null", &["base text[]"]),
+                typed("type public.moods", "domain not null", &["base public.a[]"]),
+            ] {
+                s.objects.insert(o.id.clone(), o);
+            }
+        }
+        alterer.know(&from, &to);
+        let column = |def: &str| Object { id: "column public.t.c".into(), kind: Some(Kind::Column), def: def.into(), ..Object::default() };
+        let narrows = |a: &str, b: &str| alterer.narrows(&column(a), &column(b));
+        assert!(narrows("integer", "interval").is_some_and(|w| w.ends_with("which Postgres has no cast for")));
+        assert!(narrows("uuid", "bytea").is_some_and(|w| w.ends_with("which Postgres has no cast for")));
+        assert!(narrows("integer", "interval[]").is_some_and(|w| w.ends_with("which Postgres has no cast for")));
+        assert_eq!(narrows("public.a", "public.b"), None);
+        assert_eq!(narrows("public.a[]", "public.b[]"), None);
+        assert_eq!(narrows("integer", "bytea"), None);
+        assert_eq!(narrows("integer", "bigint"), None);
+        assert_eq!(narrows("public.geometry(Point,4326)", "public.geometry(Point,3857)"), None);
+        assert_eq!(narrows("public.geometry(Point,4326)", "public.geography(Point,4326)"), None);
+        assert_eq!(narrows("interval", "interval day"), Some("changes from interval to interval day, which keeps only the day of each interval".to_string()));
+        assert!(narrows("public.cents", "integer").is_some_and(|w| w.ends_with("which rounds to whole numbers")));
+        assert!(narrows("time(6) with time zone", "time(6) without time zone").is_some_and(|w| w.ends_with("which keeps the local time, not its offset")));
+        assert_eq!(alterer.conversion("public.geometry(Point,4326)", "public.geometry(Point,3857)"), Conversion::Assigned);
+        assert_eq!(alterer.conversion("public.cents", "integer"), Conversion::Assigned);
+        assert_eq!(alterer.conversion("public.a", "public.b"), Conversion::Text);
+        // A domain over an array is an array.
+        assert_eq!(alterer.conversion("public.tags", "text[]"), Conversion::Assigned);
+        assert_eq!(narrows("public.tags", "text[]"), None);
+        assert_eq!(narrows("text[]", "public.tags"), None);
+        assert!(narrows("public.tags", "text").is_some_and(|w| w.contains("first element")));
+        assert_eq!(narrows("public.moods", "public.b[]"), None);
+        // A domain's base type changing converts its columns as their own type would.
+        let mut d_from = from.objects["type public.d"].clone();
+        let mut d_to = to.objects["type public.d"].clone();
+        // Its own columns, a domain over it's, and a composite type's with an attribute of it.
+        for d in [&mut d_from, &mut d_to] {
+            d.extra.push(format!("{COLUMNS_OF}public.t{SEP}c{SEP}public.d{SEP}"));
+            d.extra.push(format!("{DOMAIN}public.child{SEP}create domain public.child as public.d{SEP}{SEP}public.t{SEP}e{SEP}public.child{SEP}"));
+            d.extra.push(format!("{ATTRIBUTE}public.job{SEP}wait{SEP}public.d{SEP}public.q{SEP}j{SEP}public.job{SEP}"));
+        }
+        let why = |c: &str| (format!("column {c}"), "changes from integer to interval with its domain public.d, which Postgres has no cast for".to_string());
+        assert_eq!(alterer.narrows_columns(&d_from, &d_to), vec![why("public.t.c"), why("public.t.e"), why("public.q.j")]);
+        // A cast the server has converts the domain's own columns, but a composite's go through its text.
+        let b = d_to.extra.iter().position(|l| l.starts_with("base ")).unwrap();
+        d_to.extra[b] = "base bytea".into();
+        assert_eq!(alterer.narrows_columns(&d_from, &d_to), vec![("column public.q.j".to_string(), "changes from integer to bytea with its domain public.d, which converts each value through its text".to_string())]);
+        // A widening whose text the wider type reads exactly goes through text intact.
+        d_to.extra[b] = "base bigint".into();
+        assert_eq!(alterer.narrows_columns(&d_from, &d_to), vec![]);
+        // But not to a type with a length or a scale.
+        d_from.extra[b] = "base text".into();
+        d_to.extra[b] = "base character varying(3)".into();
+        assert_eq!(alterer.narrows_columns(&d_from, &d_to).len(), 1);
+        d_to.extra[b] = "base character varying".into();
+        assert_eq!(alterer.narrows_columns(&d_from, &d_to), vec![]);
+        // And a real's shortest decimal isn't the double it widens to.
+        d_from.extra[b] = "base real".into();
+        d_to.extra[b] = "base double precision".into();
+        assert_eq!(alterer.narrows_columns(&d_from, &d_to).len(), 1);
+        // But not one between types of their own text forms (PostGIS's geometry to geography).
+        d_from.extra[b] = "base public.geometry".into();
+        d_to.extra[b] = "base public.geography".into();
+        assert_eq!(alterer.narrows_columns(&d_from, &d_to), vec![("column public.q.j".to_string(), "changes from public.geometry to public.geography with its domain public.d, which converts each value through its text".to_string())]);
+        d_from.extra[b] = "base integer".into();
+        // Nor from one enum to another, by their labels.
+        d_from.extra[b] = "base public.a".into();
+        d_to.extra[b] = "base public.b".into();
+        assert_eq!(alterer.narrows_columns(&d_from, &d_to), vec![]);
+        // But not from one enum to an array of another.
+        d_to.extra[b] = "base public.b[]".into();
+        assert_eq!(alterer.narrows_columns(&d_from, &d_to).len(), 3);
+        // A new modifier converts its own columns in assignment, but a composite's through text,
+        // which reads the old text with the new modifier's cuts (`12345` as `numeric(5,-2)`).
+        d_from.extra[b] = "base numeric(10,2)".into();
+        d_to.extra[b] = "base numeric(12,2)".into();
+        assert_eq!(alterer.narrows_columns(&d_from, &d_to).len(), 1);
+        d_to.extra[b] = "base numeric".into();
+        assert_eq!(alterer.narrows_columns(&d_from, &d_to), vec![]);
     }
 }

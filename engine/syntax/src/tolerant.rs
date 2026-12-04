@@ -37,15 +37,8 @@ pub fn kind_name(kind: u16) -> &'static str {
 /// Which database's lexical rules to read with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Flavor {
-    /// `backslash_escapes` is off under `NO_BACKSLASH_ESCAPES`, and `ansi_quotes` makes `"` quote an identifier. `version` is the server's, as `80400`, which decides the `/*!80400 … */` comments it runs.
-    Mysql { backslash_escapes: bool, ansi_quotes: bool, version: u32 },
     ClickHouse,
     SqlServer,
-}
-
-impl Flavor {
-    /// MySQL 8.4 under its default `sql_mode`.
-    pub const MYSQL: Flavor = Flavor::Mysql { backslash_escapes: true, ansi_quotes: false, version: 80400 };
 }
 
 /// The words that open a clause, in capitals and sorted, for every flavor.
@@ -61,13 +54,43 @@ fn is_clause(flavor: Flavor, upper: &str) -> bool {
         || match flavor {
             Flavor::ClickHouse => CLICKHOUSE_CLAUSES.contains(&upper),
             Flavor::SqlServer => SQLSERVER_CLAUSES.contains(&upper),
-            Flavor::Mysql { .. } => false,
         }
 }
 
 #[inline]
 fn is_space(c: u8) -> bool {
     matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+}
+
+/// The length of a space past ASCII at `at` that ClickHouse reads as whitespace, for text pasted
+/// from a word processor, or 0: U+0085, U+00A0, U+180E, U+2000 to U+200D, U+2028, U+2029, U+202F,
+/// U+205F, U+2060, U+3000 and U+FEFF, as `engine/core/src/lexical.rs` lists them.
+fn clickhouse_space(z: &[u8], at: usize) -> usize {
+    let text = match std::str::from_utf8(&z[at..z.len().min(at + 4)]) {
+        Ok(text) => text,
+        Err(e) => std::str::from_utf8(&z[at..at + e.valid_up_to()]).unwrap_or_default(),
+    };
+    match text.chars().next() {
+        Some(c @ ('\u{85}' | '\u{a0}' | '\u{180e}' | '\u{2000}'..='\u{200d}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{2060}' | '\u{3000}' | '\u{feff}')) => c.len_utf8(),
+        _ => 0,
+    }
+}
+
+/// ClickHouse's typographic quote at `at`, `‘…’` a string and `“…”` a quoted name, to the first
+/// closing quote, with no escape; ClickHouse takes one only with at least six bytes from it.
+fn typographic(z: &[u8], at: usize) -> Option<(usize, u16)> {
+    let (close, kind) = match z.get(at..at + 3)? {
+        [0xe2, 0x80, 0x98] => (0x99, STRING),
+        [0xe2, 0x80, 0x9c] => (0x9d, QUOTED),
+        _ => return None,
+    };
+    if at + 5 >= z.len() {
+        return None;
+    }
+    Some(match z[at + 3..].windows(3).position(|w| w == [0xe2, 0x80, close]) {
+        Some(n) => (3 + n + 3, kind),
+        None => unterminated(z, at),
+    })
 }
 
 #[inline]
@@ -107,8 +130,10 @@ fn string(z: &[u8], at: usize, prefix: usize, close: u8, backslash: bool, kind: 
     }
 }
 
-fn line_comment(z: &[u8], at: usize) -> (usize, u16) {
-    (z[at..].iter().position(|c| *c == b'\n').unwrap_or(z.len() - at), SPACE)
+/// A line comment, to its line's end: a line feed, or on SQL Server a carriage return too, as its
+/// parser ends one (`Rules::line_comment_end` in reylo-engine-core reads it the same way).
+fn line_comment(z: &[u8], at: usize, carriage_return: bool) -> (usize, u16) {
+    (z[at..].iter().position(|c| *c == b'\n' || (carriage_return && *c == b'\r')).unwrap_or(z.len() - at), SPACE)
 }
 
 fn block_comment(z: &[u8], at: usize, nested: bool) -> (usize, u16) {
@@ -172,6 +197,12 @@ fn number(z: &[u8], at: usize) -> (usize, u16) {
 
 fn word(z: &[u8], at: usize) -> (usize, u16) {
     (z[at..].iter().position(|c| !is_word(*c)).unwrap_or(z.len() - at), WORD)
+}
+
+/// A ClickHouse word, which ends at a space past ASCII as at any other, and before a typographic quote.
+fn clickhouse_word(z: &[u8], at: usize) -> (usize, u16) {
+    let end = (at..z.len()).find(|&i| !is_word(z[i]) || (z[i] >= 0x80 && (clickhouse_space(z, i) > 0 || typographic(z, i).is_some()))).unwrap_or(z.len());
+    ((end - at).max(1), WORD)
 }
 
 /// The longest operator at `at`.
@@ -271,10 +302,18 @@ fn dollar_tags(z: &[u8]) -> HashMap<&[u8], Vec<usize>> {
 fn token<'z>(flavor: Flavor, z: &'z [u8], at: usize, ahead: &mut Ahead<'z>) -> (usize, u16) {
     let c = z[at];
     let next = z.get(at + 1).copied().unwrap_or(0);
-    // SQL Server reads every control character as whitespace.
-    let space = |c: u8| is_space(c) || (flavor == Flavor::SqlServer && c <= b' ');
-    if space(c) {
-        return (z[at..].iter().position(|c| !space(*c)).unwrap_or(z.len() - at), SPACE);
+    // SQL Server reads every control character as whitespace, and ClickHouse Unicode's spaces.
+    let space = |at: usize| match z[at] {
+        c if is_space(c) || (flavor == Flavor::SqlServer && c <= b' ') => 1,
+        c if c >= 0x80 && flavor == Flavor::ClickHouse => clickhouse_space(z, at),
+        _ => 0,
+    };
+    if space(at) > 0 {
+        let mut end = at;
+        while end < z.len() && space(end) > 0 {
+            end += space(end);
+        }
+        return (end - at, SPACE);
     }
     match c {
         b'(' => return (1, LPAREN),
@@ -286,40 +325,26 @@ fn token<'z>(flavor: Flavor, z: &'z [u8], at: usize, ahead: &mut Ahead<'z>) -> (
         _ => {}
     }
     match flavor {
-        Flavor::Mysql { backslash_escapes, ansi_quotes, .. } => match c {
-            // `--` opens a comment only before whitespace or a control character.
-            b'-' if next == b'-' && z.get(at + 2).is_none_or(|d| *d <= b' ') => line_comment(z, at),
-            b'#' => line_comment(z, at),
-            b'/' if next == b'*' => block_comment(z, at, false),
-            // `\N` is NULL.
-            b'\\' if next == b'N' => (2, WORD),
-            b'$' => heredoc(z, at, ahead).unwrap_or_else(|| word(z, at)),
-            b'\'' => string(z, at, 0, b'\'', backslash_escapes, STRING),
-            b'"' => string(z, at, 0, b'"', backslash_escapes && !ansi_quotes, if ansi_quotes { QUOTED } else { STRING }),
-            b'`' => string(z, at, 0, b'`', false, QUOTED),
-            b'x' | b'X' | b'b' | b'B' | b'n' | b'N' if next == b'\'' => string(z, at, 1, b'\'', backslash_escapes, STRING),
-            b'@' => at_variable(z, at, b"'\"`", backslash_escapes),
-            b':' if next != b'=' && next != b':' => colon_name(z, at).unwrap_or((1, OPERATOR)),
-            _ if is_word(c) => word(z, at),
-            _ => operator(z, at, flavor),
-        },
         Flavor::ClickHouse => match c {
-            b'-' if next == b'-' => line_comment(z, at),
-            b'#' if next == b'!' || next == b' ' => line_comment(z, at),
-            b'/' if next == b'*' => block_comment(z, at, false),
+            b'-' if next == b'-' => line_comment(z, at, false),
+            b'#' if next == b'!' || next == b' ' => line_comment(z, at, false),
+            b'/' if next == b'/' => line_comment(z, at, false),
+            // A ClickHouse block comment nests, as its lexer reads one.
+            b'/' if next == b'*' => block_comment(z, at, true),
+            0xe2 if typographic(z, at).is_some() => typographic(z, at).unwrap_or((1, ILLEGAL)),
             b'\'' => string(z, at, 0, b'\'', true, STRING),
             b'"' => string(z, at, 0, b'"', true, QUOTED),
             b'`' => string(z, at, 0, b'`', true, QUOTED),
-            b'$' => heredoc(z, at, ahead).unwrap_or_else(|| word(z, at)),
+            b'$' => heredoc(z, at, ahead).unwrap_or_else(|| clickhouse_word(z, at)),
             b'{' => parameter(z, at, ahead).unwrap_or((1, OPERATOR)),
             // `json.@path`, `user@'host'` and `@@setting`.
             b'@' => at_variable(z, at, b"'\"`", true),
             b':' if next != b':' && next != b'=' => colon_name(z, at).unwrap_or((1, OPERATOR)),
-            _ if is_word(c) => word(z, at),
+            _ if is_word(c) => clickhouse_word(z, at),
             _ => operator(z, at, flavor),
         },
         Flavor::SqlServer => match c {
-            b'-' if next == b'-' => line_comment(z, at),
+            b'-' if next == b'-' => line_comment(z, at, true),
             b'/' if next == b'*' => block_comment(z, at, true),
             b'\'' => string(z, at, 0, b'\'', false, STRING),
             b'"' => string(z, at, 0, b'"', false, QUOTED),
@@ -345,7 +370,7 @@ fn token<'z>(flavor: Flavor, z: &'z [u8], at: usize, ahead: &mut Ahead<'z>) -> (
     }
 }
 
-/// `$tag$ … $tag$`, a dollar-quoted string. With no closing tag it is an identifier, which `$` may start and run through.
+/// `$tag$ … $tag$`, a heredoc, whose tag is ASCII letters, digits and `_`, as ClickHouse's lexer reads one (`$本文$` opens none). With no closing tag it is an identifier, which `$` may start and run through.
 fn heredoc<'z>(z: &'z [u8], at: usize, ahead: &mut Ahead<'z>) -> Option<(usize, u16)> {
     let mut i = at + 1;
     while z.get(i).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') {
@@ -376,47 +401,13 @@ struct Lexeme {
     end: u32,
 }
 
-/// The tokens of `text`, where its trivia ends, and a conditional comment still open at the end of the text.
-fn lexemes(flavor: Flavor, text: &str) -> (Vec<Lexeme>, u32, Option<(u32, u32)>) {
+/// The tokens of `text`, and where its trivia ends.
+fn lexemes(flavor: Flavor, text: &str) -> (Vec<Lexeme>, u32) {
     let z = text.as_bytes();
     let mut out: Vec<Lexeme> = Vec::with_capacity(z.len() / 4 + 1);
     let (mut at, mut lead) = (0, 0);
     let mut ahead = Ahead::default();
-    // Inside `/*! … */`, whose text MySQL runs as SQL: the markers are trivia, and what's between them tokens.
-    let mut conditional = false;
-    let mut opened = 0;
     while at < z.len() {
-        if let Flavor::Mysql { version, .. } = flavor {
-            if conditional && z[at..].starts_with(b"*/") {
-                conditional = false;
-                out.push(Lexeme { kind: CONDITIONAL, lead: lead as u32, start: at as u32, end: at as u32 + 2 });
-                at += 2;
-                lead = at;
-                continue;
-            }
-            if !conditional && z[at..].starts_with(b"/*!") {
-                let (digits, wanted) = comment_version(&z[at + 3..]);
-                if wanted > version {
-                    // A comment this server skips, which may hold one comment inside it.
-                    match skipped_comment(z, at + 3 + digits) {
-                        Some(end) => at = end,
-                        None => {
-                            out.push(Lexeme { kind: ILLEGAL, lead: lead as u32, start: at as u32, end: z.len() as u32 });
-                            at = z.len();
-                            lead = at;
-                        }
-                    }
-                    continue;
-                }
-                conditional = true;
-                opened = out.len();
-                let start = at;
-                at += 3 + digits;
-                out.push(Lexeme { kind: CONDITIONAL, lead: lead as u32, start: start as u32, end: at as u32 });
-                lead = at;
-                continue;
-            }
-        }
         let (mut n, mut kind) = token(flavor, z, at, &mut ahead);
         // A colon right after a word is a label's (`outer:BEGIN`), not a placeholder's.
         if kind == VARIABLE && z[at] == b':' && out.last().is_some_and(|l| l.end as usize == at && matches!(l.kind, WORD | KEYWORD)) {
@@ -446,43 +437,7 @@ fn lexemes(flavor: Flavor, text: &str) -> (Vec<Lexeme>, u32, Option<(u32, u32)>)
         at += n;
         lead = at;
     }
-    let unclosed = conditional.then(|| (out[opened].start, out[opened].end));
-    (out, lead as u32, unclosed)
-}
-
-/// The version a conditional comment opens with, and how many digits it takes: six where whitespace follows them, else the first five, and none with fewer.
-fn comment_version(rest: &[u8]) -> (usize, u32) {
-    let run = rest.iter().take_while(|c| c.is_ascii_digit()).count();
-    let digits = if run == 6 && rest.get(6).copied().is_some_and(is_space) {
-        6
-    } else if run >= 5 {
-        5
-    } else {
-        return (0, 0);
-    };
-    (digits, rest[..digits].iter().fold(0, |v, c| v * 10 + (c - b'0') as u32))
-}
-
-/// Where a conditional comment the server skips ends, past one comment nested in it.
-fn skipped_comment(z: &[u8], from: usize) -> Option<usize> {
-    let (mut i, mut depth) = (from, 1);
-    while i + 1 < z.len() {
-        match &z[i..i + 2] {
-            b"/*" if depth == 1 => {
-                depth = 2;
-                i += 2;
-            }
-            b"*/" => {
-                depth -= 1;
-                i += 2;
-                if depth == 0 {
-                    return Some(i);
-                }
-            }
-            _ => i += 1,
-        }
-    }
-    None
+    (out, lead as u32)
 }
 
 /// The length of `GO` and its count, SQL Server's batch separator, where they stand alone on their line. Each scan stops at the first thing that rules it out, so a long line of words stays linear.
@@ -571,24 +526,19 @@ fn next_word(tokens: &[Lexeme], text: &str, i: usize) -> Option<String> {
 
 /// Reads `text` into a tree of statements, clauses and parenthesized groups.
 pub fn parse(flavor: Flavor, text: &str) -> Tree<'_> {
-    let (tokens, tail, unclosed) = lexemes(flavor, text);
+    let (tokens, tail) = lexemes(flavor, text);
     let mut b = Builder { nodes: Vec::with_capacity(tokens.len() * 2), child_ids: Vec::with_capacity(tokens.len() * 2) };
     let mut errors: Vec<SyntaxError> = Vec::new();
-    if let Some((start, end)) = unclosed {
-        errors.push(SyntaxError { message: format!("\"{}\" is never closed", &text[start as usize..end as usize]), start, end });
-    }
     let mut statements: Vec<NodeId> = Vec::new();
     let mut stack: Vec<Frame> = vec![Frame::new(STATEMENT, (0, 0))];
     // How many BEGIN … END blocks are open: a `;` inside one doesn't end the statement.
     let mut blocks = 0u32;
     let mut first_word: Option<String> = None;
-    // Whether the statement creates a stored program, whose body is what BEGIN opens on MySQL.
-    let mut stored = false;
 
     fn close_groups(b: &mut Builder, stack: &mut Vec<Frame>, errors: &mut Vec<SyntaxError>) {
         while stack.len() > 1 {
             let f = stack.pop().unwrap();
-            errors.push(SyntaxError { message: "\"(\" is never closed".to_string(), start: f.open.0, end: f.open.1 });
+            errors.push(SyntaxError { message: "\"(\" is never closed".to_string(), start: f.open.0, end: f.open.1, expected: Vec::new() });
             let id = b.close(f);
             stack.last_mut().unwrap().clause.push(id);
         }
@@ -604,17 +554,12 @@ pub fn parse(flavor: Flavor, text: &str) -> Tree<'_> {
         if let Some(word) = upper.as_deref() {
             let after_dot = previous_code(&tokens, i).is_some_and(|p| p.kind == DOT);
             let before = previous_code(&tokens, i).filter(|p| matches!(p.kind, WORD | KEYWORD)).map(|p| &text[p.start as usize..p.end as usize]);
-            if matches!(word, "PROCEDURE" | "FUNCTION" | "TRIGGER" | "EVENT") && first_word.as_deref() == Some("CREATE") {
-                stored = true;
-            }
             // A block is written at the statement's own level: in parentheses these words are names.
             if !after_dot && stack.len() == 1 {
                 match (flavor, word) {
-                    (Flavor::Mysql { .. }, "BEGIN") if stored || blocks > 0 => blocks += 1,
                     (Flavor::SqlServer, "BEGIN") if !matches!(next_word(&tokens, text, i).as_deref(), Some("TRAN" | "TRANSACTION" | "DISTRIBUTED" | "DIALOG" | "CONVERSATION")) => blocks += 1,
                     // `END CASE` closes a CASE, and opens nothing.
-                    (Flavor::Mysql { .. } | Flavor::SqlServer, "CASE") if blocks > 0 && !before.is_some_and(|w| w.eq_ignore_ascii_case("end")) => blocks += 1,
-                    (Flavor::Mysql { .. }, "END") if blocks > 0 && !matches!(next_word(&tokens, text, i).as_deref(), Some("IF" | "LOOP" | "WHILE" | "REPEAT")) => blocks -= 1,
+                    (Flavor::SqlServer, "CASE") if blocks > 0 && !before.is_some_and(|w| w.eq_ignore_ascii_case("end")) => blocks += 1,
                     (Flavor::SqlServer, "END") if blocks > 0 => blocks -= 1,
                     _ => {}
                 }
@@ -633,7 +578,7 @@ pub fn parse(flavor: Flavor, text: &str) -> Tree<'_> {
                 stack.last_mut().unwrap().clause.push(id);
             }
             RPAREN => {
-                errors.push(SyntaxError { message: "\")\" with no \"(\" before it".to_string(), start: l.start, end: l.end });
+                errors.push(SyntaxError { message: "\")\" with no \"(\" before it".to_string(), start: l.start, end: l.end, expected: Vec::new() });
                 stack.last_mut().unwrap().clause.push(leaf);
             }
             SEMI if blocks == 0 || is_batch_end(flavor, text, l) => {
@@ -644,7 +589,6 @@ pub fn parse(flavor: Flavor, text: &str) -> Tree<'_> {
                 statements.push(b.close(statement));
                 stack.push(Frame::new(STATEMENT, (l.end, l.end)));
                 first_word = None;
-                stored = false;
             }
             KEYWORD => {
                 // INSERT(…) and REPLACE(…) are functions.
@@ -659,7 +603,7 @@ pub fn parse(flavor: Flavor, text: &str) -> Tree<'_> {
             ILLEGAL => {
                 let token = &text[l.start as usize..l.end as usize];
                 let shown: String = token.chars().take(32).collect();
-                errors.push(SyntaxError { message: format!("unrecognized token: \"{shown}\""), start: l.start, end: l.end });
+                errors.push(SyntaxError { message: format!("unrecognized token: \"{shown}\""), start: l.start, end: l.end, expected: Vec::new() });
                 stack.last_mut().unwrap().clause.push(leaf);
             }
             _ => stack.last_mut().unwrap().clause.push(leaf),
@@ -684,7 +628,7 @@ fn is_batch_end(flavor: Flavor, text: &str, l: &Lexeme) -> bool {
 mod tests {
     use super::*;
 
-    const ALL: [Flavor; 4] = [Flavor::MYSQL, Flavor::Mysql { backslash_escapes: false, ansi_quotes: true, version: 80400 }, Flavor::ClickHouse, Flavor::SqlServer];
+    const ALL: [Flavor; 2] = [Flavor::ClickHouse, Flavor::SqlServer];
 
     fn statements(flavor: Flavor, text: &str) -> usize {
         let t = parse(flavor, text);
@@ -702,31 +646,19 @@ mod tests {
 
     #[test]
     fn splits_statements() {
-        assert_eq!(statements(Flavor::MYSQL, "select ';'; select \"a;b\"; -- c;\nselect `d;`"), 3);
-        assert_eq!(statements(Flavor::MYSQL, "create procedure p() begin select 1; if a then select 2; end if; end; select 3"), 2);
-        assert_eq!(statements(Flavor::MYSQL, "begin; select 1; commit"), 3);
-        assert_eq!(statements(Flavor::MYSQL, "create table t (begin int); select 1"), 2);
-        assert_eq!(statements(Flavor::MYSQL, "create table begin (a int); select 1"), 2);
-        assert_eq!(statements(Flavor::MYSQL, "create procedure p(x int) begin case x when 1 then select 1; else select 2; end case; end; select 3"), 2);
-        assert_eq!(statements(Flavor::MYSQL, "create procedure p() begin a:begin select 1; end a; select 2; end; select 3"), 2);
-        assert_eq!(statements(Flavor::MYSQL, "create function f() returns int language javascript as $$ return 1; $$; select 2"), 2);
-        assert_eq!(statements(Flavor::MYSQL, "/*!50003 create procedure p() begin select 1; end */; select 2"), 2);
-        assert_eq!(statements(Flavor::MYSQL, "create procedure p() begin if 1 then select 1; end /*!80000 if */; select 2; end; select 3"), 2);
-        assert_eq!(statements(Flavor::MYSQL, "create procedure p() begin select 1; end /*!99999 if */; select 3"), 2);
         assert_eq!(statements(Flavor::SqlServer, "begin select 1; select 2; end; select 3"), 2);
         assert_eq!(statements(Flavor::SqlServer, "begin tran; select 1; commit"), 3);
         assert_eq!(statements(Flavor::SqlServer, "select 1\nGO\nselect 2\ngo 5\nselect 3"), 3);
         assert_eq!(statements(Flavor::SqlServer, "select 1\nGO -- next batch\nselect 2"), 2);
+        // A carriage return ends a comment on SQL Server, which runs what follows it.
+        assert_eq!(statements(Flavor::SqlServer, "select 1 -- one\r; select 2"), 2);
         assert_eq!(statements(Flavor::ClickHouse, "select $x$;$x$; select {a:Array(UInt8)}"), 2);
     }
 
     #[test]
     fn reads_each_dialects_quotes() {
-        assert!(parse(Flavor::MYSQL, r"select 'it\'s'").errors.is_empty());
-        assert!(!parse(Flavor::Mysql { backslash_escapes: false, ansi_quotes: false, version: 80400 }, r"select 'it\'s'").errors.is_empty());
         assert!(parse(Flavor::SqlServer, "select [a]]b], N'c''d' /* x /* y */ z */").errors.is_empty());
         assert!(parse(Flavor::ClickHouse, r"select 'a\'b', `c`, 1::Int8").errors.is_empty());
-        assert_eq!(statements(Flavor::MYSQL, "select 1 --2; select 3"), 2);
         assert!(parse(Flavor::ClickHouse, "select 1 as $a$b$, json.@c, @@d").errors.is_empty());
         assert!(parse(Flavor::SqlServer, "select\u{1}1").errors.is_empty());
     }
@@ -734,35 +666,11 @@ mod tests {
     #[test]
     fn stays_linear_on_openers_with_no_closer() {
         let tags: String = (0..40_000).map(|i| format!("$a{i}$ ")).collect();
-        for (flavor, text) in [(Flavor::ClickHouse, tags.clone()), (Flavor::MYSQL, tags), (Flavor::ClickHouse, "{a:".repeat(160_000)), (Flavor::SqlServer, "go ".repeat(80_000))] {
+        for (flavor, text) in [(Flavor::ClickHouse, tags), (Flavor::ClickHouse, "{a:".repeat(160_000)), (Flavor::SqlServer, "go ".repeat(80_000))] {
             let started = std::time::Instant::now();
             assert_eq!(parse(flavor, &text).print(), text);
             assert!(started.elapsed().as_secs() < 2, "{flavor:?}");
         }
-    }
-
-    #[test]
-    fn runs_a_conditional_comment_as_the_servers_version_does() {
-        fn spans(flavor: Flavor, text: &str) -> Vec<&str> {
-            let tree = parse(flavor, text);
-            crate::statements(crate::Dialect::Mysql, &tree).iter().map(|&(start, end)| &text[start as usize..end as usize]).collect()
-        }
-        let newer = Flavor::Mysql { backslash_escapes: true, ansi_quotes: false, version: 260700 };
-        // Six digits count only before whitespace: otherwise the sixth is SQL.
-        assert_eq!(spans(Flavor::MYSQL, "SELECT /*!800000+1 */;"), ["SELECT /*!800000+1 */"]);
-        assert_eq!(spans(Flavor::MYSQL, "/*!99999 /* note */ */ SELECT 2;"), ["SELECT 2"]);
-        assert_eq!(spans(Flavor::MYSQL, "SELECT /*!260700 1 */;"), ["SELECT"]);
-        for unfinished in ["/*!99999 /* note */ SELECT 2;", "/*!80000 /* note */ SELECT 2;", "/*!80000 SELECT '*/';"] {
-            let tree = parse(Flavor::MYSQL, unfinished);
-            assert_eq!(tree.print(), unfinished);
-            assert!(!tree.errors.is_empty(), "{unfinished}");
-        }
-        let procedure = "/*!80000 CREATE PROCEDURE p() BEGIN SELECT 1; SELECT 2; END /* note */";
-        assert_eq!(parse(Flavor::MYSQL, procedure).errors[0].message, "\"/*!80000\" is never closed");
-        assert_eq!(spans(Flavor::MYSQL, procedure).len(), 1);
-        assert_eq!(spans(newer, "SELECT /*!260700 1 */;"), ["SELECT /*!260700 1 */"]);
-        assert_eq!(spans(Flavor::MYSQL, "CREATE PROCEDURE p() BEGIN SELECT 1; END /*!99999 IF */; SELECT 3;"), ["CREATE PROCEDURE p() BEGIN SELECT 1; END", "SELECT 3"]);
-        assert_eq!(spans(Flavor::MYSQL, "CREATE PROCEDURE p() BEGIN IF 1 THEN SELECT 1; END /*!80000 IF */; END; SELECT 3;").len(), 2);
     }
 
     #[test]
@@ -772,9 +680,51 @@ mod tests {
     }
 
     #[test]
+    fn reads_clickhouse_text_as_clickhouse_does() {
+        // A block comment nests, `//` starts a line comment, typographic quotes quote, and Unicode's
+        // spaces are whitespace, which ends a word.
+        assert!(parse(Flavor::ClickHouse, "SELECT 1 /* a /* b */ ( */ AS x").errors.is_empty());
+        assert_eq!(parse(Flavor::ClickHouse, "SELECT 1 /* a /* b */ AS x").errors.len(), 1);
+        assert!(parse(Flavor::ClickHouse, "SELECT 1 // ( it's\n AS x").errors.is_empty());
+        assert!(parse(Flavor::ClickHouse, "SELECT ‘( it's’ AS s, “(” AS n").errors.is_empty());
+        assert!(parse(Flavor::ClickHouse, "SELECT 1 AS“a(b”").errors.is_empty());
+        assert_eq!(statements(Flavor::ClickHouse, "SELECT\u{a0}$h$a;b$h$; SELECT 2"), 2);
+    }
+
+    /// The lexing corpus's ClickHouse readings: its strings and quoted names are this lexer's, and no
+    /// token stands inside one of its comments.
+    #[test]
+    fn reads_the_corpus() {
+        // The corpus is the workspace's: a crate's packaged tarball holds none of it.
+        if !std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../core/Cargo.toml")).exists() {
+            return;
+        }
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../core/tests/lexical.json");
+        let corpus: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).expect("the corpus")).expect("JSON");
+        let texts = |reading: &serde_json::Value, key: &str| reading.get(key).and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect::<Vec<_>>()).unwrap_or_default();
+        let mut read = 0;
+        for case in corpus["cases"].as_array().expect("cases") {
+            let Some(reading) = case["readings"].get("clickhouse").filter(|r| r.get("error").is_none()) else { continue };
+            let text = case["text"].as_str().expect("text");
+            let (lexemes, _) = lexemes(Flavor::ClickHouse, text);
+            let strings: Vec<&str> = lexemes.iter().filter(|l| matches!(l.kind, STRING | QUOTED)).map(|l| &text[l.start as usize..l.end as usize]).collect();
+            assert_eq!(strings, texts(reading, "strings"), "{text:?}");
+            let mut from = 0;
+            for comment in texts(reading, "comments") {
+                let start = from + text[from..].find(&comment).expect("the comment is in the text");
+                let end = start + comment.len();
+                assert!(!lexemes.iter().any(|l| (l.start as usize) < end && l.end as usize > start), "{text:?}: a token inside {comment:?}");
+                from = end;
+            }
+            read += 1;
+        }
+        assert!(read > 5);
+    }
+
+    #[test]
     fn reports_what_doesnt_balance() {
         for (text, n) in [("select (1", 1), ("select 1)", 1), ("select ((1)", 1), ("select 'a", 1), ("select (1); select 2", 0)] {
-            assert_eq!(parse(Flavor::MYSQL, text).errors.len(), n, "{text}");
+            assert_eq!(parse(Flavor::ClickHouse, text).errors.len(), n, "{text}");
         }
     }
 }

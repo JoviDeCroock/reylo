@@ -1,4 +1,4 @@
-// What the loader's tests share: the test databases `REYLO_TEST_PG` and `REYLO_TEST_MYSQL` name and a database of a test's own on each, the drivers `lab/drivers` installs, a statement written by hand compiled by the engine's lexer, and the content mapper run over its JSON-RPC protocol, as the type check runs it.
+// What the loader's tests share: the test databases `REYLO_TEST_PG`, `REYLO_TEST_MYSQL`, `REYLO_TEST_CLICKHOUSE` and `REYLO_TEST_SQLSERVER` name and a database of a test's own on each, the drivers `lab/drivers` installs, a statement written by hand compiled by the engine's lexer, and the content mapper run over its JSON-RPC protocol, as the type check runs it.
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -8,21 +8,42 @@ import { pathToFileURL } from "node:url";
 import { reportedDiagnostics } from "../src/mapper-diagnostics.ts";
 import { EngineCore, type Dialect } from "../src/engine-core.ts";
 import { nativeBinary } from "../src/native.ts";
+import { typescriptOfModule } from "./typescript-format.ts";
 
 export const ROOT = join(import.meta.dirname, "..");
 export const DRIVERS = join(ROOT, "lab", "drivers", "node_modules");
 export const MAPPER = join(ROOT, "src", "mapper.ts");
 export const INDEX = pathToFileURL(join(ROOT, "src", "index.ts")).href;
+/** What a module a build step writes imports, "reylo/module", as a test that writes one outside the repository reaches it. */
+export const MODULE = pathToFileURL(join(ROOT, "src", "module.ts")).href;
 export const PG = process.env.REYLO_TEST_PG;
 export const MYSQL = process.env.REYLO_TEST_MYSQL;
+export const SQLSERVER = process.env.REYLO_TEST_SQLSERVER;
+/** The HTTP interface of a throwaway ClickHouse, as `http://127.0.0.1:28123`, whose user may create databases. */
+export const CLICKHOUSE = process.env.REYLO_TEST_CLICKHOUSE;
 /** A Postgres that takes TLS and asks for a password (SCRAM), with the password in its URL, for the test of channel binding. */
 export const PG_TLS = process.env.REYLO_TEST_PG_TLS;
 /** Why a test of the live Postgres skips, or `false`. */
 export const pgLive = !PG ? "REYLO_TEST_PG names no server" : !existsSync(join(DRIVERS, "postgres")) ? "lab/drivers is not installed" : false;
 /** Why a test of the live MySQL skips, or `false`. */
 export const mysqlLive = !MYSQL ? "REYLO_TEST_MYSQL names no server" : !existsSync(join(DRIVERS, "mysql2")) ? "lab/drivers is not installed" : false;
+/** Why a test of the live SQL Server skips, or `false`. */
+export const sqlserverLive = !SQLSERVER ? "REYLO_TEST_SQLSERVER names no server" : !existsSync(join(DRIVERS, "mssql")) ? "lab/drivers is not installed" : false;
+
+/** Why a test of the live ClickHouse skips, or `false`. */
+export const clickhouseLive = !CLICKHOUSE ? "REYLO_TEST_CLICKHOUSE names no server" : !existsSync(join(DRIVERS, "@clickhouse", "client")) ? "lab/drivers is not installed" : false;
 
 /** A driver as `lab/drivers` installs it: an ES module's default export, as postgres.js 4's. */
+/**
+ * Whether the test file expects REYLO_COLUMN_RETYPED warnings, which it says by setting `expected`.
+ * Elsewhere one fails the file: a module run on the schema it was built against never warns, so
+ * every type the suites run is checked for a false warning.
+ */
+export const retypedWarnings = { expected: false };
+process.on("warning", (w: Error & { code?: string }) => {
+  if (w.code === "REYLO_COLUMN_RETYPED" && !retypedWarnings.expected) throw new Error(`a module warned of a retyped column on a schema no migration changed: ${w.message}`);
+});
+
 export function driver(name: string): any {
   const pkg = name.startsWith("@") ? name.split("/").slice(0, 2).join("/") : name.split("/")[0]!;
   const m = createRequire(join(DRIVERS, pkg, "package.json"))(name);
@@ -76,7 +97,9 @@ const handWrittenKept = new Map<string, HandWritten>();
  * reads its placeholders (the `lex` request, through the one-shot `reylo engine <database> call`,
  * so that a test can define a query at once), and each is written as its database binds it, `$n`
  * on Postgres, numbered once per name by `params` (by default the names in the order they first
- * appear), and one `?` per placeholder on MySQL and SQLite. `text` is the statement the database
+ * appear), one `?` per placeholder on MySQL and SQLite, and on ClickHouse as it is written,
+ * `{name:Type}`, the one form a statement defined by hand takes there, and on SQL Server, whose
+ * driver binds by name, `@p_n`, its place in the binding order. `text` is the statement the database
  * receives, `order` the name each value binds, `marks` each placeholder's place in `text`, and
  * `params` the names, which spread into `defineQuery` beside `sql`.
  */
@@ -102,14 +125,16 @@ export function handWritten(sql: string, dialect: Dialect, params?: readonly str
   for (const p of lexed.placeholders) {
     if (dialect === "postgres" && !names.includes(p.name)) throw new Error(`${JSON.stringify(sql)}: its placeholder for ${p.name} is not one of ${JSON.stringify(names)}`);
     text += sql.slice(last, at(p.start));
-    const written = dialect === "postgres" ? `$${names.indexOf(p.name) + 1}` : "?";
+    const own = sql.slice(at(p.start), at(p.end));
+    if (dialect === "clickhouse" && !own.startsWith("{")) throw new Error(`${JSON.stringify(sql)}: a ClickHouse statement defined by hand is sent as written, so its placeholder for ${p.name} is written {${p.name}:Type}`);
+    const written = dialect === "clickhouse" ? own : dialect === "postgres" ? `$${names.indexOf(p.name) + 1}` : dialect === "sqlserver" ? `@p_${order.length + 1}` : "?";
     marks.push([text.length, text.length + written.length]);
     text += written;
     order.push(p.name);
     last = at(p.end);
   }
   text += sql.slice(last);
-  const compiled = { sql, params: [...names], text, order: dialect === "postgres" ? [...names] : order, marks };
+  const compiled = { sql, params: [...names], text, order: dialect === "postgres" || dialect === "clickhouse" ? [...names] : order, marks };
   handWrittenKept.set(key, compiled);
   return compiled;
 }
@@ -127,16 +152,21 @@ export async function postgresDatabase(prefix: string, setup?: string) {
   const url = new URL(PG!);
   url.pathname = `/${name}`;
   const sql = postgres(url.href, { max: 1, onnotice: () => {} });
-  if (setup) await sql.unsafe(setup).simple();
-  return {
-    url: url.href,
-    sql,
-    async drop() {
-      await sql.end();
-      await admin.unsafe(`drop database if exists ${name} with (force)`);
-      await admin.end();
-    },
+  const drop = async () => {
+    await sql.end();
+    await admin.unsafe(`drop database if exists ${name} with (force)`);
+    await admin.end();
   };
+  if (setup) {
+    try {
+      await sql.unsafe(setup).simple();
+    } catch (e) {
+      // A setup that fails drops the database and closes both connections, which would otherwise keep the test's process alive.
+      await drop();
+      throw e;
+    }
+  }
+  return { url: url.href, sql, drop };
 }
 
 /** A database of a test's own on the test MySQL, its URL, and a mysql2 connection to it as the driver connects by default, with `setup` run first. */
@@ -152,7 +182,15 @@ export async function mysqlDatabase(prefix: string, setup?: string) {
   url.pathname = `/${name}`;
   if (setup) {
     const setter = await connect(name, true);
-    await setter.query(setup);
+    try {
+      await setter.query(setup);
+    } catch (e) {
+      // A setup that fails drops the database and closes both connections, which would otherwise keep the test's process alive.
+      await setter.end();
+      await admin.query(`drop database if exists ${name}`);
+      await admin.end();
+      throw e;
+    }
     await setter.end();
   }
   const db = await connect(name);
@@ -166,6 +204,116 @@ export async function mysqlDatabase(prefix: string, setup?: string) {
       await admin.end();
     },
   };
+}
+
+/** The `mssql` configuration of the SQL Server `url` names (`sqlserver://user:password@host:port/database?encrypt=true&trustServerCertificate=true`), on `database`, with `options` beside its TLS settings. */
+export function mssqlConfig(url: string, database: string, options: Record<string, unknown> = {}) {
+  const u = new URL(url);
+  return {
+    server: u.hostname,
+    port: Number(u.port || 1433),
+    user: decodeURIComponent(u.username),
+    password: decodeURIComponent(u.password),
+    database,
+    options: { encrypt: u.searchParams.get("encrypt") !== "false", trustServerCertificate: u.searchParams.get("trustServerCertificate") === "true", ...options },
+  };
+}
+
+/** A database of a test's own on the test SQL Server, its URL, and an `mssql` pool of it with `options` (the driver's, such as `decimalAsString`), with `setup` run first, batch by batch as its `GO` lines part it. */
+export async function sqlserverDatabase(prefix: string, setup?: string, options: Record<string, unknown> = {}) {
+  const mssql = driver("mssql");
+  const admin = await new mssql.ConnectionPool(mssqlConfig(SQLSERVER!, "master")).connect();
+  const name = `${prefix}_${process.pid}`;
+  const drop = `if db_id(N'${name}') is not null begin alter database [${name}] set single_user with rollback immediate; drop database [${name}]; end`;
+  await admin.request().batch(drop);
+  await admin.request().batch(`create database [${name}]`);
+  const pool = await new mssql.ConnectionPool(mssqlConfig(SQLSERVER!, name, options)).connect();
+  for (const batch of (setup ?? "").split(/^\s*go\s*$/im)) if (batch.trim()) await pool.request().batch(batch);
+  const url = new URL(SQLSERVER!);
+  url.pathname = `/${name}`;
+  return {
+    url: url.href,
+    pool,
+    mssql,
+    /** Another pool of the database, with other options. */
+    connect: (other: Record<string, unknown>) => new mssql.ConnectionPool(mssqlConfig(SQLSERVER!, name, other)).connect(),
+    async drop() {
+      await pool.close();
+      await admin.request().batch(drop);
+      await admin.close();
+    },
+  };
+}
+
+/**
+ * An account of a test's own on the test MySQL, granted `databases` alone, with the URL of each of them for it. MySQL's schema fingerprint reads every database the session's account may reach, so a test that needs it to hold still runs its sessions as such an account: the databases other tests make and drop meanwhile are out of its sight.
+ */
+export async function mysqlAccount(admin: { query(sql: string): Promise<unknown> }, user: string, databases: string[]) {
+  await admin.query(`drop user if exists '${user}'@'%'`);
+  await admin.query(`create user '${user}'@'%'`);
+  try {
+    // A `_` in a granted database's name matches any character, unless escaped.
+    for (const database of databases) await admin.query(`grant all on \`${database.replaceAll("_", "\\_")}\`.* to '${user}'@'%'`);
+  } catch (e) {
+    await admin.query(`drop user if exists '${user}'@'%'`);
+    throw e;
+  }
+  return {
+    url(database: string) {
+      const url = new URL(MYSQL!);
+      url.username = user;
+      url.password = "";
+      url.pathname = `/${database}`;
+      return url.href;
+    },
+    drop: () => admin.query(`drop user if exists '${user}'@'%'`),
+  };
+}
+
+/** A database of a test's own on the test ClickHouse, the URL a project names it by, the address of its HTTP interface, which a client takes, and a client of `@clickhouse/client` on it, with each statement of `setup` run first, a `;` at a line's end between two. */
+export async function clickhouseDatabase(prefix: string, setup?: string) {
+  const { createClient } = driver("@clickhouse/client");
+  const admin = createClient({ url: CLICKHOUSE! });
+  const name = `${prefix}_${process.pid}`;
+  await admin.command({ query: `DROP DATABASE IF EXISTS ${name}` });
+  await admin.command({ query: `CREATE DATABASE ${name}` });
+  const url = new URL(CLICKHOUSE!);
+  url.pathname = `/${name}`;
+  const client = createClient({ url: url.href });
+  for (const statement of (setup ?? "").split(/;[ \t]*$/m)) if (statement.trim()) await client.command({ query: statement });
+  return {
+    url: `clickhouse+${url.href}`,
+    address: url.href,
+    client,
+    /** Another client of the database, with `options` beside its URL. */
+    connect: (options: Record<string, unknown>) => createClient({ url: url.href, ...options }),
+    async drop() {
+      await client.close();
+      await admin.command({ query: `DROP DATABASE IF EXISTS ${name}` });
+      await admin.close();
+    },
+  };
+}
+
+/**
+ * An account of a test's own on the test ClickHouse, granted `database` alone, with that database's URL for it. ClickHouse's schema fingerprint reads every database the session's account may reach, so a test that needs it to hold still runs its sessions as such an account, as {@link mysqlAccount}'s do. `system.dictionaries`, which the fingerprint reads, takes a grant of its own, and lists the dictionaries of the granted databases alone.
+ */
+export async function clickhouseAccount(admin: { command(of: { query: string }): Promise<unknown> }, user: string, database: string) {
+  const drop = () => admin.command({ query: `DROP USER IF EXISTS ${user}` });
+  await drop();
+  await admin.command({ query: `CREATE USER ${user} IDENTIFIED BY 'reylo'` });
+  try {
+    await admin.command({ query: `GRANT ALL ON ${database}.* TO ${user}` });
+    await admin.command({ query: `GRANT SELECT ON system.dictionaries TO ${user}` });
+  } catch (e) {
+    await drop();
+    throw e;
+  }
+  const url = new URL(CLICKHOUSE!);
+  url.username = user;
+  url.password = "reylo";
+  url.pathname = `/${database}`;
+  return { url: `clickhouse+${url.href}`, drop };
 }
 
 /** A diagnostic the content mapper reports. */
@@ -215,11 +363,27 @@ export async function transform(root: string, files: Record<string, string>): Pr
       out[name] = { text: result.text, diagnostics: reportedDiagnostics(result) };
     }
     await call("closeProject", { projectHandle: "p" });
+    for (const [name, content] of Object.entries(files)) sameTypescript(root, name, content, out[name]!.text);
     return out;
   } finally {
     child.stdin.end();
     await new Promise((resolve) => child.once("exit", resolve));
   }
+}
+
+/**
+ * Holds `reylo analyze --format typescript`, the binary's port of the content mapper's renderer, to
+ * the module the content mapper wrote for a `.sql` file: its Params, and what `.run()` resolves to.
+ * Run where the content mapper reads the project, from `root`, with the file's text on standard
+ * input; a statement whose database the binary cannot reach is not compared.
+ */
+function sameTypescript(root: string, name: string, content: string, module: string): void {
+  if (!name.endsWith(".sql")) return;
+  const expected = typescriptOfModule(module);
+  if (expected === undefined) return;
+  const run = spawnSync(nativeBinary(), ["analyze", "--format", "typescript", "-"], { cwd: root, input: content, encoding: "utf8" });
+  if (run.status !== 0 && run.status !== 1) return;
+  if (run.stdout !== expected) throw new Error(`reylo analyze --format typescript prints ${name} otherwise than the content mapper declares it:\n--- content mapper\n${expected}--- reylo analyze\n${run.stdout}`);
 }
 
 /** TypeScript's language server for the project at `root`, over stdio with LSP framing, as an editor talks to it. */

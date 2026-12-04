@@ -2,7 +2,7 @@
 // cursor is (lib/live/complete.ts), closing and matching brackets, drawn as
 // the page draws a code block. Shiki colours the text (lib/live/highlight.ts), and a diagnostic is
 // drawn as the page draws every Reylo error, a squiggle under its range and the pinned card under
-// its last line (docs-kit's `.dk-error` and `.dk-error-line`), in space the card opens there, so it
+// its last line (Darjeeling's `.dk-error` and `.dk-error-line`), in space the card opens there, so it
 // never covers the code. The schema card's editor (createSchemaEditor) is the same editor without
 // completions, for the DDL of a schema of the reader's own.
 import { acceptCompletion, autocompletion, closeBrackets, closeBracketsKeymap, completionKeymap, completionStatus, moveCompletionSelection, selectedCompletion } from '@codemirror/autocomplete';

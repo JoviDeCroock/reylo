@@ -1,23 +1,21 @@
 ---
 title: Supabase
-description: How to use Reylo with Supabase. The connection the type check reads, postgres.js and pg through Supabase's poolers, local development and CI with the Supabase CLI, exact floats and Row Level Security.
+description: Use Reylo with Supabase. Covers direct and session-pooler connections, postgres.js and pg, local CLI workflows, CI, exact floats and Row Level Security.
 ---
 
 <p className="dk-subheader">Reylo on Supabase's Postgres</p>
 
-A Supabase project is a Postgres database, so everything on the [Postgres](/postgres) page holds for it.
+A Supabase project is a Postgres database, so everything on the [Postgres](/docs/postgres) page holds for it.
 
 | | |
 | --- | --- |
 | Dialect | Postgres |
 | The type check reads | The direct connection or the session pooler, and in development the database `supabase start` runs |
 | Drivers | postgres.js or `pg`, through any of Supabase's connections |
-| Migrations | The Supabase CLI's, in `supabase/migrations`, applied to the local database, or [`reylo migrate`](/migrate/docs) through the session pooler or the direct connection, never port 6543 |
+| Migrations | The Supabase CLI's, in `supabase/migrations`, applied to the local database, or [`reylo migrate`](/docs/migrate) through the session pooler or the direct connection, never port 6543 |
 | JavaScript client | Calls Supabase's REST API, so `.run()` doesn't take it ([Drivers](#drivers)) |
 
-The examples on this page use this schema:
-
-<Details summary="View the schema behind the examples" id="schema">
+<PageSchema>
 
 ```sql file="schema.sql" dialect="postgres"
 create table notes (
@@ -29,7 +27,7 @@ create table notes (
 );
 ```
 
-</Details>
+</PageSchema>
 
 ## Connection
 
@@ -54,7 +52,7 @@ Why not the transaction pooler:
 - The type check prepares each query on its session. The transaction pooler shares sessions between clients, so their prepared queries collide. The type check refuses its port, 6543.
 - Copy each connection string from the Connect panel of your project's dashboard.
 - The direct connection is IPv6 only, unless your project has Supabase's IPv4 add-on. From a network without IPv6, use the session pooler.
-- With no TLS setting in the URL, the connection is encrypted, since Supabase offers TLS. To check its certificate too, download it from your project's database settings and [name it in the URL](/configuration#direct_url).
+- With no TLS setting in the URL, Reylo tries TLS by default (`sslmode=prefer`); add `sslmode=require` to require encryption. To verify Supabase's certificate too, download it from your project's database settings and [pass it in the URL](/docs/configuration#direct_url).
 
 ## Drivers
 
@@ -113,10 +111,32 @@ supabase migration up
 supabase db reset
 ```
 
+To use [Reylo Migrate](/docs/migrate) instead, start it from that database. Its migrations run on each new Supabase database:
+
+```sh
+reylo migrate init
+# on a new database: the local one after supabase db reset, a branch, a project
+reylo migrate deploy
+```
+
+A project begun with Reylo v0.8 or earlier creates `supabase_realtime` in its `init.sql`, which every Supabase database has already. Start its migrations again from your development database, then record them on each other database:
+
+```sh
+mv reylo reylo-old
+reylo migrate init
+reylo migrate history push --url <url>
+```
+
+The new `init.sql` makes the schema alone. Insert the rows a new database needs in a new migration, skipping rows already there:
+
+```sql
+insert into plans (id, name) values (1, 'free') on conflict do nothing;
+```
+
 About the local database:
 
 - The local database has Supabase's own schemas, such as `auth` and `storage`. A query that reads `auth.users` is typed as it is on your project.
-- The type check reads every `.sql` file that `tsconfig.json` takes in, and a migration of several statements is an error. If your `include` takes in `supabase/`, as `**/*` does, add `"exclude": ["supabase"]`.
+- The type check reads every `.sql` file included by `tsconfig.json`, and multi-statement migrations fail as queries. If `include` matches `supabase/` (such as `**/*`), add `"exclude": ["supabase"]`.
 
 ## CI
 

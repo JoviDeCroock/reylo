@@ -16,7 +16,21 @@ test("the engine's lexer answers alike through its long-lived child and its one-
     ["select E'it\\'s :not', $$costs $2 or :more$$, $q$:no$q$ as note, :id::int as id", "postgres", ["id"]],
     ["select 'C:\\', ?3, `:w`, ? -- :v\n /* :u */", "sqlite", ["3", "4"]],
     ["select 'C:\\', :x, \"\\\", :y -- :v\n", "sqlite", ["x", "y"]],
+    ["select id /* see /* below */, :x -- */", "sqlite", ["x"]],
     ["select [a'b] as x, :p as p, [c'd?] as y, [n:m] from t where z = :z", "sqlite", ["p", "z"]],
+    ["merge t using s on t.id = s.id when matched then update set v = :v output $action, inserted.[a:b], @@rowcount, $12.50, geography::Point(:lat, 1, 4326);", "sqlserver", ["v", "lat"]],
+    ["select @a$b#c, @g.STDistance(@h) from t", "sqlserver", ["a$b#c", "g", "h"]],
+    ["declare @since datetime2 = dateadd(day, -@days, sysutcdatetime()), @t table (id int); select id from orders where placed_at > @since and user_id = @user", "sqlserver", ["days", "user"]],
+    ["declare @a int = case when @flag = 1 then 2 else 3 end, @b int = 4; select @b as b", "sqlserver", ["flag"]],
+    ["select [a]]:b] as x, N'it''s :y', e'\\' as z, :p from [t]", "sqlserver", ["p"]],
+    ["SELECT {id:UInt64}, { since : DateTime64(3, 'UTC') }, {e:Enum8('}' = 1, 'it\\'s' = 2)}, c ? a :b, doc.a.:Int64, m[:k], {x}, {1:UInt8}, {id:UInt64} FROM t", "clickhouse", ["id", "since", "e"]],
+    ["SELECT :id::UInt64, x::String FROM t WHERE n IN :ns::Array(UInt8) AND s = :s::String AND :bare", "clickhouse", ["id", "ns", "s"]],
+    ["SELECT c ? a :b::String, c ? 'x' /* or */ :d::String, c ? (d ? 1 :e::UInt8) :f::UInt8, c ? :g::UInt8 : 0, c ? 1 : :h::UInt8, :i::UInt8 FROM t", "clickhouse", ["g", "h", "i"]],
+    ["SELECT 1 ? abs(:n::Int32) : 0 AS v, c ? 1 + :m::Int32 : 0, c ? a AND :o::UInt8 : 0, c ? [:p::UInt8, 2] : [], (c ? 1 : 2) + :q::UInt8, c ? f(a) :g::String, c ? m['k'] -- :x::UInt8\n :h::String, c ? $t$?$t$ :j::String FROM t", "clickhouse", ["n", "m", "o", "p", "q"]],
+    ["SELECT 1 AS a$b$, {p:UInt8} AS q, 2 AS c$b$, {x$y:UInt8}, $tag${no:UInt8}$tag$", "clickhouse", ["p", "x$y"]],
+    ["SELECT c ? {r:UInt8} :s::UInt8, c ? {t:Decimal(9, 2)} + 1 : 0", "clickhouse", ["r", "t"]],
+    ["SELECT 1 ? a$and :b::UInt8, 1 ? a$b$ :c::UInt8, :d::UInt8 FROM (SELECT 1 AS a$and, 2 AS b, 3 AS a$b$, 4 AS c)", "clickhouse", ["d"]],
+    ["SELECT 'it\\'s {a:UInt8}', `{b:UInt8}\\``, \"{c:UInt8}\\\"\" # {d:UInt8}\n #! {e:UInt8}\n /* {f:UInt8} /* {g:UInt8} */ {h:UInt8} */, $q${i:UInt8}$q$, {k:UInt8} -- {j:UInt8}", "clickhouse", ["k"]],
   ];
   for (const [sql, dialect, params] of statements) {
     // A text of its own for the one-shot form, so that neither answers from what the other kept.
@@ -24,6 +38,20 @@ test("the engine's lexer answers alike through its long-lived child and its one-
     assert.deepEqual(kept.params, params, `${dialect}: ${sql}`);
     assert.deepEqual(once.params, kept.params, `${dialect}: ${sql}`);
     assert.deepEqual(once.placeholders, kept.placeholders, `${dialect}: ${sql}`);
+  }
+});
+
+test("the engine's lexer reads the corpus every scanner of a statement's text is held to", async () => {
+  // engine/core/tests/lexical.json: each input with its reading on each dialect, which the engine's own tests run too.
+  const { readFile } = await import("node:fs/promises");
+  const corpus = JSON.parse(await readFile(new URL("../engine/core/tests/lexical.json", import.meta.url), "utf8")) as { cases: { about: string; text: string; readings: Partial<Record<Dialect, { params?: string[]; error?: string }>> }[] };
+  const engine = await load("sqlite");
+  for (const { about, text, readings } of corpus.cases) {
+    for (const [dialect, reading] of Object.entries(readings) as [Dialect, { params?: string[]; error?: string }][]) {
+      const at = `${dialect}, ${about}: ${JSON.stringify(text)}`;
+      if (reading.error !== undefined) await assert.rejects(engine.lexAsync(text, dialect), (e: Error) => e.message.includes(reading.error!), at);
+      else if (reading.params) assert.deepEqual((await engine.lexAsync(text, dialect)).params, reading.params, at);
+    }
   }
 });
 
@@ -40,6 +68,10 @@ test("a statement written by hand compiles through the engine's lexer, as a buil
     assert.deepEqual([q.params, q.order], [["id", "name"], ["id", "name", "id"]]);
     assert.deepEqual(q.marks.map(([start, end]) => q.text.slice(start, end)), ["?", "?", "?"]);
   }
+  // SQL Server binds by name: each placeholder is `@p_n`, its place in the binding order.
+  const ss = handWritten("select @id as id, '@no' as s, @name as name", "sqlserver");
+  assert.equal(ss.text, "select @p_1 as id, '@no' as s, @p_2 as name");
+  assert.deepEqual([ss.params, ss.order], [["id", "name"], ["id", "name"]]);
   // A mark is a JavaScript offset, past a character UTF-8 writes in more than one byte.
   const wide = handWritten("select 'é€😀' as s, :id as id", "mysql");
   assert.equal(wide.text.slice(...wide.marks[0]!), "?");

@@ -132,14 +132,15 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns) -> P
 }
 
 /// Whether [`plan`] reads the columns of the statement's relations: for a scalar subquery, whose
-/// aggregate may be the outer query's ([`crate::levels`]), and for `to_json`, `to_jsonb` and
+/// aggregate may be the outer query's ([`crate::levels`]), and for `to_json`, `to_jsonb`, `array_to_json` and
 /// `row_to_json`, whose bare argument is a whole row only where it is no column.
 pub fn needs_columns(sql: &str) -> bool {
     crate::stack::run(|| needs_columns_here(sql))
 }
 
 fn needs_columns_here(sql: &str) -> bool {
-    sql.to_ascii_lowercase().contains("to_json") || crate::levels::needed(sql)
+    let whole_row = crate::analyze::analyze(sql).is_ok_and(|parsed| parsed.functions.iter().any(|f| matches!(f.as_str(), "to_json" | "to_jsonb" | "row_to_json" | "array_to_json")));
+    whole_row || crate::levels::needed(sql)
 }
 
 /// Every probe [`plan`] may ask for, whatever the trust check and the relations' columns turn out
@@ -247,9 +248,18 @@ pub fn resolve(shape: &Shape, probes: &[Option<Outcome>], registry: &TypeRegistr
     let mut unresolved = Vec::new();
     let ctx = ResolveCtx { probes, registry, param_oids, document: true };
     let (ty, non_null) = ctx.node(shape, "", &mut unresolved);
+    Resolved { ty: document(as_json_holds(ty, registry)), non_null, unresolved }
+}
+
+/// A resolved type as JSON holds its values, at any depth: a type with a cast of its own to JSON
+/// as the JSON that cast writes, and a slot that may hold JSON's null nullable. A struct keeps every
+/// field, two of one name included, which the result's naming rules refuse
+/// ([`crate::analysis::repeated_field`]). Applied once a whole type is resolved, to a document
+/// and to each item of a tuple, whose JSON Schema is written from it.
+fn as_json_holds(ty: Type, registry: &TypeRegistry) -> Type {
     let mut ty = registry.through_json_casts(ty);
     json_null_slots(&mut ty);
-    Resolved { ty: document(ty), non_null, unresolved }
+    ty
 }
 
 /// Make every slot inside a document's content, at any depth, that may hold JSON's null nullable:
@@ -1672,8 +1682,8 @@ struct ResolveCtx<'a> {
     probes: &'a [Option<Outcome>],
     registry: &'a TypeRegistry,
     param_oids: &'a [u32],
-    /// Whether the shape is read as JSON, where a row is an object, which keeps the last of two
-    /// fields of one name; a row at a SQL position is read by position, every field in its place.
+    /// Whether the shape is read as JSON, where a row is an object; a row at a SQL position is read
+    /// by position, every field in its place.
     document: bool,
 }
 
@@ -1681,18 +1691,6 @@ struct ResolveCtx<'a> {
 /// JSON Schema a CHECK holds it to refuses null.
 fn may_be_json_null(ty: &Type) -> bool {
     matches!(&ty.kind, Kind::Json(JsonType { content: None, .. })) && ty.schema().is_none_or(|schema| crate::schema_type::admits(&schema, &Value::Null))
-}
-
-/// `fields` with the last of each name, where the first of it stood.
-fn last_of_each_name(fields: Vec<Field>) -> Vec<Field> {
-    let mut out: Vec<Field> = Vec::with_capacity(fields.len());
-    for field in fields {
-        match out.iter_mut().find(|f| f.name == field.name) {
-            Some(first) => *first = field,
-            None => out.push(field),
-        }
-    }
-    out
 }
 
 impl ResolveCtx<'_> {
@@ -1725,7 +1723,7 @@ impl ResolveCtx<'_> {
         let ty = if col.whole_row { self.registry.render_row(col.type_oid) } else { crate::postgres::nest(col, self.registry) };
         // A built array of arrays carries its elements' nullability at its innermost level, as a result column does.
         let items = if col.nested.is_some() { None } else { col.nullable_items };
-        col.facts.apply(col.non_finite.apply(crate::postgres::with_document(crate::postgres::with_values(crate::postgres::with_distinct(crate::postgres::with_items(ty, items), col.distinct_items, true), col.values.as_deref(), self.registry.holds_strings(col.type_oid)), col.document.as_ref())))
+        col.facts.apply(col.non_finite.apply(crate::postgres::with_document(crate::postgres::with_values(crate::postgres::with_distinct(crate::postgres::with_items(ty, items), col.distinct_items), col.values.as_deref(), self.registry.holds_strings(col.type_oid)), col.document.as_ref())))
     }
 
     /// One shape as (type, whether the value can never be null).
@@ -1743,7 +1741,7 @@ impl ResolveCtx<'_> {
             }
             Shape::Array { items, non_null, distinct } => {
                 let (of, items_non_null) = self.node(items, &join(path, "[]"), unresolved);
-                (crate::postgres::with_distinct(Type::array(Slot::new(of, !items_non_null)), *distinct, true), *non_null)
+                (crate::postgres::with_distinct(Type::array(Slot::new(of, !items_non_null)), *distinct), *non_null)
             }
             // A tuple is the JSON Schema of an array of exactly its items, each as the database
             // writes it inside a document. Where NULL items are left out and one may be NULL,
@@ -1755,6 +1753,7 @@ impl ResolveCtx<'_> {
                     .iter()
                     .map(|item| {
                         let (ty, non_null) = self.node(item, &join(path, "[]"), unresolved);
+                        let ty = as_json_holds(ty, self.registry);
                         let bases = self.registry.domain_bases(&ty.names());
                         (ty.renamed(&|name| bases.get(name).cloned()), non_null)
                     })
@@ -1832,7 +1831,6 @@ impl ResolveCtx<'_> {
                             Field::new(col.name.clone(), ty, (col.nullable && present) || json_null)
                         })
                         .collect();
-                    let fields = if self.document { last_of_each_name(fields) } else { fields };
                     // An outer join can null the whole row, which is then every column NULL: a
                     // column the probe proved non-null says the row is there.
                     (Type::structure(fields), !outcome.outer_join || outcome.columns.iter().any(|c| !c.nullable))
@@ -1848,7 +1846,7 @@ impl ResolveCtx<'_> {
                 Some((true, Some(names))) => match self.node(&Shape::Row { probe: *row }, path, unresolved) {
                     (Type { kind: Kind::Struct(record), .. }, non_null) if record.fields.len() == names.len() => {
                         let fields = record.fields.into_iter().zip(names).map(|(field, name)| Field { name, ..field }).collect();
-                        (Type::structure(if self.document { last_of_each_name(fields) } else { fields }), non_null)
+                        (Type::structure(fields), non_null)
                     }
                     (Type { kind: Kind::Struct(_), .. }, _) => {
                         unresolved.push(display_path(path));
@@ -2046,13 +2044,10 @@ pub(crate) fn is_star(node: &Node) -> bool {
     }
 }
 
-/// A key and its value added to an object's fields. A key given twice holds the last value given
-/// for it: `jsonb` keeps that pair alone, and `json` writes both, of which a parser keeps the last.
+/// A key and its value added to an object's fields. A key given twice stays twice, which the
+/// result's naming rules refuse ([`crate::analysis::repeated_field`]).
 fn set_field(fields: &mut Vec<(String, Shape)>, key: String, value: Shape) {
-    match fields.iter_mut().find(|(k, _)| *k == key) {
-        Some(field) => field.1 = value,
-        None => fields.push((key, value)),
-    }
+    fields.push((key, value));
 }
 
 /// A literal string, which is the only thing a key may be.
@@ -2410,9 +2405,9 @@ mod tests {
     }
 
     #[test]
-    fn a_key_given_twice_holds_its_last_value() {
+    fn a_key_given_twice_stays_twice() {
         let column = |index| Shape::Column { probe: 0, index };
-        let fields = vec![("id".to_string(), column(2)), ("name".to_string(), column(1))];
+        let fields = vec![("id".to_string(), column(0)), ("name".to_string(), column(1)), ("id".to_string(), column(2))];
         for sql in ["SELECT jsonb_build_object('id', u.id, 'name', u.name, 'id', u.email) AS o FROM users u", "SELECT json_build_object('id', u.id, 'name', u.name, 'id', u.email) AS o FROM users u", "SELECT JSON_OBJECT('id': u.id, 'name': u.name, 'id': u.email) AS o FROM users u"] {
             assert_eq!(shapes(sql).columns[0].1, Shape::Object { fields: fields.clone(), non_null: true }, "{sql}");
         }
@@ -2497,6 +2492,10 @@ mod tests {
         assert!(shapes("SELECT array_agg(id) AS ids FROM (SELECT id FROM posts) id").columns.is_empty());
         assert!(needs_columns("SELECT to_jsonb(u) AS author FROM users u") && needs_columns("SELECT row_to_json(u) FROM users u"));
         assert!(needs_columns("SELECT (SELECT json_agg(p.id) FROM posts p) AS ids") && !needs_columns("SELECT json_agg(p.id) AS ids FROM posts p"));
+        // A call is one by its name in the tree, however it is spelled, and a word in a string or
+        // a table's name is none.
+        assert!(needs_columns(r#"SELECT U&"\0074o_json"(u) FROM users u"#));
+        assert!(!needs_columns("SELECT 'to_json' AS label FROM to_json_cache"));
     }
 
     #[test]

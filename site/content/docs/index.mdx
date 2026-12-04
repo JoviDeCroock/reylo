@@ -9,9 +9,7 @@ description: Reylo is an engine that infers type information from SQL queries, r
 
 Reylo is a type inference engine for SQL. It lets you import SQL queries into your TypeScript files with full type information.
 
-If you have a query like this:
-
-<SchemaQuery>
+<PageSchema>
 
 ```sql file="schema.sql" tab="Postgres" tab-group="dialect"
 create extension if not exists pg_jsonschema;
@@ -115,15 +113,75 @@ create table events (
 ) strict;
 ```
 
+```sql file="schema.sql" tab="ClickHouse" tab-group="dialect"
+CREATE TABLE users (
+  id UInt32,                             -- no unique key: say LIMIT 1
+  name String,                           -- name: string
+  email Nullable(String),                -- email: string | null
+  role Enum8('admin' = 1, 'member' = 2)  -- role: "admin" | "member"
+    DEFAULT 'member',
+  tags Array(String),                    -- tags: string[]
+  created_at DateTime64(3, 'UTC')        -- created_at: string
+    DEFAULT now64(3)
+) ENGINE = MergeTree ORDER BY id;
+
+CREATE TABLE posts (
+  id UInt32,
+  user_id UInt32,
+  title String,
+  body Nullable(String),
+  published_at Nullable(DateTime64(3, 'UTC'))
+) ENGINE = MergeTree ORDER BY id;
+
+CREATE TABLE events (
+  id UInt32,
+  kind Enum8('click' = 1, 'key' = 2),    -- kind: "click" | "key"
+  payload String                         -- payload: string, JSON text
+) ENGINE = MergeTree ORDER BY id;
+```
+
+```sql file="schema.sql" tab="SQL Server" tab-group="dialect"
+create table users (
+  id int identity(1, 1) primary key,          -- at most one row per id
+  name nvarchar(100) not null,                -- name: string
+  email nvarchar(255) unique,                 -- email: string | null
+  role varchar(10) not null default 'member'  -- role: string
+    check (role in ('admin', 'member')),
+  tags nvarchar(max) not null default '[]'    -- tags: string, JSON text
+    check (isjson(tags) = 1),
+  created_at datetimeoffset(3)                -- created_at: string
+    not null default sysdatetimeoffset()
+);
+
+create table posts (
+  id int identity(1, 1) primary key,
+  user_id int not null references users (id),
+  title nvarchar(200) not null,
+  body nvarchar(max),
+  published_at datetimeoffset(3)
+);
+
+create table events (
+  id int identity(1, 1) primary key,
+  kind varchar(10) not null
+    check (kind in ('click', 'key')),
+  payload nvarchar(max) not null
+    check (isjson(payload) = 1)
+);
+```
+
+</PageSchema>
+
+If you have a query like this:
+
 ```sql title="get_author.sql"
+-- hover a table to see its declaration
 select u.id, u.name, count(p.id)::int as post_count
 from users u
 left join posts p on p.user_id = u.id
 where u.id = :id::int
 group by u.id
 ```
-
-</SchemaQuery>
 
 You can import it like this. Hover over `author` to see the inferred type!
 
@@ -134,24 +192,37 @@ import getAuthor from "./get_author.sql";
 
 const db = postgres(process.env.DATABASE_URL);
 const author = await getAuthor.run(db, { id: 1 });
-
-author?.
-//      ^|
 ```
+
+<Callout title="Content mappers">
 
 Reylo relies on the Content Mapper API (introduced in TypeScript 7.1) to let you directly import `.sql` files into TypeScript.
 
-Reylo infers type information about both the parameters and the return types. Throughout the docs, you will see "inference cards" like this where you can quickly see both a query and its inferred type information.
+</Callout>
+
+Reylo infers type information about both the parameters and the return types, including [nullable and optional parameters](/docs/inference#nullable-parameters). Throughout the docs, you will see "inference cards" like this where you can quickly see both a query and its inferred type information.
 
 <InferenceCard>
 
-```sql file="get_user.sql" dialect="all"
+```sql file="get_user.sql" dialect="clickhouse"
+SELECT id, name, email FROM users WHERE id = {id:UInt32} LIMIT 1
+```
+
+```sql file="get_user.sql" dialect="postgres,mysql,sqlite"
 select id, name, email from users where id = :id::int
+```
+
+```sql file="get_user.sql" dialect="sqlserver"
+select id, name, email from users where id = @id
 ```
 
 </InferenceCard>
 
-Reylo gets type information about a query by sending it to a *live dev database* and getting back the database's own type descriptors. It then maps these to TypeScript types. Reylo is the perfect option for the agent era:
+Reylo gets type information about a query by sending it to a *live dev database* and getting back the database's own type descriptors. It then maps these to TypeScript types.
+
+<HowItWorksDiagram />
+
+Reylo is the perfect option for the agent era:
 
 <div className="dk-features">
 
@@ -159,8 +230,8 @@ Reylo gets type information about a query by sending it to a *live dev database*
 - 🌵 **DRY** — no redundant hand-written types
 - 🎯 **Checked against your database** — a misspelled column is a compile error
 - 🤖 **Agent-friendly** — DRY code is more maintainable for agents
-- 🧩 **Postgres, MySQL and SQLite** — Neon, PlanetScale, Cloudflare D1, Turso and more
-- 🔌 **Your own driver** — `pg`, postgres.js, `mysql2`, `better-sqlite3` and [more](/typescript#run) in TypeScript<Rust>, sqlx in Rust</Rust>
+- 🧩 **Postgres, MySQL, SQLite, ClickHouse (preview), and SQL Server (preview)** — Neon, PlanetScale, Cloudflare D1, Turso, and more
+- 🔌 **Your own driver** — `pg`, postgres.js, `mysql2`, `better-sqlite3`, `@clickhouse/client`, `mssql`, and [more](/docs/typescript#run) in TypeScript<Rust>, sqlx in Rust</Rust>
 
 </div>
 
@@ -189,8 +260,12 @@ author.
 
 </Rust>
 
-### Migrations
+---
 
-Reylo [writes a migration](/migrate/docs) from each change you make to `schema.sql`, and runs the migrations on your database:
+<Callout title="Looking for a schema migration tool?">
 
-<MigrationsDiagram />
+Try Reylo Migrate. Model your schema in `schema.sql`, then generate migrations or write your own.
+
+<a className="callout-cta" href="/docs/migrate">Read the Reylo Migrate docs <span aria-hidden="true">→</span></a>
+
+</Callout>

@@ -7,8 +7,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { sqlModule } from "../src/loader.ts";
-import { reyloImport } from "../src/module-types.ts";
-import { closeSessions, declarations, driver, DRIVERS, INDEX, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT } from "./helpers.ts";
+import { reyloImport } from "../src/query-module.ts";
+import { closeSessions, declarations, driver, DRIVERS, INDEX, MODULE, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT, transform } from "./helpers.ts";
 
 // A `json` or `jsonb` value that nothing in the schema or the statement gives a shape is any JSON
 // value, `Json`, which `reylo` exports and a module imports where one of its types names it; so is
@@ -93,6 +93,27 @@ test("SQLite: a value nothing types inside JSON the statement builds is Json, wh
   }
 });
 
+test("SQLite: a document `.run()` returns from JSON a statement builds goes back in as a JSON parameter unchanged, an infinity written as SQLite writes one, -0 as -0e0, and NaN, which SQLite holds none of, is refused", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "reylo-json-")));
+  writeFileSync(join(root, "package.json"), "{}");
+  writeFileSync(join(root, ".env"), "DATABASE_URL=file:./app.db\n");
+  const lite = new DatabaseSync(join(root, "app.db"));
+  lite.exec("create table docs (id integer primary key, doc text not null)");
+  try {
+    const read = await built(root, "build", "select json_object('inf', 1e999, 'neg', -1e999) as doc\n");
+    const write = await built(root, "insert", "insert into docs (id, doc) values (:id, :doc::json)\n");
+    const { doc } = (await read.run(lite)) as { doc: Record<string, number> };
+    assert.deepEqual(doc, { inf: Infinity, neg: -Infinity });
+    await write.run(lite, { id: 1, doc: { ...doc, z: -0 } });
+    assert.deepEqual({ ...lite.prepare("select doc, doc ->> '$.inf' as inf, doc ->> '$.neg' as neg from docs").get() }, { doc: `{"inf":9e999,"neg":-9e999,"z":-0e0}`, inf: Infinity, neg: -Infinity });
+    assert.ok(Object.is(JSON.parse(String(lite.prepare("select doc from docs").get()!.doc)).z, -0));
+    await assert.rejects(async () => write.run(lite, { id: 2, doc: { n: NaN } }), /: Parameter "doc" at \/n is NaN, which SQLite holds no value for: write null or a string in its place\.$/);
+  } finally {
+    lite.close();
+    await closeSessions();
+  }
+});
+
 /** A project at a new directory on `url`, with `driver` from lab/drivers installed. */
 function project(url: string, driver: string): string {
   const root = mkdtempSync(join(tmpdir(), "reylo-json-"));
@@ -111,7 +132,7 @@ async function built(root: string, name: string, raw: string): Promise<Built> {
   writeFileSync(file, raw);
   const { code } = await sqlModule(file, raw);
   const out = join(root, `${name}.mjs`);
-  writeFileSync(out, code.replace(`from "reylo"`, `from ${JSON.stringify(INDEX)}`));
+  writeFileSync(out, code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
   return ((await import(pathToFileURL(out).href)) as { default: Built }).default;
 }
 
@@ -204,6 +225,149 @@ test("Postgres: a float or a numeric inside JSON is a number, NaN and the infini
   }
 });
 
+test("Postgres: a JSON parameter keeps the -0 `.run()` returns from JSON a statement builds, which `json` keeps as written, and refuses its NaN and infinities, which JSON holds no number for, on every driver", { skip: pgLive }, async () => {
+  const own = await postgresDatabase("reylo_json_back", "create table docs (id int primary key, j json not null, b jsonb not null)");
+  const root = project(own.url, "pg");
+  const build = `select json_build_object('z', '-0'::float8) as zero, json_build_object('nan', 'NaN'::float8, 'inf', 'Infinity'::numeric) as other\n`;
+  const insert = "insert into docs (id, j, b) values (:id, :j, :b)\n";
+  const pg = driver("pg");
+  const client = new pg.Client({ connectionString: own.url });
+  await client.connect();
+  try {
+    const [read, write] = [await built(root, "build", build), await built(root, "insert", insert)];
+    let id = 0;
+    for (const db of [own.sql, client]) {
+      const { zero, other } = (await read.run(db)) as { zero: { z: number }; other: object };
+      assert.ok(Object.is(zero.z, -0));
+      assert.deepEqual(other, { nan: NaN, inf: Infinity });
+      await write.run(db, { id: ++id, j: zero, b: zero });
+      await assert.rejects(async () => write.run(db, { id: 9, j: other, b: other }), /: Parameter "j" at \/nan is NaN, which JSON holds no number for: write null or a string in its place\.$/);
+    }
+    // json keeps the document as written; jsonb holds no -0.
+    const stored = await own.sql.unsafe(`select j::text as j, b::text as b from docs order by id`);
+    assert.deepEqual(stored.map((row: object) => ({ ...row })), [1, 2].map(() => ({ j: `{"z":-0}`, b: `{"z": 0}` })));
+  } finally {
+    await client.end();
+    await closeSessions();
+    await own.drop();
+  }
+});
+
+test("MySQL: a JSON parameter keeps -0, which MySQL's JSON reads from -0e0, and refuses NaN and the infinities, which MySQL holds none of, on mysql2 and mariadb", { skip: mysqlLive }, async () => {
+  const own = await mysqlDatabase("reylo_json_zero", "create table docs (id int primary key, j json not null)");
+  const root = project(own.url, "mysql2");
+  const u = new URL(own.url);
+  const mariadb = await driver("mariadb").createConnection({ host: u.hostname, port: Number(u.port), user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: u.pathname.slice(1) });
+  try {
+    const write = await built(root, "insert", "insert into docs (id, j) values (:id, :j)\n");
+    const read = await built(root, "read", "select j from docs where id = :id\n");
+    let id = 0;
+    for (const db of [own.db, mariadb]) {
+      await write.run(db, { id: ++id, j: { z: -0, n: [-0, 1.5] } });
+      const { j } = (await read.run(db, { id })) as { j: { z: number; n: number[] } };
+      assert.ok(Object.is(j.z, -0) && Object.is(j.n[0], -0), JSON.stringify(j));
+      await assert.rejects(async () => write.run(db, { id: 9, j: { n: NaN } }), /: Parameter "j" at \/n is NaN, which MySQL holds no value for: write null or a string in its place\.$/);
+    }
+  } finally {
+    await mariadb.end();
+    await closeSessions();
+    await own.drop();
+  }
+});
+
+test("Postgres: a typed JSON parameter's integer takes a BigInt, written exactly, and JSON the statement builds refuses an integer JSON.parse would round, on every driver", { skip: pgLive }, async () => {
+  const own = await postgresDatabase("reylo_json_integers", "create table rounds (id int primary key, amount bigint not null)");
+  const root = project(own.url, "pg");
+  const insert = `insert into rounds (id, amount)
+select r.id, r.amount from jsonb_to_recordset(:rounds::jsonb('{
+  "type": "array",
+  "items": { "type": "object", "properties": { "id": { "type": "integer" }, "amount": { "type": "integer" } }, "required": ["id", "amount"] }
+}')) as r(id int, amount bigint)
+returning id, amount\n`;
+  const nested = `select json_agg(json_build_object('id', id, 'amount', amount) order by id) as rounds, jsonb_build_object('total', sum(amount)::bigint, 'n', count(*)) as summary from rounds where id <= :upto::int\n`;
+  const pg = driver("pg");
+  const client = new pg.Client({ connectionString: own.url });
+  await client.connect();
+  try {
+    const declared = await declarations(root, { "insert.sql": insert, "nested.sql": nested });
+    assert.ok(types(declared["insert.sql"]!).includes("export type Params = { rounds: { id: number | bigint; amount: number | bigint }[] };"));
+    assert.deepEqual(types(declared["nested.sql"]!).slice(-1), ["export type Row = { rounds: { id: number; amount: number }[] | null; summary: { total: number | null; n: number } };"]);
+    await closeSessions();
+    const write = await built(root, "insert", insert);
+    const read = await built(root, "nested", nested);
+    for (const [i, db] of [own.sql, client].entries()) {
+      const id = i * 10;
+      assert.deepEqual(((await write.run(db, { rounds: [{ id: id + 1, amount: 5 }, { id: id + 2, amount: 9007199254740993n }] })) as object[]).map((r) => ({ ...r })), [{ id: id + 1, amount: 5n }, { id: id + 2, amount: 9007199254740993n }]);
+      await assert.rejects(write.run(db, { rounds: [{ id: id + 3, amount: 9007199254740995 }] }), /Parameter "rounds" at \/0\/amount must be integer, and 9007199254740996 is past 2\^53 - 1/);
+    }
+    for (const db of [own.sql, client]) {
+      assert.deepEqual({ ...((await read.run(db, { upto: 1 })) as object) }, { rounds: [{ id: 1, amount: 5 }], summary: { total: 5, n: 1 } });
+      await assert.rejects(read.run(db, { upto: 2 }), /Column "rounds" holds, inside its JSON at \/1\/amount, the integer 9007199254740992, which is past 2\^53 - 1/);
+    }
+  } finally {
+    await client.end();
+    await closeSessions();
+    await own.drop();
+  }
+});
+
+test("MySQL: a typed JSON parameter's integer takes a BigInt, written exactly, and JSON the statement builds refuses an integer JSON.parse would round, on mysql2 and mariadb", { skip: mysqlLive }, async () => {
+  const own = await mysqlDatabase("reylo_json_integers", "create table rounds (id int primary key, amount bigint not null)");
+  const root = project(own.url, "mysql2");
+  const u = new URL(own.url);
+  const mariadb = await driver("mariadb").createConnection({ host: u.hostname, port: Number(u.port), user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: u.pathname.slice(1) });
+  const insert = `insert into rounds (id, amount)
+select r.id, r.amount from json_table(:rounds::json('{
+  "type": "array",
+  "items": { "type": "object", "properties": { "id": { "type": "integer" }, "amount": { "type": "integer" } }, "required": ["id", "amount"] }
+}'), '$[*]' columns (id int path '$.id', amount bigint path '$.amount')) as r\n`;
+  const nested = `select (select json_arrayagg(json_object('id', id, 'amount', amount)) from rounds where id <= :upto) as rounds\n`;
+  try {
+    const write = await built(root, "insert", insert);
+    const read = await built(root, "nested", nested);
+    for (const [i, db] of [own.db, mariadb].entries()) {
+      const id = i * 10;
+      await write.run(db, { rounds: [{ id: id + 1, amount: 5 }, { id: id + 2, amount: 9007199254740993n }] });
+      await assert.rejects(write.run(db, { rounds: [{ id: id + 3, amount: 9007199254740995 }] }), /Parameter "rounds" at \/0\/amount must be integer, and 9007199254740996 is past 2\^53 - 1/);
+      await assert.rejects(write.run(db, { rounds: [{ id: id + 3, amount: 2n ** 64n }] }), /the BigInt 18446744073709551616, which MySQL reads from JSON as a float/);
+    }
+    assert.deepEqual(await own.rows("select id, cast(amount as char) as amount from rounds order by id"), [{ id: 1, amount: "5" }, { id: 2, amount: "9007199254740993" }, { id: 11, amount: "5" }, { id: 12, amount: "9007199254740993" }]);
+    for (const db of [own.db, mariadb]) {
+      assert.deepEqual({ ...((await read.run(db, { upto: 1 })) as object) }, { rounds: [{ id: 1, amount: 5 }] });
+      await assert.rejects(read.run(db, { upto: 2 }), /Column "rounds" holds, inside its JSON at \/1\/amount, the integer 9007199254740992, which is past 2\^53 - 1/);
+    }
+  } finally {
+    await mariadb.end();
+    await closeSessions();
+    await own.drop();
+  }
+});
+
+test("MySQL: a BIT inside JSON is the text MySQL writes of its bytes at any width, on mysql2 and mariadb", { skip: mysqlLive }, async () => {
+  const own = await mysqlDatabase("reylo_json_bit", "create table flags (id int primary key, b bit(1), b8 bit(8), b16 bit(16)); insert into flags values (1, b'1', 5, 258), (2, b'0', 0, 0), (3, null, null, null)");
+  const root = project(own.url, "mysql2");
+  const u = new URL(own.url);
+  const mariadb = await driver("mariadb").createConnection({ host: u.hostname, port: Number(u.port), user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: u.pathname.slice(1) });
+  try {
+    for (const [column, texts] of [["b", ["AQ==", "AA=="]], ["b8", ["BQ==", "AA=="]], ["b16", ["AQI=", "AAA="]]] as const) {
+      const one = await built(root, `one_${column}`, `select json_object('v', ${column}) as doc from flags where id = :id\n`);
+      const all = await built(root, `all_${column}`, `select json_arrayagg(${column}) as bits from flags\n`);
+      for (const client of [own.db, mariadb]) {
+        const docs = [];
+        for (const id of [1, 2, 3]) docs.push(JSON.parse(JSON.stringify(await one.run(client, { id }))));
+        assert.deepEqual(docs, [...texts.map((t) => ({ doc: { v: `base64:type16:${t}` } })), { doc: { v: null } }]);
+        // json_arrayagg's order is the server's, so the values are compared as a set.
+        const { bits } = (await all.run(client)) as { bits: unknown[] };
+        assert.deepEqual(new Set(bits), new Set([...texts.map((t) => `base64:type16:${t}`), null]));
+      }
+    }
+  } finally {
+    await mariadb.end();
+    await closeSessions();
+    await own.drop();
+  }
+});
+
 test("MySQL: a JSON value nothing constrains is Json, and its parameter's null is JSON's null where the statement takes no SQL NULL", { skip: mysqlLive }, async () => {
   const own = await mysqlDatabase("reylo_json", "create table events (id int auto_increment primary key, payload json not null, meta json)");
   const root = project(own.url, "mysql2");
@@ -229,6 +393,99 @@ test("MySQL: a JSON value nothing constrains is Json, and its parameter's null i
     ]);
     // As on Postgres: a coalesce keeps JSON's null, and replaces the SQL NULL of nullable(json).
     assert.deepEqual({ ...((await (await built(root, "keep", keep)).run(own.db, { doc: null, keep: null })) as object) }, { doc: null, keep: "kept" });
+  } finally {
+    await closeSessions();
+    await own.drop();
+  }
+});
+
+test("MySQL: a JSON_TABLE column that names no collation passes its value through, and where the connection's collation would decide the result the type check refuses it", { skip: mysqlLive }, async () => {
+  const own = await mysqlDatabase("reylo_json_table_collation", "create table people (id int primary key, name varchar(40) not null, legacy varchar(40) collate utf8mb4_unicode_ci not null); insert into people values (1, 'Ada', 'Ada'), (2, 'Alan', 'Alan'); create table notes (id int primary key, body text not null)");
+  const root = project(own.url, "mysql2");
+  const table = (column: string) => `json_table(:names::json('{"type": "array", "items": {"type": "string"}}'), '$[*]' columns (${column} path '$')) as j`;
+  const rows = async (query: { run(db: unknown, params: unknown): Promise<unknown> }, params: unknown) => ((await query.run(own.db, params)) as object[]).map((r) => ({ ...r }));
+  try {
+    const collation = ((await own.rows("select @@collation_database as collation")) as { collation: string }[])[0]!.collation;
+    // A value passed through: a column of the statement's rows, a value inserted, a value inside JSON, a null test.
+    const out = await built(root, "out", `select j.n, json_object('n', j.n) as o from ${table("n varchar(40)")} where j.n is not null\n`);
+    assert.deepEqual(await rows(out, { names: ["😀", "a"] }), [{ n: "😀", o: { n: "😀" } }, { n: "a", o: { n: "a" } }]);
+    const insert = await built(root, "insert", `insert into notes (id, body) select 9, j.n from ${table("n varchar(40)")}\n`);
+    await insert.run(own.db, { names: ["Ada"] });
+    assert.deepEqual(await own.rows("select body from notes where id = 9"), [{ body: "Ada" }]);
+    // Where the connection's collation would decide the result, the column is named with the collation to write.
+    const refusal = (column: string) => new RegExp(`The json_table column \`${column}\` names no collation, so the connection's collation would decide the result here: write the collation of what it meets after its type, as \`collate ${collation}\` for the database's`);
+    for (const [name, sql, column] of [
+      ["join", `select p.id from people p join ${table("n varchar(40)")} on p.legacy = j.n\n`, "n"],
+      ["distinct", `select distinct j.n from ${table("n varchar(40)")}\n`, "n"],
+      ["order", `select j.n from ${table("n varchar(40)")} order by j.n\n`, "n"],
+      ["subquery", `select p.id from people p where p.name in (select j.n from ${table("n varchar(40)")})\n`, "n"],
+      ["nested", "select p.id from people p join json_table(:d::json('{\"type\": \"object\"}'), '$' columns (nested path '$.tags[*]' columns (tag varchar(20) path '$'))) as j on p.name = j.tag\n", "tag"],
+      ["beside", `select p.id from people p join :r::rows(a varchar(9) not null) as r on r.a = p.name join ${table("mine varchar(40)")} on p.name = j.mine\n`, "mine"],
+    ] as const) {
+      // The type check reports it at the reference, and a build fails on it, as on a statement the database refuses.
+      const { diagnostics } = (await transform(root, { [`${name}.sql`]: sql }))[`${name}.sql`]!;
+      assert.equal(diagnostics.length, 1, name);
+      assert.match(diagnostics[0]!.messageText, refusal(column), name);
+      assert.match(sql.slice(diagnostics[0]!.start, diagnostics[0]!.start + diagnostics[0]!.length), new RegExp(`^(j\\.)?${column}$`), name);
+      await assert.rejects(built(root, name, sql), refusal(column), name);
+    }
+    const labels = "select j.s from json_table(:d::json('{\"type\": \"array\", \"items\": {\"type\": \"string\"}}'), '$[*]' columns (s enum('ready', 'done') path '$')) as j\n";
+    const labelled = (await transform(root, { "labels.sql": labels }))["labels.sql"]!.diagnostics;
+    assert.match(labelled[0]?.messageText ?? "", new RegExp(`The json_table column \`s\` names no collation, so the connection's collation would decide which of its labels a value matches: write a collation after its type, as \`collate ${collation}\` for the database's`));
+    // Named, the same statements type and run on any connection.
+    const named = await built(root, "named", `select distinct p.id from people p join ${table(`n varchar(40) collate ${collation}`)} on p.name = j.n order by p.id\n`);
+    assert.deepEqual(await rows(named, { names: ["Ada", "ada"] }), [{ id: 1 }]);
+    // A parameter's expansion names its own collation, so its rows compare as they are.
+    const expanded = await built(root, "rows", "select p.id from people p join :names::rows(name varchar(40) not null) as r on r.name = p.name order by p.id\n");
+    assert.deepEqual(await rows(expanded, { names: [{ name: "Ada" }, { name: "Alan" }] }), [{ id: 1 }, { id: 2 }]);
+    const one = await built(root, "one", "insert into notes :n::row(id int not null, body text not null) on duplicate key update body = if(notes.body = n.body, concat(n.body, '!'), n.body)\n");
+    for (const [body, stored] of [["a", "a"], ["A", "A!"], ["b", "b"]] as const) {
+      await one.run(own.db, { n: { id: 1, body } });
+      assert.deepEqual(await own.rows("select body from notes where id = 1"), [{ body: stored }]);
+    }
+  } finally {
+    await closeSessions();
+    await own.drop();
+  }
+});
+
+test("MySQL: an insert's text member compares in the database's collation, from one row or many", { skip: mysqlLive }, async () => {
+  const own = await mysqlDatabase("reylo_upsert_collation", "create table n (id int primary key, b text)");
+  const root = project(own.url, "mysql2");
+  try {
+    // A case-sensitive database, where mysql2's utf8mb4_unicode_ci would match `X` to `x`.
+    await own.db.query(`alter database ${new URL(own.url).pathname.slice(1)} collate utf8mb4_bin`);
+    // Beside a literal, and beside the table's own column, whose collation is the one it was made in.
+    for (const [compare, cases] of [["p.b = 'x'", [["x", "same"], ["X", "other"]]], ["n.b = p.b", [["seed", "same"], ["SEED", "other"]]]] as const) {
+      const update = ` on duplicate key update b = if(${compare}, 'same', 'other')\n`;
+      const named = compare.startsWith("n.") ? "column" : "literal";
+      const one = await built(root, `one-${named}`, `insert into n :p::row(id int not null, b text)${update}`);
+      const many = await built(root, `many-${named}`, `insert into n :p::rows(id int not null, b text)${update}`);
+      for (const [b, stored] of cases) {
+        for (const run of [() => one.run(own.db, { p: { id: 1, b } }), () => many.run(own.db, { p: [{ id: 1, b }] })]) {
+          await own.db.query("delete from n");
+          await own.db.query("insert into n values (1, 'seed')");
+          await run();
+          assert.deepEqual(await own.rows("select b from n"), [{ b: stored }], `${compare}: ${b}`);
+        }
+      }
+    }
+  } finally {
+    await closeSessions();
+    await own.drop();
+  }
+});
+
+test("MySQL: an insert's enum member matches its labels as the connection's collation does, in a database of any collation", { skip: mysqlLive }, async () => {
+  const own = await mysqlDatabase("reylo_enum_labels", "create table e (id int primary key, s enum('ready','done') not null)");
+  const root = project(own.url, "mysql2");
+  try {
+    await own.db.query(`alter database ${new URL(own.url).pathname.slice(1)} collate utf8mb4_bin`);
+    const one = await built(root, "one", "insert into e :n::row(id int not null, s enum('ready','done') not null)\n");
+    const many = await built(root, "many", "insert into e :n::rows(id int not null, s enum('ready','done') not null)\n");
+    await one.run(own.db, { n: { id: 1, s: "READY" } });
+    await many.run(own.db, { n: [{ id: 2, s: "Done" }] });
+    assert.deepEqual(await own.rows("select id, s from e order by id"), [{ id: 1, s: "ready" }, { id: 2, s: "done" }]);
   } finally {
     await closeSessions();
     await own.drop();

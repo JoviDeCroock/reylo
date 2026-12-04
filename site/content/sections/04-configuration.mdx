@@ -11,7 +11,7 @@ direct_url: ${DATABASE_URL}
 env: [.env.local, .env]
 # a parameter whose type cannot be inferred is an error (the default)
 allow_untyped_params: false
-# a Postgres array column holds one dimension (the default)
+# a Postgres array holds one dimension (the default)
 allow_nested_arrays: false
 # a comment naming each query's file, for your database's monitoring (the default)
 sqlcommenter: true
@@ -36,15 +36,34 @@ DATABASE_URL=mysql://root@localhost:3306/app
 ```
 
 ```sh title=".env" tab="SQLite" tab-group="dialect"
-# or sqlite:; the path starts at package.json
-DATABASE_URL=file:./app.db
+# the path starts at package.json
+DATABASE_URL=sqlite:./app.db
 ```
 
-Point it at a direct connection, not a pooler. A pooler in transaction mode, such as PgBouncer, can fail to describe a query. You can interpolate other variables from your environment to construct a connection string.
+```sh title=".env" tab="ClickHouse" tab-group="dialect"
+# or clickhouse+https://, the URL of the HTTP interface
+DATABASE_URL=clickhouse+http://default@localhost:8123/app
+```
+
+```sh title=".env" tab="SQL Server" tab-group="dialect"
+# or mssql://
+DATABASE_URL=sqlserver://sa:secret@localhost:1433/app?trustServerCertificate=true
+```
+
+Point it at a direct connection, not a pooler. A pooler in transaction mode, such as PgBouncer, can fail to describe a query.
+
+Reylo reads the connection from this URL alone, never from `PGHOST`, `PGPASSWORD` or the other PG variables. Interpolate variables from your environment to build it:
 
 ```yaml title=".reylo.yaml"
 # the default is ${DATABASE_URL}
-direct_url: postgres://${DB_USER}:${DB_PASSWORD}@${DB_HOST}:5432/app
+direct_url: postgres:///?host=${PGHOST}&user=${PGUSER}&password=${PGPASSWORD}&dbname=${PGDATABASE}
+```
+
+A variable goes into the URL as written, so keep a value that holds `&`, `#` or `%` percent-encoded in a variable of its own:
+
+```yaml title=".reylo.yaml"
+# DB_PASSWORD holds p%26ss, for the password p&ss
+direct_url: postgres://app:${DB_PASSWORD}@db:5432/app
 ```
 
 A variable can fall back, as in a shell, when it is unset or empty:
@@ -60,9 +79,9 @@ To keep a password out of every file, use `$(…)`. It runs a command, such as a
 direct_url: postgres://app:$(op read op://dev/db/password)@db:5432/app
 ```
 
-A type check or a build reads this database. In CI and on your host, apply your migrations first. The database a query runs on is the client you pass to `.run()`, so the two can differ.
+Every `$(…)` command runs in `sh` on macOS and Linux, and in a built-in shell with `sh` syntax on Windows. Pipes, globs and built-ins like `cat` work on Windows too, so `$(cat a.sql b.sql)` runs on every OS.
 
-A script that runs against production is typed on your dev database. Its types hold only where the two schemas agree. To type it on the database it runs on:
+A type check or build reads this database, while `.run()` uses the client you pass in. Apply your migrations first in CI and on your host. To type-check a script against production directly:
 
 ```sh
 DATABASE_URL="$PRODUCTION_URL" node --import reylo/register report.ts
@@ -83,9 +102,10 @@ DATABASE_URL=mysql://…/app?ssl-mode=VERIFY_IDENTITY
 
 The defaults, and the other settings each reads:
 
-- With no setting, a Postgres connection is encrypted where the server offers it, and a MySQL connection isn't.
-- Postgres also reads libpq's `sslrootcert`, `sslcert`, `sslkey` and `channel_binding`, and node-postgres's `ssl=true`.
+- With no setting, a Postgres connection is encrypted where the server offers it, a SQL Server connection is encrypted, and a MySQL connection isn't.
+- Postgres also reads libpq's `sslrootcert`, `sslcert`, `sslkey`, and `channel_binding`, and node-postgres's `ssl=true`.
 - MySQL also reads mysql2's `ssl` JSON setting and Prisma's `sslaccept=strict`.
+- SQL Server reads `encrypt=false` (login encrypted only), `trustServerCertificate=true`, and [`authentication=`](/docs/sqlserver#entra-id) for Microsoft Entra ID.
 - A certificate is also checked against the certificates `NODE_EXTRA_CA_CERTS` names, as Node checks it.
 
 ## `env`
@@ -106,9 +126,9 @@ DATABASE_URL="postgres://app:pa#ss@localhost:5432/app" # the dev database
 
 ## `allow_untyped_params`
 
-Whether a [parameter whose type cannot be inferred](/inference#a-parameter-nothing-types) may stay `unknown`.
+Whether a [parameter whose type cannot be inferred](/docs/inference#a-parameter-nothing-types) may stay `unknown`.
 
-By default it's an error that says to [cast it](/inference#casts).
+By default it's an error that says to [cast it](/docs/inference#casts).
 
 ```yaml title=".reylo.yaml"
 # the default is false
@@ -117,9 +137,9 @@ allow_untyped_params: true
 
 ## `allow_nested_arrays`
 
-Whether a Postgres array column may hold nested arrays.
+Whether Postgres arrays may nest, in a column or a parameter.
 
-Postgres doesn't track an array's dimensions. By default Reylo types an array column as one-dimensional, and `.run()` throws on a deeper value. With this set, the column is a `NestedArray<T>` of any depth.
+Postgres doesn't track an array's dimensions. By default Reylo types an array column as one-dimensional, and `.run()` throws on a deeper value. With this set, an array column and an array parameter are each a `NestedArray<T>` of any depth, except an array of JSON, `json[]` or `jsonb[]`, which stays `Json[]`.
 
 ```yaml title=".reylo.yaml"
 # the default is false
@@ -128,14 +148,14 @@ allow_nested_arrays: true
 
 ## `sqlcommenter`
 
-Each query Reylo sends ends with a comment that names its file, in [sqlcommenter](https://google.github.io/sqlcommenter/)'s format. Monitoring tools such as Datadog and PlanetScale group your queries by it. On SQLite the comment opens the query instead. The query's [`.sql`](/typescript#sql) leaves it out. Set `sqlcommenter: false` to leave it off what Reylo sends too.
+Reylo appends a [sqlcommenter](https://google.github.io/sqlcommenter/) comment naming each query's file, so tools like Datadog and PlanetScale can group queries by source. Set `sqlcommenter: false` to omit it:
 
 ```yaml title=".reylo.yaml"
 # the default is true
 sqlcommenter: false
 ```
 
-Each query then carries its file:
+On SQLite, the comment opens the query instead. The query's [`.sql`](/docs/typescript#sql) property leaves the comment out. By default, Postgres receives:
 
 ```sql title="What Postgres receives for queries/get_user.sql, by default"
 select id, name, email from users where id = $1::int /*file='queries%2Fget_user.sql'*/
@@ -143,7 +163,7 @@ select id, name, email from users where id = $1::int /*file='queries%2Fget_user.
 
 ## `dir`
 
-The directory beside `.reylo.yaml` that holds Reylo's files. You commit its [migrations](/migrate/docs), and its `.cache/` keeps itself out of git.
+The directory beside `.reylo.yaml` that holds Reylo's files. You commit its [migrations](/docs/migrate), and its `.cache/` keeps itself out of git.
 
 ```yaml title=".reylo.yaml"
 # the default is reylo
@@ -152,9 +172,83 @@ dir: db
 
 ## `shadow_url`
 
-The server where [migrations](/migrate/docs) build their shadow databases, for a database whose own server refuses `create database`:
+The server where [migrations](/docs/migrate) build their shadow databases, for a database whose own server refuses `create database`:
 
 ```yaml title=".reylo.yaml"
 # the default is the database's own server
 shadow_url: ${SHADOW_URL}
 ```
+
+On [Aurora DSQL](/docs/aurora-dsql#shadow-clusters), leave it unset: each shadow is a cluster of its own.
+
+## `migrate.schema`
+
+The desired schema's SQL for [migrations](/docs/migrate), read in place of `reylo/schema.sql`. It interpolates `${VAR}`, `${VAR:-fallback}` and `$(command)` just like [`direct_url`](#direct_url), keeping output in memory:
+
+```yaml title=".reylo.yaml"
+migrate:
+  schema: $(npx drizzle-kit export)
+```
+
+Combine hand-written and generated SQL files:
+
+```yaml title=".reylo.yaml"
+migrate:
+  # a hand-written file plus one a generator writes
+  schema: $(cat schema/tables.sql schema/melange.generated.sql)
+```
+
+Mix inline SQL with command output:
+
+```yaml title=".reylo.yaml"
+migrate:
+  schema: |
+    create table users (id bigint primary key, email text not null);
+    $(cat schema/generated.sql)
+```
+
+How `migrate.schema` behaves across commands:
+
+- **Schema commands.** Every command that reads `schema.sql` runs this command instead. The lockfile checksums the output to catch unmigrated changes.
+- **Deploys stay standalone.** Running `reylo migrate deploy` or bundled migrations never runs the command. Running `deploy --dry-run` in CI does, so install what the command needs there.
+- **One schema source.** Having `reylo/schema.sql` beside `migrate.schema` is refused by every command. Running `reylo migrate init` with the key set writes `init.sql` and the lockfile, with no `schema.sql`.
+- **Errors and empty output.** A command that fails or prints nothing is refused. That catches tools like `prisma migrate diff` when they exit 0 with empty output.
+- **Watch mode.** Calling `reylo db push --watch` re-runs the command when any file not ignored by git changes.
+
+## `migrate.exclude`
+
+The objects [migrations](/docs/migrate) leave out of your database, as they leave out [other tools' objects](/docs/migrate/cli#init). A name may use `*` for any run of characters and `?` for one:
+
+```yaml title=".reylo.yaml"
+migrate:
+  exclude:
+    tables: [public.sync_state, public.etl_*]
+    # postgres names a trigger with its table
+    triggers: [public.orders.audit_*]
+```
+
+On Postgres, a table's, a trigger's or a routine's name starts with its schema, and a schema's, a publication's or an event trigger's is the name alone. On MySQL and SQLite, every name is the name alone. A partition goes with its partitioned table. A key your database has none of is an error:
+
+| Key | Postgres | MySQL | SQLite |
+| --- | --- | --- | --- |
+| `schemas` | ✓ | | |
+| `tables`, with views and sequences | ✓ | ✓ | ✓ |
+| `triggers` | ✓ | ✓ | |
+| `functions`, each overload | ✓ | ✓ | |
+| `procedures` | ✓ | ✓ | |
+| `publications` | ✓ | | |
+| `event_triggers` | ✓ | | |
+| `events` | | ✓ | |
+
+Setting `migrate.exclude` on SQL Server isn't supported while SQL Server is in preview.
+
+## `migrate.strict_checks`
+
+On Postgres, `reylo migrate new` prepends a lock-free pre-check to split `CHECK` and `SET NOT NULL` migrations by default. Set `migrate.strict_checks: false` to leave it out:
+
+```yaml title=".reylo.yaml"
+migrate:
+  strict_checks: false
+```
+
+The pre-check runs before `ADD CONSTRAINT … NOT VALID`, so bad existing rows roll back the migration without blocking writes. Override the setting for one command with `--no-strict-checks` or `--strict-checks`.

@@ -39,11 +39,13 @@ const add = (s: Spec) => specs.push(s);
 
 // Postgres
 for (const [alias, v] of [["pg-8", "8.23.0"], ["pg-7", "7.18.2"]]) add({ id: `pg@${v}`, bin: NODE26, file: "drivers/pg.ts", args: ["--pkg", alias, "--version", v], meta: { pkg: "pg", version: v, target: "Postgres 14 (local)", runtime: n26 } });
-for (const [alias, v] of [["postgres-4", "4.1.1"], ["postgres-3", "3.4.9"]]) add({ id: `postgres@${v}`, bin: NODE26, file: "drivers/postgresjs.ts", args: ["--pkg", alias, "--version", v], meta: { pkg: "postgres", version: v, target: "Postgres 14 (local)", runtime: n26 } });
+for (const [alias, v] of [["postgres-42", "4.2.0"], ["postgres-4", "4.1.1"], ["postgres-3", "3.4.9"]]) add({ id: `postgres@${v}`, bin: NODE26, file: "drivers/postgresjs.ts", args: ["--pkg", alias, "--version", v], meta: { pkg: "postgres", version: v, target: "Postgres 14 (local)", runtime: n26 } });
 for (const [alias, v] of [["pglite-05", "0.5.8"], ["pglite-04", "0.4.6"], ["pglite-03", "0.3.16"], ["pglite-02", "0.2.17"]]) add({ id: `pglite@${v}`, bin: NODE26, file: "drivers/pglite.ts", args: ["--pkg", alias, "--version", v], meta: { pkg: "@electric-sql/pglite", version: v, target: "PGlite (in-process)", runtime: n26 } });
 for (const [alias, v] of [["neon-1", "1.1.0"], ["neon-010", "0.10.4"], ["neon-09", "0.9.5"]]) add({ id: `neon@${v}`, bin: NODE26, file: "drivers/neon.ts", args: ["--pkg", alias, "--version", v], meta: { pkg: "@neondatabase/serverless", version: v, target: "Postgres 14 via local Neon proxy", runtime: n26 } });
 add({ id: "pg-promise@12.7.1", bin: NODE26, file: "drivers/pgpromise.ts", args: ["--pkg", "pg-promise", "--version", "12.7.1"], meta: { pkg: "pg-promise", version: "12.7.1", target: "Postgres 14 (local)", runtime: n26 } });
 add({ id: "slonik@49.12.0", bin: NODE26, file: "drivers/slonik.ts", args: ["--pkg", "slonik", "--version", "49.12.0"], meta: { pkg: "slonik", version: "49.12.0", target: "Postgres 14 (local)", runtime: n26 } });
+for (const [alias, v] of [["knex-3", "3.3.0"], ["knex-2", "2.5.1"]]) add({ id: `knex@${v}/pg`, bin: NODE26, file: "drivers/knex.ts", args: ["--pkg", alias, "--version", v], meta: { pkg: "knex (pg)", version: v, target: "Postgres 14 (local)", runtime: n26 } });
+add({ id: "@vercel/postgres@0.10.0", bin: NODE26, file: "drivers/vercel-postgres.ts", args: ["--pkg", "@vercel/postgres", "--version", "0.10.0"], meta: { pkg: "@vercel/postgres", version: "0.10.0", target: "Postgres 14 via local Neon proxy", runtime: n26 } });
 add({ id: "bun-sql-postgres", bin: BUN, file: "drivers/bunsql.ts", args: ["--adapter", "postgres"], meta: { pkg: "Bun.sql (postgres)", version: "1.4.4", target: "Postgres 14 (local)", runtime: "bun" } });
 
 // MySQL family
@@ -90,7 +92,7 @@ add({ id: "node:sqlite@24", bin: NODE24, file: "drivers/sync-sqlite.ts", args: [
 add({ id: "bun:sqlite", bin: BUN, file: "drivers/sync-sqlite.ts", args: ["--lib", "bun:sqlite"], sqlite: true, meta: { pkg: "bun:sqlite", version: "1.4.4", target: "SQLite file", runtime: "bun" } });
 add({ id: "bun-sql-sqlite", bin: BUN, file: "drivers/bunsql.ts", args: ["--adapter", "sqlite"], sqlite: true, meta: { pkg: "Bun.sql (sqlite)", version: "1.4.4", target: "SQLite file", runtime: "bun" } });
 for (const [alias, v] of [["libsql-017", "0.17.4"], ["libsql-018", "0.18.0"], ["libsql-015", "0.15.15"], ["libsql-014", "0.14.0"]]) add({ id: `libsql@${v}`, bin: NODE26, file: "drivers/libsql.ts", args: ["--pkg", alias, "--version", v], sqlite: true, meta: { pkg: "@libsql/client", version: v, target: "SQLite file (file: URL)", runtime: n26 } });
-for (const [alias, v] of [["turso-08", "0.8.3"], ["turso-07", "0.7.2"], ["turso-06", "0.6.1"], ["turso-04", "0.4.4"]]) {
+for (const [alias, v] of [["turso-08", "0.8.3"], ["turso-07", "0.7.2"], ["turso-06", "0.6.1"]]) {
   add({ id: `turso@${v}`, bin: NODE26, file: "drivers/turso.ts", args: ["--pkg", alias, "--version", v, "--api", "promise"], sqlite: true, meta: { pkg: "@tursodatabase/database", version: v, target: "SQLite file (Turso's engine)", runtime: n26 } });
   add({ id: `turso-compat@${v}`, bin: NODE26, file: "drivers/turso.ts", args: ["--pkg", alias, "--version", v, "--api", "compat"], sqlite: true, meta: { pkg: "@tursodatabase/database/compat", version: v, target: "SQLite file (Turso's engine)", runtime: n26 } });
 }

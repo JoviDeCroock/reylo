@@ -2,7 +2,9 @@
 //! atomically, so it has to know where one statement ends and whether a statement can run inside a
 //! transaction at all. A statement ends at a `;` outside strings, quoted names, comments and dollar
 //! quotes; the body of a trigger, routine or event (`begin … end`, Postgres's `begin atomic … end`)
-//! holds `;`s of its own and ends at its closing `end`.
+//! holds `;`s of its own and ends at its closing `end`. SQL Server's batches are separated by `GO`
+//! lines, and a procedure's, function's, trigger's or view's `create` takes the rest of its batch
+//! ([`split_statements`]).
 
 use crate::Dialect;
 use regex::Regex;
@@ -50,22 +52,20 @@ pub fn is_blank(sql: &str, dialect: Dialect) -> bool {
     tokenize(sql, dialect).is_empty()
 }
 
-fn is_word_start(b: u8) -> bool {
-    b.is_ascii_alphabetic() || b == b'_' || b >= 0x80
-}
-
-fn is_word_part(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
-}
-
 /// The tokens of `sql`: words (keywords and bare names), quoted names, string literals, numbers and
 /// symbols, with comments and whitespace dropped. A `;` is a symbol. The lexing follows each
-/// dialect's default reading: MySQL's backslash escapes, `#` comments and executable comments,
-/// Postgres's nested block comments, dollar quotes and E'' strings, SQLite's `[name]` and backtick
-/// names. Every delimiter is ASCII, so the text is scanned byte by byte, and a byte of a character
-/// outside ASCII is part of a word.
+/// dialect's default reading, by its rules (`reylo_engine_core::lexical`): its whitespace, MySQL's
+/// backslash escapes, `#` comments and executable comments, Postgres's nested block comments, dollar
+/// quotes and E'' strings, SQLite's `[name]` and backtick names. Every delimiter is ASCII, so the
+/// text is scanned byte by byte, and a byte of a character outside ASCII is part of a word.
 pub fn tokenize(sql: &str, dialect: Dialect) -> Vec<Token> {
     lex(sql, dialect).0
+}
+
+/// [`tokenize`], as a MySQL server of version `server` (`80413` for 8.4.13) reads it: an executable
+/// comment that asks for a later version is skipped.
+pub fn tokenize_on(sql: &str, dialect: Dialect, server: u64) -> Vec<Token> {
+    lex_on(sql, dialect, Some(server)).0
 }
 
 /// The opening of each of MySQL's executable comments in `sql`, `/*!` with its version as written
@@ -119,7 +119,7 @@ fn lex_on(sql: &str, dialect: Dialect, server: Option<u64>) -> (Vec<Token>, Vec<
     let b = sql.as_bytes();
     let n = b.len();
     let mysql = dialect == Dialect::Mysql;
-    let postgres = dialect == Dialect::Postgres;
+    let rules = dialect.rules();
     let mut out = Vec::new();
     let mut openings = Vec::new();
     let mut executable = false;
@@ -128,8 +128,9 @@ fn lex_on(sql: &str, dialect: Dialect, server: Option<u64>) -> (Vec<Token>, Vec<
     while i < n {
         let ch = b[i];
         let next = b.get(i + 1).copied();
-        if ch.is_ascii_whitespace() {
-            i += 1;
+        let space = rules.space_at(b, i);
+        if space > 0 {
+            i += space;
             continue;
         }
         if executable && ch == b'*' && next == Some(b'/') {
@@ -148,57 +149,35 @@ fn lex_on(sql: &str, dialect: Dialect, server: Option<u64>) -> (Vec<Token>, Vec<
             i = text;
             continue;
         }
-        // Comments. MySQL reads `--` as a comment only before whitespace or a control character.
-        if ch == b'-' && next == Some(b'-') && !(mysql && i + 2 < n && b[i + 2] > 32) {
-            i = sql[i..].find('\n').map_or(n, |e| i + e + 1);
-            continue;
-        }
-        if ch == b'#' && mysql {
-            i = sql[i..].find('\n').map_or(n, |e| i + e + 1);
+        // Comments, as the dialect reads them: MySQL's `--` is one only before whitespace or a control
+        // character, its `#` always is, Postgres ends one at a carriage return as at a line feed, and
+        // nests block comments. MySQL's `--` before DEL is a comment to the server too, but it splits
+        // here as two minus signs still: reading it as a comment would split a migration that already
+        // ran into other statements, under a lock checksum that doesn't tell the two readings apart.
+        let dashes_before_delete = mysql && b[i..].starts_with(b"--\x7f");
+        if (ch == b'-' || ch == b'#') && rules.line_comment_at(b, i) && !dashes_before_delete {
+            i = (rules.line_comment_end(b, i) + 1).min(n);
             continue;
         }
         if ch == b'/' && next == Some(b'*') {
-            let mut depth = 1;
-            let mut j = i + 2;
-            while j < n && depth > 0 {
-                if postgres && b[j] == b'/' && b.get(j + 1) == Some(&b'*') {
-                    depth += 1;
-                    j += 2;
-                    continue;
-                }
-                if b[j] == b'*' && b.get(j + 1) == Some(&b'/') {
-                    depth -= 1;
-                    j += 2;
-                    continue;
-                }
-                j += 1;
-            }
-            i = j.min(n);
+            i = rules.block_comment_end(b, i).unwrap_or(n);
             continue;
         }
         let start = i;
-        // Postgres dollar quotes: $$ … $$ and $tag$ … $tag$.
-        if ch == b'$' && postgres {
-            let mut j = i + 1;
-            if j < n && (b[j].is_ascii_alphabetic() || b[j] == b'_') {
-                while j < n && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
-                    j += 1;
-                }
-            }
-            if j < n && b[j] == b'$' {
-                let tag = &sql[i..=j];
-                i = sql[j + 1..].find(tag).map_or(n, |at| j + 1 + at + tag.len());
-                push(TokenKind::Str, start, i, &mut out);
-                continue;
-            }
+        // Postgres dollar quotes: $$ … $$ and $tag$ … $tag$, whose tag may hold any letter, as an
+        // identifier may (a byte past ASCII is part of one).
+        if let Some(tag_end) = rules.dollar_tag_end(b, i) {
+            i = rules.dollar_quote_end(b, i, tag_end).unwrap_or(n);
+            push(TokenKind::Str, start, i, &mut out);
+            continue;
         }
         // String literals: '…' with '' (and on MySQL, or in Postgres's E'', a backslash) escaping.
-        let escaped = postgres && (ch == b'E' || ch == b'e') && next == Some(b'\'');
-        if ch == b'\'' || escaped || (mysql && ch == b'"') {
+        let escaped = rules.escape_strings && (ch == b'E' || ch == b'e') && next == Some(b'\'');
+        if ch == b'\'' || escaped || (rules.double_quoted_strings && ch == b'"') {
             let quote = if escaped { b'\'' } else { ch };
             let mut j = if escaped { i + 2 } else { i + 1 };
             while j < n {
-                if (mysql || escaped) && b[j] == b'\\' {
+                if (rules.backslash_in_strings || escaped) && b[j] == b'\\' {
                     j += 2;
                     continue;
                 }
@@ -217,12 +196,17 @@ fn lex_on(sql: &str, dialect: Dialect, server: Option<u64>) -> (Vec<Token>, Vec<
             continue;
         }
         // Quoted names.
-        if ch == b'"' || ch == b'`' || (ch == b'[' && dialect == Dialect::Sqlite) {
-            let close = if ch == b'[' { b']' } else { ch };
+        // SQLite's `[name]` ends at its first `]`, SQL Server's where `]]` is one `]`.
+        if ch == b'[' && rules.bracketed_names {
+            i = rules.bracketed_name_end(b, i).unwrap_or(n);
+            push(TokenKind::Quoted, start, i, &mut out);
+            continue;
+        }
+        if ch == b'"' || ch == b'`' {
             let mut j = i + 1;
             while j < n {
-                if b[j] == close {
-                    if close != b']' && b.get(j + 1) == Some(&close) {
+                if b[j] == ch {
+                    if b.get(j + 1) == Some(&ch) {
                         j += 2;
                         continue;
                     }
@@ -244,12 +228,8 @@ fn lex_on(sql: &str, dialect: Dialect, server: Option<u64>) -> (Vec<Token>, Vec<
             push(TokenKind::Number, start, i, &mut out);
             continue;
         }
-        if is_word_start(ch) {
-            let mut j = i + 1;
-            while j < n && is_word_part(b[j]) {
-                j += 1;
-            }
-            i = j;
+        if rules.name_start(ch) {
+            i = rules.name_end(b, i);
             push(TokenKind::Word, start, i, &mut out);
             continue;
         }
@@ -271,23 +251,97 @@ fn upper(t: Option<&Token>) -> String {
     t.map(Token::upper).unwrap_or_default()
 }
 
-/// Whether a BEGIN read at this point opens a body: the statement creates a trigger, routine or
-/// event (MySQL and SQLite), or a Postgres function or procedure whose body is `begin atomic`.
+/// Whether a BEGIN read at this point opens a body: the statement creates a trigger (SQLite: `create
+/// trigger` or `create temp trigger`, since elsewhere `trigger` is a name, as in `create table
+/// trigger`), a trigger, routine or event (MySQL), or a Postgres function or procedure whose body is
+/// `begin atomic`.
 fn opens_body(tokens: &[Token], dialect: Dialect, next: Option<&Token>) -> bool {
     if upper(tokens.first()) != "CREATE" {
         return false;
     }
     let words: Vec<String> = tokens.iter().take(12).map(Token::upper).collect();
     let has = |w: &str| words.iter().any(|x| x == w);
-    if dialect == Dialect::Postgres {
-        return (has("FUNCTION") || has("PROCEDURE")) && upper(next) == "ATOMIC";
+    match dialect {
+        Dialect::Postgres => (has("FUNCTION") || has("PROCEDURE")) && upper(next) == "ATOMIC",
+        Dialect::Sqlite => words.get(1).is_some_and(|w| w == "TRIGGER") || (words.get(2).is_some_and(|w| w == "TRIGGER") && words.get(1).is_some_and(|w| w == "TEMP" || w == "TEMPORARY")),
+        Dialect::Mysql | Dialect::Sqlserver => ["TRIGGER", "PROCEDURE", "FUNCTION", "EVENT"].iter().any(|w| has(w)),
     }
-    ["TRIGGER", "PROCEDURE", "FUNCTION", "EVENT"].iter().any(|w| has(w))
+}
+
+/// The `GO` lines of a SQL Server script, as the byte ranges of their words: a line that holds
+/// `GO` alone (a count after it too, as sqlcmd takes one, from 1), outside strings and comments.
+pub fn go_lines(sql: &str) -> Vec<(usize, usize)> {
+    let tokens = tokenize(sql, Dialect::Sqlserver);
+    // A line ends at a line feed or a carriage return, as SQL Server ends a comment.
+    let line_of = |at: usize| (sql[..at].rfind(['\n', '\r']).map_or(0, |p| p + 1), sql[at..].find(['\n', '\r']).map_or(sql.len(), |p| at + p));
+    tokens
+        .iter()
+        .filter(|t| t.kind == TokenKind::Word && t.text.eq_ignore_ascii_case("go"))
+        .filter(|t| {
+            let (start, end) = line_of(t.start);
+            let before = sql[start..t.start].trim();
+            let after = sql[t.end..end].trim();
+            let after = after.split("--").next().unwrap_or_default().trim();
+            before.is_empty() && (after.is_empty() || (after.bytes().all(|c| c.is_ascii_digit()) && after.parse::<u32>().is_ok_and(|n| n > 0)))
+        })
+        .map(|t| (t.start, line_of(t.start).1))
+        .collect()
+}
+
+/// A SQL Server script's batches, as `GO` lines separate them: the text of each, blank ones left out.
+pub fn batches(sql: &str) -> Vec<String> {
+    batch_runs(sql).into_iter().map(|(batch, _)| batch).collect()
+}
+
+/// A SQL Server script's batches, each with how many times it runs: `GO 3` after a batch runs it
+/// three times, as sqlcmd does.
+pub fn batch_runs(sql: &str) -> Vec<(String, u32)> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    for (start, end) in go_lines(sql) {
+        let count = sql[start + 2..end].split("--").next().unwrap_or_default().trim().parse().unwrap_or(1);
+        out.push((sql[from..start].to_string(), count));
+        from = end;
+    }
+    out.push((sql[from..].to_string(), 1));
+    out.into_iter().filter(|(b, _)| !is_blank(b, Dialect::Sqlserver)).collect()
+}
+
+/// A SQL Server batch that a `create` (or `create or alter`, or `alter`) of a procedure, a function,
+/// a trigger or a view opens: its body is the rest of the batch.
+fn whole_batch(tokens: &[Token]) -> bool {
+    let words: Vec<String> = tokens.iter().take(4).map(Token::upper).collect();
+    let at = match words.as_slice() {
+        [first, or, alter, ..] if first == "CREATE" && or == "OR" && alter == "ALTER" => 3,
+        [first, ..] if first == "CREATE" || first == "ALTER" => 1,
+        _ => return false,
+    };
+    matches!(words.get(at).map(String::as_str), Some("PROCEDURE" | "PROC" | "FUNCTION" | "TRIGGER" | "VIEW"))
 }
 
 /// The statements of `sql`, in order; blank statements (`;;`) are dropped. A statement's text starts
 /// at the executable comment its first token is written in, so that it is sent as written.
 pub fn split_statements(sql: &str, dialect: Dialect) -> Vec<Statement> {
+    if dialect == Dialect::Sqlserver {
+        // Batch by batch, each at its place in `sql`; a module's `create` is its batch whole.
+        let mut out = Vec::new();
+        let mut from = 0;
+        let mut ends: Vec<(usize, usize)> = go_lines(sql);
+        ends.push((sql.len(), sql.len()));
+        for (start, end) in ends {
+            let batch = &sql[from..start];
+            let tokens = tokenize(batch, dialect);
+            if whole_batch(&tokens) {
+                let text = batch.trim().trim_end_matches(';').trim_end().to_string();
+                let tokens = tokens.into_iter().filter(|t| t.text != ";" || t.kind != TokenKind::Symbol).map(|t| Token { start: t.start + from, end: t.end + from, ..t }).collect();
+                out.push(Statement { text, tokens });
+            } else {
+                out.extend(split(batch, dialect, &tokens, &[]).into_iter().map(|st| Statement { tokens: st.tokens.into_iter().map(|t| Token { start: t.start + from, end: t.end + from, ..t }).collect(), ..st }));
+            }
+            from = end;
+        }
+        return out;
+    }
     let (tokens, openings) = lex(sql, dialect);
     split(sql, dialect, &tokens, &openings)
 }
@@ -309,6 +363,10 @@ fn servers(sql: &str, dialect: Dialect) -> Vec<Option<u64>> {
 /// lexed as that server lexes it, which every check of what is safe holds it to: the text sent stays
 /// the text as written.
 fn read_every_way(sql: &str, dialect: Dialect) -> Vec<Vec<Statement>> {
+    // SQL Server has one reading, batch by batch as its `GO` lines part them.
+    if dialect == Dialect::Sqlserver {
+        return vec![split_statements(sql, dialect)];
+    }
     servers(sql, dialect)
         .into_iter()
         .map(|server| {
@@ -318,6 +376,11 @@ fn read_every_way(sql: &str, dialect: Dialect) -> Vec<Vec<Statement>> {
         .collect()
 }
 
+/// On MySQL these statements are what a migration runs, one at a time, while the lock's checksum
+/// covers the text as `canonical` reads it, not where it is split: a change to where a statement
+/// ends here changes what a migration a database already ran runs on a fresh one, with its lock
+/// entry still matching. So the reading here only ever moves where the server would refuse the old
+/// one, as `--` before DEL stays two minus signs.
 fn split(sql: &str, dialect: Dialect, tokens: &[Token], openings: &[(usize, usize)]) -> Vec<Statement> {
     let mut statements = Vec::new();
     let mut from = 0;
@@ -325,7 +388,7 @@ fn split(sql: &str, dialect: Dialect, tokens: &[Token], openings: &[(usize, usiz
     let mut current: Vec<Token> = Vec::new();
     let flush = |current: &mut Vec<Token>, from: usize, end: usize, statements: &mut Vec<Statement>| {
         if !current.is_empty() {
-            statements.push(Statement { text: sql[from..end].trim().to_string(), tokens: std::mem::take(current) });
+            statements.push(Statement { text: sql[from..end].trim_matches(|c: char| c.is_ascii_whitespace()).to_string(), tokens: std::mem::take(current) });
         }
     };
     for k in 0..tokens.len() {
@@ -341,16 +404,28 @@ fn split(sql: &str, dialect: Dialect, tokens: &[Token], openings: &[(usize, usiz
         }
         current.push(t.clone());
         // A body opens at BEGIN (and inside it, at a nested BEGIN or a CASE); END closes one, but for
-        // END IF, END LOOP, END WHILE and END REPEAT, which close constructs never counted.
-        let w = t.upper();
+        // END IF, END LOOP, END WHILE and END REPEAT, which close constructs never counted (MySQL);
+        // in T-SQL an IF or a WHILE after END is the next statement. A word after a dot is a name
+        // (`new.end`), never one of these.
+        let symbol_before = |text: &str| k > 0 && tokens[k - 1].kind == TokenKind::Symbol && tokens[k - 1].text == text;
+        let w = if symbol_before(".") { String::new() } else { t.upper() };
         let after = upper(tokens.get(k + 1));
-        if w == "BEGIN" && (depth > 0 || opens_body(&current, dialect, tokens.get(k + 1))) {
+        // SQL Server's BEGIN … END is a block anywhere, but for BEGIN TRANSACTION.
+        let tsql_block = dialect == Dialect::Sqlserver && !matches!(after.as_str(), "TRAN" | "TRANSACTION" | "DISTRIBUTED" | "DIALOG" | "CONVERSATION");
+        if dialect == Dialect::Sqlite && depth > 0 {
+            // A SQLite trigger's body closes at an END right after one of its statements' `;`, as
+            // `sqlite3_complete` reads one: a CASE's END, or a column named `end`, closes nothing.
+            if w == "END" && symbol_before(";") {
+                depth = 0;
+            }
+        } else if w == "BEGIN" && (depth > 0 || tsql_block || opens_body(&current, dialect, tokens.get(k + 1))) {
             depth += 1;
         } else if w == "CASE" && depth > 0 {
             depth += 1;
-        } else if w == "END" && depth > 0 && !matches!(after.as_str(), "IF" | "LOOP" | "WHILE" | "REPEAT") {
+        } else if w == "END" && depth > 0 && !(dialect != Dialect::Sqlserver && matches!(after.as_str(), "IF" | "LOOP" | "WHILE" | "REPEAT")) {
             depth -= 1;
         }
+        // T-SQL's END TRY and END CATCH close a BEGIN TRY or BEGIN CATCH, counted at its BEGIN.
     }
     flush(&mut current, from, sql.len(), &mut statements);
     statements
@@ -359,6 +434,12 @@ fn split(sql: &str, dialect: Dialect, tokens: &[Token], openings: &[(usize, usiz
 /// The statement's first words, uppercased, for matching its kind.
 pub fn head(statement: &Statement, count: usize) -> String {
     head_of(&statement.tokens, count)
+}
+
+/// Whether a MySQL statement is an `alter table`, which copies the values a table keeps into its
+/// columns as they are after it.
+pub fn alters_table(statement: &Statement) -> bool {
+    head(statement, 2) == "ALTER TABLE"
 }
 
 fn head_of(tokens: &[Token], count: usize) -> String {
@@ -384,11 +465,16 @@ macro_rules! re {
 }
 
 re!(TRANSACTION_CONTROL, r"^(BEGIN|START TRANSACTION|COMMIT|END|ROLLBACK|SAVEPOINT|RELEASE|ABORT|SET TRANSACTION)\b");
-re!(PG_ALONE, r"^(CREATE (UNIQUE )?INDEX CONCURRENTLY|DROP INDEX CONCURRENTLY|REINDEX\b.*\bCONCURRENTLY|VACUUM|ALTER SYSTEM|CREATE DATABASE|DROP DATABASE|CREATE TABLESPACE|DROP TABLESPACE|CLUSTER$|REINDEX (SYSTEM|DATABASE))");
+re!(PG_ALONE, r"^(CREATE (UNIQUE )?INDEX CONCURRENTLY|DROP INDEX CONCURRENTLY|REINDEX\b.*\bCONCURRENTLY|VACUUM|ALTER SYSTEM|CREATE DATABASE|DROP DATABASE|CREATE TABLESPACE|DROP TABLESPACE|REINDEX (SYSTEM|DATABASE))");
 re!(SQLITE_ALONE, r"^(VACUUM|ATTACH|DETACH)\b");
 re!(PG_DETACH, r"^ALTER TABLE\b.*\bDETACH PARTITION\b.*\bCONCURRENTLY\b");
+re!(PG_BUILDS_INDEX, r"^CREATE (UNIQUE )?INDEX CONCURRENTLY\b");
 re!(MYSQL_DATA, r"^(INSERT|UPDATE|DELETE|REPLACE|SELECT|WITH|DO|TABLE|VALUES|CALL|SET)\b");
+re!(MYSQL_LOCK, r"^LOCK TABLES?$");
+re!(MYSQL_UNLOCK, r"^UNLOCK TABLES?$");
 re!(MYSQL_SET_COMMITS, r"^SET (PASSWORD|DEFAULT ROLE)\b|^SET\b.*\bAUTOCOMMIT\b");
+re!(TSQL_TRANSACTION_CONTROL, r"^(BEGIN (TRAN|TRANSACTION|DISTRIBUTED)|COMMIT|ROLLBACK|SAVE (TRAN|TRANSACTION))\b");
+re!(TSQL_ALONE, r"^((CREATE|ALTER|DROP) DATABASE|BACKUP|RESTORE|RECONFIGURE|(CREATE|ALTER|DROP) FULLTEXT (INDEX|CATALOG)|ALTER DATABASE)\b");
 
 /// The scopes of a MySQL `SET` that write the server's own settings: `GLOBAL` the running server's,
 /// `PERSIST` those and its `mysqld-auto.cnf`, `PERSIST_ONLY` the file alone.
@@ -424,15 +510,70 @@ fn sets_server(statement: &Statement) -> bool {
     false
 }
 
+/// Whether a Postgres CLUSTER or REPACK refuses a transaction block: one of every table, with no
+/// table named, or one whose last CONCURRENTLY or ANALYZE turns it on, as `defGetBoolean` reads the
+/// value. One of a partitioned table refuses it too, which the statement's text doesn't say.
+fn reorders_alone(tokens: &[Token]) -> bool {
+    let word = |i: usize| tokens.get(i).map(Token::upper).unwrap_or_default();
+    if !matches!(word(0).as_str(), "CLUSTER" | "REPACK") {
+        return false;
+    }
+    let mut i = 1;
+    let (mut concurrently, mut analyze) = (false, false);
+    if tokens.get(1).is_some_and(|t| t.text == "(") {
+        i = 2;
+        while i < tokens.len() && tokens[i].text != ")" {
+            // A name as Postgres folds it: a word lowercased, a quoted one as written.
+            let name = match tokens[i].kind {
+                TokenKind::Quoted => tokens[i].text.trim_matches('"').replace("\"\"", "\""),
+                _ => tokens[i].text.to_ascii_lowercase(),
+            };
+            i += 1;
+            let start = i;
+            while i < tokens.len() && tokens[i].text != "," && tokens[i].text != ")" {
+                i += 1;
+            }
+            let value: String = tokens[start..i]
+                .iter()
+                .filter(|t| t.text != "+")
+                .map(|t| t.text.strip_prefix(['E', 'e']).filter(|_| t.kind == TokenKind::Str).unwrap_or(&t.text).trim_matches(['\'', '"']).to_ascii_lowercase())
+                .collect();
+            let enabled = !matches!(value.as_str(), "f" | "fa" | "fal" | "fals" | "false" | "n" | "no" | "of" | "off" | "0");
+            match name.as_str() {
+                "concurrently" => concurrently = enabled,
+                "analyze" | "analyse" => analyze = enabled,
+                _ => {}
+            }
+            if tokens.get(i).is_some_and(|t| t.text == ",") {
+                i += 1;
+            }
+        }
+        i += 1;
+    } else if word(1) == "VERBOSE" {
+        i = 2;
+    }
+    concurrently || analyze || tokens.get(i).is_none_or(|t| t.upper() == "USING")
+}
+
 /// How the statement runs on the dialect: inside the file's transaction, or not.
 pub fn kind_of(statement: &Statement, dialect: Dialect) -> Kind {
     let h = head(statement, 6);
+    if dialect == Dialect::Sqlserver {
+        return if TSQL_TRANSACTION_CONTROL.is_match(&h) {
+            Kind::TransactionControl
+        } else if TSQL_ALONE.is_match(&h) {
+            Kind::Alone
+        } else {
+            Kind::Transactional
+        };
+    }
     if TRANSACTION_CONTROL.is_match(&h) {
         return Kind::TransactionControl;
     }
     match dialect {
+        Dialect::Sqlserver => unreachable!("read above"),
         Dialect::Postgres => {
-            if PG_ALONE.is_match(&h) || PG_DETACH.is_match(&head(statement, statement.tokens.len())) {
+            if PG_ALONE.is_match(&h) || PG_DETACH.is_match(&head(statement, statement.tokens.len())) || reorders_alone(&statement.tokens) {
                 Kind::Alone
             } else {
                 Kind::Transactional
@@ -458,6 +599,63 @@ pub fn kind_of(statement: &Statement, dialect: Dialect) -> Kind {
     }
 }
 
+/// Whether `sql` is one statement that builds an index outside a transaction on Postgres: one that
+/// fails leaves nothing behind but the invalid index it was building, which can be dropped. A
+/// `reindex` isn't one: a database's or a table's may finish some indexes before it fails.
+pub fn builds_index_alone(sql: &str, dialect: Dialect) -> bool {
+    dialect == Dialect::Postgres && matches!(split_statements(sql, dialect).as_slice(), [one] if PG_BUILDS_INDEX.is_match(&head(one, 6)))
+}
+
+/// Each `pragma foreign_keys` assignment of a SQLite migration, by its statement's index, and whether
+/// it may turn them on: any value but a plain off, `0`, `off`, `no` or `false`, quoted or not, its
+/// name quoted or not, as itself or `main.foreign_keys`, explained or not. The engines read more
+/// spellings as on than any list keeps up with (`2`, `0x1`, `1.0`, `full`), so every other value
+/// counts.
+fn foreign_keys_assignments(statements: &[Statement]) -> Vec<(usize, bool)> {
+    let bare = |t: &Token| t.text.trim_matches(['"', '`', '[', ']', '\'']).to_ascii_uppercase();
+    statements
+        .iter()
+        .enumerate()
+        .filter_map(|(k, s)| {
+            let t: Vec<&Token> = s.tokens.iter().filter(|t| t.kind != TokenKind::Symbol).collect();
+            let word = |k: usize, w: &str| t.get(k).is_some_and(|x| x.upper() == w);
+            // The command, past an `explain`, `explain query plan` or Turso's `… format = text|json`.
+            let mut i = 0;
+            if word(i, "EXPLAIN") {
+                i += 1;
+            }
+            if i == 1 && word(1, "QUERY") && word(2, "PLAN") {
+                i = 3;
+            }
+            if word(i, "FORMAT") {
+                i += 2;
+            }
+            if !word(i, "PRAGMA") {
+                return None;
+            }
+            let at = [i + 1, i + 2].into_iter().find(|&j| t.get(j).is_some_and(|x| bare(x) == "FOREIGN_KEYS"))?;
+            let value = t.get(at + 1).map(|x| bare(x))?;
+            Some((k, !["0", "OFF", "NO", "FALSE"].contains(&value.as_str())))
+        })
+        .collect()
+}
+
+/// Whether a SQLite migration may turn foreign keys on before a statement that changes something.
+/// Turso's engine takes the pragma inside a transaction, where SQLite ignores it, so there a rebuilt
+/// table's drop, or a row's delete, after it would cascade to the rows that reference it. Turning
+/// them on after the last change, as SQLite's own recipe for a table's rebuild ends, changes nothing.
+pub fn turns_foreign_keys_on(sql: &str) -> bool {
+    let statements = split_statements(sql, Dialect::Sqlite);
+    let changes = |s: &Statement| s.tokens.first().is_some_and(|t| !matches!(t.upper().as_str(), "PRAGMA" | "SELECT" | "EXPLAIN" | "VALUES"));
+    foreign_keys_assignments(&statements).into_iter().any(|(k, on)| on && statements[k + 1..].iter().any(changes))
+}
+
+/// Whether a SQLite migration sets `pragma foreign_keys` itself, to anything.
+pub fn assigns_foreign_keys(sql: &str) -> bool {
+    !foreign_keys_assignments(&split_statements(sql, Dialect::Sqlite)).is_empty()
+}
+
+
 /// Why `sql` cannot run as one atomic migration on the dialect, or None when it can. A file runs in
 /// one transaction with its history row; so a statement that cannot run in a transaction must be
 /// its file's only statement, the file must not manage the transaction itself, and on MySQL, where
@@ -469,14 +667,20 @@ pub fn atomicity_problem(sql: &str, dialect: Dialect) -> Option<String> {
     if let Some(problem) = readings.iter().find_map(|statements| atomicity_of(statements, dialect)) {
         return Some(problem);
     }
-    if readings.iter().any(|statements| alone(statements, dialect)) && readings.iter().any(|statements| statements.len() > 1) {
+    // A module's `create` reads the rest of its batch as its body, so it opens a batch of its own.
+    if dialect == Dialect::Sqlserver {
+        if let Some(late) = opens_late(sql) {
+            return Some(format!("SQL Server runs a {late} only as the first statement of its batch: put a GO line before it."));
+        }
+    }
+    if readings.iter().any(|statements| alone(statements, dialect)) && readings.iter().any(|statements| statements.len() > 1 && !locked(statements, dialect)) {
         return Some("Its executable comments leave a statement that runs alone on some versions of MySQL and several statements on others, so give each statement a file of its own.".into());
     }
     None
 }
 
 fn atomicity_of(statements: &[Statement], dialect: Dialect) -> Option<String> {
-    if statements.is_empty() {
+    if statements.is_empty() || locked(statements, dialect) {
         return None;
     }
     let kinds: Vec<Kind> = statements.iter().map(|s| kind_of(s, dialect)).collect();
@@ -505,6 +709,25 @@ fn atomicity_of(statements: &[Statement], dialect: Dialect) -> Option<String> {
     None
 }
 
+/// A SQL Server statement that must open its batch and doesn't, by its first words: a `create` (or
+/// `alter`) of a view, procedure, function or trigger, or a `create schema`.
+fn opens_late(sql: &str) -> Option<String> {
+    for batch in batches(sql) {
+        let statements = split(&batch, Dialect::Sqlserver, &tokenize(&batch, Dialect::Sqlserver), &[]);
+        for st in statements.iter().skip(1) {
+            let words: Vec<String> = st.tokens.iter().take(4).map(Token::upper).collect();
+            let at = if words.len() > 2 && words[0] == "CREATE" && words[1] == "OR" && words[2] == "ALTER" { 3 } else { 1 };
+            let opens = matches!(words.first().map(String::as_str), Some("CREATE" | "ALTER"))
+                && matches!(words.get(at).map(String::as_str), Some("VIEW" | "PROCEDURE" | "PROC" | "FUNCTION" | "TRIGGER"))
+                || (words.first().is_some_and(|w| w == "CREATE") && words.get(1).is_some_and(|w| w == "SCHEMA"));
+            if opens {
+                return Some(head(st, at + 1).to_lowercase());
+            }
+        }
+    }
+    None
+}
+
 /// Whether the file runs outside a transaction: one statement that cannot run in one, or MySQL's
 /// DDL, however a server reads it.
 pub fn runs_alone(sql: &str, dialect: Dialect) -> bool {
@@ -512,7 +735,27 @@ pub fn runs_alone(sql: &str, dialect: Dialect) -> bool {
 }
 
 fn alone(statements: &[Statement], dialect: Dialect) -> bool {
-    statements.len() == 1 && matches!(kind_of(&statements[0], dialect), Kind::Alone | Kind::Commits)
+    (statements.len() == 1 && matches!(kind_of(&statements[0], dialect), Kind::Alone | Kind::Commits)) || locked(statements, dialect)
+}
+
+/// Whether MySQL statements are one change under `lock tables`: the lock first, `unlock tables`
+/// last, and DDL alone between them, which commits as each statement runs while the session keeps
+/// the lock. No write to the tables locked runs between its statements, so Migrate writes a trigger
+/// dropped and made again so, MySQL having no `create or replace trigger`. It runs outside a
+/// transaction, as MySQL's DDL does, and a failure may leave its first statements in place.
+fn locked(statements: &[Statement], dialect: Dialect) -> bool {
+    let [first, between @ .., last] = statements else { return false };
+    dialect == Dialect::Mysql && !between.is_empty() && locks_tables(first) && unlocks_tables(last) && between.iter().all(|s| kind_of(s, dialect) == Kind::Commits && !locks_tables(s) && !unlocks_tables(s))
+}
+
+/// Whether a MySQL statement is a `lock tables`.
+pub fn locks_tables(statement: &Statement) -> bool {
+    MYSQL_LOCK.is_match(&head(statement, 2))
+}
+
+/// Whether a MySQL statement is an `unlock tables`.
+pub fn unlocks_tables(statement: &Statement) -> bool {
+    MYSQL_UNLOCK.is_match(&head(statement, 2))
 }
 
 /// The words a table's (or routine's) name follows, so that `<word> a.b` names the database `a`:
@@ -534,61 +777,91 @@ re!(PG_GRANT_SERVER, r"\bON (DATABASE|TABLESPACE|PARAMETER)\b");
 re!(MYSQL_ACCOUNT, r"^(CREATE|ALTER|DROP|RENAME) (USER|ROLE)\b|^SET (DEFAULT ROLE|PASSWORD)\b");
 re!(MYSQL_SERVER, r"^(CREATE|ALTER|DROP) (DATABASE|SCHEMA|SERVER|TABLESPACE|LOGFILE|RESOURCE)\b");
 re!(MYSQL_ELSEWHERE, r"^(USE|INSTALL|UNINSTALL|FLUSH|KILL|PURGE|SHUTDOWN|RESTART|CHANGE)\b");
+re!(TSQL_SERVER, r"^(CREATE|ALTER|DROP) (LOGIN|DATABASE|ENDPOINT|CREDENTIAL|AVAILABILITY|SERVER)\b|^(USE|RECONFIGURE|SHUTDOWN|KILL|BACKUP|RESTORE)\b|^ALTER (DATABASE|SERVER|LOGIN)\b");
 
 /// Why replaying the statement in a shadow database would reach past the shadow, or None. A shadow
 /// is a scratch database on the target's own server, so a statement that changes the server itself
 /// (a role, a database, a tablespace, a server setting) or, on MySQL, names a database runs against
 /// the real one: `create role` in a shadow makes the role the target's migration then fails to
 /// create, and `create table app.users` writes into `app`. Each statement is read by its own words,
-/// so code that runs inside a `do` block or a function is not checked.
-pub fn escapes_shadow(statement: &Statement, dialect: Dialect) -> Option<String> {
+/// so code that runs inside a `do` block or a function is not checked. With why, what to do instead,
+/// where why doesn't say.
+pub fn escapes_shadow(statement: &Statement, dialect: Dialect) -> Option<(String, Option<&'static str>)> {
     let h = head(statement, 8);
     let words: Vec<String> = statement.tokens.iter().map(|t| if t.kind == TokenKind::Word { t.text.to_ascii_uppercase() } else { t.text.clone() }).collect();
     match dialect {
         Dialect::Postgres => {
             // A user mapping is the database's, as its server is.
             if PG_ROLE.is_match(&h) && !h.split(' ').nth(2).is_some_and(|w| w == "MAPPING") {
-                return Some("it changes a role, which belongs to the server".into());
+                return Some(("it changes a role, which belongs to the server".into(), Some(PG_ROLE_INSTEAD)));
             }
             if PG_SERVER.is_match(&h) {
-                return Some("it changes the server itself (a database, a tablespace, a subscription or a server setting)".into());
+                return Some(("it changes the server itself (a database, a tablespace, a subscription or a server setting)".into(), Some(SERVER_INSTEAD)));
             }
             if PG_OWNED.is_match(&h) {
-                return Some("it acts on everything a role owns".into());
+                return Some(("it acts on everything a role owns".into(), Some(SERVER_INSTEAD)));
             }
             if PG_LABEL.is_match(&h) && PG_LABEL_SERVER.is_match(&words.join(" ")) {
-                return Some("it labels a role, a database or a tablespace, which belong to the server".into());
+                return Some(("it labels a role, a database or a tablespace, which belong to the server".into(), Some(PG_ROLE_INSTEAD)));
             }
             if GRANT.is_match(&h) && !words.iter().any(|w| w == "ON") {
-                return Some("it grants or revokes a role, which belongs to the server".into());
+                return Some(("it grants or revokes a role, which belongs to the server".into(), Some(PG_ROLE_INSTEAD)));
             }
             if GRANT.is_match(&h) && PG_GRANT_SERVER.is_match(&words.join(" ")) {
-                return Some("it grants or revokes a privilege on a database, a tablespace or a setting, which belong to the server".into());
+                return Some(("it grants or revokes a privilege on a database, a tablespace or a setting, which belong to the server".into(), Some(PG_ROLE_INSTEAD)));
             }
             None
         }
         Dialect::Mysql => {
             if MYSQL_ACCOUNT.is_match(&h) {
-                return Some("it changes an account, which belongs to the server".into());
+                return Some(("it changes an account, which belongs to the server".into(), Some(SERVER_INSTEAD)));
             }
             if GRANT.is_match(&h) {
                 return mysql_grant_reach(&words, statement);
             }
             if MYSQL_SERVER.is_match(&h) {
-                return Some("it changes the server itself".into());
+                return Some(("it changes the server itself".into(), Some(SERVER_INSTEAD)));
             }
             if sets_server(statement) {
-                return Some("it changes a server setting".into());
+                return Some(("it changes a server setting".into(), Some(SERVER_INSTEAD)));
             }
             if MYSQL_ELSEWHERE.is_match(&h) {
-                return Some("it acts on the server or another database".into());
+                return Some(("it acts on the server or another database".into(), Some(SERVER_INSTEAD)));
             }
             let t = &statement.tokens;
             let created = |w: &str| words.first().is_some_and(|f| f == "CREATE") && words.iter().take(6).any(|x| x == w);
             let renames = words.first().is_some_and(|f| f == "RENAME");
             let first_on = words.iter().position(|w| w == "ON");
             let first_like = words.iter().position(|w| w == "LIKE");
+            // `insert` and `replace` take their table after their modifiers, where `into` is optional.
+            let target = matches!(words.first().map(String::as_str), Some("INSERT" | "REPLACE"))
+                .then(|| (1..t.len()).find(|&j| !INSERT_MODIFIERS.contains(&words[j].as_str())))
+                .flatten()
+                .map(|j| if words[j] == "INTO" { j + 1 } else { j });
+            // The function each token is an argument of, innermost: `from` inside `extract(year from
+            // e.at)`, `trim(… from …)` and `substring(… from …)` takes a value, never a table.
+            let mut calls: Vec<Option<&str>> = Vec::new();
+            let mut call_of: Vec<Option<&str>> = Vec::with_capacity(t.len());
+            let value_from = |call_of: &[Option<&str>], k: usize| words[k] == "FROM" && call_of[k].is_some_and(|f| matches!(f, "EXTRACT" | "TRIM" | "SUBSTRING" | "SUBSTR" | "MID"));
             for k in 0..t.len() {
+                call_of.push(calls.last().copied().flatten());
+                match words[k].as_str() {
+                    "(" if k > 0 && t[k - 1].kind == TokenKind::Word => {
+                        // A word in a table's place is no function, whatever its name: `insert into
+                        // trim (…)` names a table `trim`, as `insert ignore trim (…)` and `app.trim
+                        // (…)` do. A value's `from` is no table's place.
+                        let table = Some(k - 1) == target || (k > 1 && (words[k - 2] == "." || (OBJECT_KEYWORDS.contains(&words[k - 2].as_str()) && !value_from(&call_of, k - 2))));
+                        calls.push((!table).then(|| words[k - 1].as_str()));
+                    }
+                    "(" => calls.push(None),
+                    ")" => drop(calls.pop()),
+                    _ => {}
+                }
+            }
+            for k in 0..t.len() {
+                if value_from(&call_of, k) {
+                    continue;
+                }
                 let names_table = OBJECT_KEYWORDS.contains(&words[k].as_str())
                     || (Some(k) == first_on && (created("INDEX") || created("TRIGGER")))
                     || (Some(k) == first_like && created("TABLE"))
@@ -603,26 +876,99 @@ pub fn escapes_shadow(statement: &Statement, dialect: Dialect) -> Option<String>
                 let Some(at) = at else { continue };
                 let name = |x: Option<&Token>| x.is_some_and(|x| matches!(x.kind, TokenKind::Word | TokenKind::Quoted));
                 if name(t.get(at)) && t.get(at + 1).is_some_and(|d| d.text == ".") && name(t.get(at + 2)) {
-                    return Some(format!("it names the database {}: in a shadow it would reach that database itself, so leave names unqualified", t[at].text));
+                    return Some((format!("it names the database {}: in a shadow it would reach that database itself, so leave names unqualified", t[at].text), None));
                 }
                 if let Some(database) = qualified_at(t, at) {
-                    return Some(format!("it names the database {database}: in a shadow it would reach that database itself, so leave names unqualified"));
+                    return Some((format!("it names the database {database}: in a shadow it would reach that database itself, so leave names unqualified"), None));
                 }
             }
             None
         }
         Dialect::Sqlite => {
             if h.starts_with("ATTACH") || h.starts_with("DETACH") {
-                return Some("it attaches another database file".into());
+                return Some(("it attaches another database file".into(), Some("Attach it on the connection that reads it, outside the migrations.")));
+            }
+            None
+        }
+        Dialect::Sqlserver => {
+            if TSQL_SERVER.is_match(&h) {
+                return Some(("it changes the server, a login or a database, which a shadow shares with the target".into(), None));
+            }
+            // A three-part name, `db.schema.table`, reaches another database.
+            let t = &statement.tokens;
+            let name = |x: &Token| matches!(x.kind, TokenKind::Word | TokenKind::Quoted);
+            for k in 0..t.len().saturating_sub(4) {
+                if name(&t[k]) && t[k + 1].text == "." && name(&t[k + 2]) && t[k + 3].text == "." && name(&t[k + 4]) && (k == 0 || t[k - 1].text != ".") {
+                    return Some((format!("it names the database {}: in a shadow it would reach that database itself, so leave names at two parts, schema.table", t[k].text), None));
+                }
             }
             None
         }
     }
 }
 
-/// The first statement of `sql` that would reach past a shadow, however a server reads it, with why.
+/// What to do with a statement of the server's setup: a role, a database, a server setting.
+const SERVER_INSTEAD: &str = "Run it outside the migrations, with the server's setup.";
+
+/// What to do with a role, or a grant of one: a `do` block's code isn't checked, but runs in every
+/// shadow, on the target's own server unless `shadow_url` names another, so a dry run would change
+/// the target's roles.
+const PG_ROLE_INSTEAD: &str = "Run it outside the migrations, with the server's setup. Reylo doesn't check inside a do block, but every shadow runs one on its server, the database's own unless shadow_url names another.";
+
+/// A statement a shadow can't replay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unreplayable {
+    /// The statement on one line, as [`quoted`] shows it.
+    pub statement: String,
+    /// Why it would reach past the shadow, as a clause: "it grants or revokes a role, …".
+    pub why: String,
+    /// What to do instead, where why doesn't say.
+    pub instead: Option<&'static str>,
+}
+
+/// The first statement of `sql` that would reach past a shadow, however a server reads it.
+pub fn unreplayable(sql: &str, dialect: Dialect) -> Option<Unreplayable> {
+    read_every_way(sql, dialect).iter().flatten().find_map(|s| escapes_shadow(s, dialect).map(|(why, instead)| Unreplayable { statement: quoted(s), why, instead }))
+}
+
+/// The same, as one line: the statement, then why.
 pub fn shadow_problem(sql: &str, dialect: Dialect) -> Option<String> {
-    read_every_way(sql, dialect).iter().flatten().find_map(|s| escapes_shadow(s, dialect).map(|why| format!("{}: {why}", head(s, 3).to_lowercase())))
+    unreplayable(sql, dialect).map(|u| format!("{}: {}", u.statement, u.why))
+}
+
+/// A MySQL statement as [`quoted`] shows it.
+#[cfg(feature = "cli")]
+pub(crate) fn shown(text: &str) -> String {
+    shown_in(text, Dialect::Mysql)
+}
+
+/// A statement of `dialect` as [`quoted`] shows it, every string hidden.
+#[cfg(feature = "cli")]
+pub(crate) fn shown_in(text: &str, dialect: Dialect) -> String {
+    quoted(&Statement { text: text.to_string(), tokens: tokenize(text, dialect) })
+}
+
+/// The statement on one line, as written but for its spacing, its first 16 tokens of a long one,
+/// and every string as `'…'`: a string may hold a password (`password 'x'`, a subscription's
+/// connection string), and a refusal is printed and logged. It stops at the word that brings one in,
+/// too, since a string the lexer reads otherwise than the server (Postgres with
+/// `standard_conforming_strings` off) would show what follows.
+pub fn quoted(statement: &Statement) -> String {
+    const SHOWN: usize = 16;
+    let t = &statement.tokens;
+    let secret = t.iter().position(|x| matches!(x.upper().as_str(), "PASSWORD" | "IDENTIFIED" | "CONNECTION" | "OPTIONS")).map_or(t.len(), |k| k + 1);
+    let end = t.len().min(SHOWN).min(secret);
+    let mut out = String::new();
+    for k in 0..end {
+        if k > 0 && t[k - 1].end != t[k].start {
+            out.push(' ');
+        }
+        out.push_str(if t[k].kind == TokenKind::Str { "'…'" } else { &t[k].text });
+    }
+    if end < t.len() {
+        out.push_str(" …");
+    }
+    out
 }
 
 /// Whether the MySQL file grants or revokes a privilege on one of the database's objects.
@@ -637,22 +983,22 @@ pub fn grants_on_objects(sql: &str) -> bool {
 /// a column or a routine of its own, which the database keeps (`grant select on users to …`). A
 /// role's grant, a proxy's, and a privilege on every database or the server are the server's;
 /// `on app.users` names a database, and `on *` stands for the whole database, which is no object a
-/// schema holds.
-fn mysql_grant_reach(words: &[String], statement: &Statement) -> Option<String> {
-    let Some(on) = words.iter().position(|w| w == "ON") else { return Some("it grants or revokes a role, which belongs to the server".into()) };
+/// schema holds. With what to do instead, as [`escapes_shadow`] gives it.
+fn mysql_grant_reach(words: &[String], statement: &Statement) -> Option<(String, Option<&'static str>)> {
+    let Some(on) = words.iter().position(|w| w == "ON") else { return Some(("it grants or revokes a role, which belongs to the server".into(), Some(SERVER_INSTEAD))) };
     if words[..on].iter().any(|w| w == "PROXY") {
-        return Some("it grants or revokes a proxy, which belongs to the server".into());
+        return Some(("it grants or revokes a proxy, which belongs to the server".into(), Some(SERVER_INSTEAD)));
     }
     let at = on + 1 + usize::from(words.get(on + 1).is_some_and(|w| matches!(w.as_str(), "TABLE" | "FUNCTION" | "PROCEDURE")));
     let t = &statement.tokens;
     if words.get(at).is_some_and(|w| w == "*") || words.get(at + 2).is_some_and(|w| w == "*") {
-        return Some("it grants or revokes a privilege on a whole database or the server, which belong to the server: grant on a table, a column or a routine".into());
+        return Some(("it grants or revokes a privilege on a whole database or the server, which belong to the server: grant on a table, a column or a routine".into(), None));
     }
     if t.get(at + 1).is_some_and(|d| d.text == ".") {
-        return Some(format!("it names the database {}: in a shadow it would reach that database itself, so leave names unqualified", t[at].text));
+        return Some((format!("it names the database {}: in a shadow it would reach that database itself, so leave names unqualified", t[at].text), None));
     }
     if let Some(database) = qualified_at(t, at) {
-        return Some(format!("it names the database {database}: in a shadow it would reach that database itself, so leave names unqualified"));
+        return Some((format!("it names the database {database}: in a shadow it would reach that database itself, so leave names unqualified"), None));
     }
     None
 }
@@ -685,13 +1031,278 @@ fn qualified_at(t: &[Token], at: usize) -> Option<String> {
 
 re!(DATA, r"^(INSERT|UPDATE|DELETE|MERGE|COPY|CALL|DO|SELECT|WITH|TRUNCATE|REPLACE|LOAD)\b");
 
+/// A lock-free Postgres pre-check generated by Reylo Migrate (`do $$ begin if exists (select 1
+/// from …) then raise exception … using errcode = 'check_violation' | 'not_null_violation', …;
+/// end if; end $$;`): read-only, so it does not change data, and carries the check expression or
+/// column for `deploy`'s row-failure hint when File 1 rolls back before `add constraint`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckPrecheck {
+    pub schema: Option<String>,
+    pub table: String,
+    pub only: bool,
+    pub constraint: Option<String>,
+    pub column: Option<String>,
+    /// The `<expr>` inside `where not (<expr>)` for a `check` pre-check; `None` for a `not null` pre-check.
+    pub expr: Option<String>,
+}
+
+/// Whether `expr` ends with a `--` line comment, so a closing `)` must sit on a new line.
+pub fn has_trailing_line_comment(expr: &str) -> bool {
+    let tokens = tokenize(expr, Dialect::Postgres);
+    let after = tokens.last().map_or(0, |t| t.end);
+    expr.get(after..).is_some_and(|tail| tail.contains("--"))
+}
+
+/// Unquotes a Postgres standard single-quoted or dollar-quoted string literal (refusing `E'…'` and
+/// other escape forms).
+fn unquote_pg_string(text: &str) -> Option<String> {
+    if text.starts_with('\'') && text.ends_with('\'') && text.len() >= 2 {
+        return Some(text[1..text.len() - 1].replace("''", "'"));
+    }
+    if text.starts_with('$') {
+        let end_tag = text[1..].find('$')? + 1;
+        let tag = &text[..=end_tag];
+        if text.len() >= tag.len() * 2 && text.ends_with(tag) {
+            return Some(text[tag.len()..text.len() - tag.len()].to_string());
+        }
+    }
+    None
+}
+
+/// Parses a read-only Postgres check pre-check `do` block generated by Reylo Migrate, returning
+/// `None` for any other `do` block (including anything that could write rows, lock rows, or run
+/// extra statements).
+pub fn parse_check_precheck(sql: &str) -> Option<CheckPrecheck> {
+    let mut outer = tokenize(sql, Dialect::Postgres);
+    while outer.last().is_some_and(|t| t.kind == TokenKind::Symbol && t.text == ";") {
+        outer.pop();
+    }
+    let is_plpgsql = |tok: &Token| match tok.kind {
+        TokenKind::Word => tok.upper() == "PLPGSQL",
+        TokenKind::Quoted => tok.text.trim_matches('"').eq_ignore_ascii_case("plpgsql"),
+        TokenKind::Str => unquote_pg_string(&tok.text).is_some_and(|s| s.eq_ignore_ascii_case("plpgsql")),
+        _ => false,
+    };
+    let body_tok = match outer.as_slice() {
+        [d, s] if d.kind == TokenKind::Word && d.upper() == "DO" && s.kind == TokenKind::Str => s,
+        [d, l, p, s] if d.kind == TokenKind::Word && d.upper() == "DO" && l.kind == TokenKind::Word && l.upper() == "LANGUAGE" && is_plpgsql(p) && s.kind == TokenKind::Str => s,
+        [d, s, l, p] if d.kind == TokenKind::Word && d.upper() == "DO" && s.kind == TokenKind::Str && l.kind == TokenKind::Word && l.upper() == "LANGUAGE" && is_plpgsql(p) => s,
+        _ => return None,
+    };
+    let body = unquote_pg_string(&body_tok.text)?;
+    let t = tokenize(&body, Dialect::Postgres);
+    let word = |i: usize, w: &str| t.get(i).is_some_and(|x| x.kind == TokenKind::Word && x.upper() == w);
+    let sym = |i: usize, s: &str| t.get(i).is_some_and(|x| x.kind == TokenKind::Symbol && x.text == s);
+    let is_ident = |i: usize| t.get(i).is_some_and(|x| matches!(x.kind, TokenKind::Word | TokenKind::Quoted));
+    // Allow an optional `#variable_conflict use_column` directive emitted when a check references a
+    // column named `found` (which otherwise collides with PL/pgSQL's implicit `FOUND` variable).
+    let start = if sym(0, "#") && word(1, "VARIABLE_CONFLICT") && word(2, "USE_COLUMN") { 3 } else { 0 };
+    if !(word(start, "BEGIN") && word(start + 1, "IF") && word(start + 2, "EXISTS") && sym(start + 3, "(")) {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut close = None;
+    for k in start + 3..t.len() {
+        if sym(k, "(") {
+            depth += 1;
+        } else if sym(k, ")") {
+            depth -= 1;
+            if depth == 0 {
+                close = Some(k);
+                break;
+            }
+        }
+    }
+    let close = close?;
+    if !(word(start + 4, "SELECT") && t.get(start + 5).is_some_and(|x| x.text == "1") && word(start + 6, "FROM")) {
+        return None;
+    }
+    let mut k = start + 7;
+    let only = if word(k, "ONLY") {
+        k += 1;
+        true
+    } else {
+        false
+    };
+    if !(k < close && is_ident(k)) {
+        return None;
+    }
+    k += 1;
+    if k + 1 < close && sym(k, ".") && is_ident(k + 1) {
+        k += 2;
+    }
+    if !(k < close && word(k, "WHERE")) {
+        return None;
+    }
+    k += 1;
+    if (k..close).any(|j| sym(j, ";")) {
+        return None;
+    }
+    // Match `not (<expr>)` or `<col> is null` filling the entire WHERE clause up to `close`, so no
+    // trailing `for update`, `into`, or set operation can follow, while still allowing unreserved
+    // Postgres keywords (`lock`, `copy`, `update`, ...) as column names and `timestamp with time
+    // zone` inside check expressions.
+    let expr = if word(k, "NOT") && sym(k + 1, "(") {
+        let mut d = 0i32;
+        let mut end_not = None;
+        for j in k + 1..close {
+            if sym(j, "(") {
+                d += 1;
+            } else if sym(j, ")") {
+                d -= 1;
+                if d == 0 {
+                    end_not = Some(j);
+                    break;
+                }
+            }
+        }
+        if end_not != Some(close - 1) {
+            return None;
+        }
+        // Reject subqueries (`select` and `table` are fully reserved in Postgres and forbidden in
+        // CHECK) and sequence-mutating calls (`nextval`/`setval`).
+        for j in k + 2..close - 1 {
+            if t[j].kind == TokenKind::Word && matches!(t[j].upper().as_str(), "SELECT" | "TABLE") {
+                return None;
+            }
+            if is_ident(j) && sym(j + 1, "(") {
+                let name = t[j].text.trim_matches('"').to_ascii_lowercase();
+                if matches!(name.as_str(), "nextval" | "setval") {
+                    return None;
+                }
+            }
+        }
+        let e = body[t[k + 1].end..t[close - 1].start].trim();
+        if e.is_empty() {
+            return None;
+        }
+        Some(e.to_string())
+    } else if k + 3 == close && is_ident(k) && word(k + 1, "IS") && word(k + 2, "NULL") {
+        None
+    } else {
+        return None;
+    };
+    #[cfg(feature = "cli")]
+    {
+        use syntax::postgres::protobuf::{node::Node as N, SetOperation};
+        let select_sql = &body[t[start + 4].start..t[close - 1].end];
+        let valid = syntax::postgres::on_deep_stack(|| {
+            let Ok(parsed) = syntax::postgres::parse(select_sql, 0) else { return false };
+            let [raw] = parsed.protobuf.stmts.as_slice() else { return false };
+            let Some(N::SelectStmt(s)) = raw.stmt.as_ref().and_then(|x| x.node.as_ref()) else { return false };
+            s.with_clause.is_none()
+                && s.locking_clause.is_empty()
+                && s.into_clause.is_none()
+                && s.op == SetOperation::SetopNone as i32
+                && s.from_clause.len() == 1
+                && matches!(s.from_clause[0].node, Some(N::RangeVar(_)))
+        });
+        if !valid {
+            return None;
+        }
+    }
+    // Check `then raise exception '<msg>' using <key> = '<val>', …; end if; end [;]`.
+    let mut i = close + 1;
+    if !(word(i, "THEN") && word(i + 1, "RAISE") && word(i + 2, "EXCEPTION") && t.get(i + 3).is_some_and(|x| x.kind == TokenKind::Str && x.text.starts_with('\'')) && word(i + 4, "USING")) {
+        return None;
+    }
+    i += 5;
+    let (mut errcode, mut schema, mut table, mut constraint, mut column) = (None, None, None, None, None);
+    let mut pairs = 0usize;
+    loop {
+        if !(t.get(i).is_some_and(|x| x.kind == TokenKind::Word) && sym(i + 1, "=") && t.get(i + 2).is_some_and(|x| x.kind == TokenKind::Str && x.text.starts_with('\''))) {
+            return None;
+        }
+        let key = t[i].upper();
+        let val = unquote_pg_string(&t[i + 2].text)?;
+        match key.as_str() {
+            "ERRCODE" => errcode = Some(val),
+            "SCHEMA" => schema = Some(val),
+            "TABLE" => table = Some(val),
+            "CONSTRAINT" => constraint = Some(val),
+            "COLUMN" => column = Some(val),
+            "MESSAGE" | "DETAIL" | "HINT" => {}
+            _ => return None,
+        }
+        pairs += 1;
+        i += 3;
+        if sym(i, ",") {
+            i += 1;
+            continue;
+        }
+        if sym(i, ";") {
+            i += 1;
+            break;
+        }
+        return None;
+    }
+    if pairs == 0 {
+        return None;
+    }
+    if !(word(i, "END") && word(i + 1, "IF") && sym(i + 2, ";") && word(i + 3, "END")) {
+        return None;
+    }
+    i += 4;
+    if sym(i, ";") {
+        i += 1;
+    }
+    if i != t.len() {
+        return None;
+    }
+    let table = table.filter(|t| !t.is_empty())?;
+    match errcode.as_deref() {
+        Some("check_violation" | "23514") if expr.is_some() && constraint.as_deref().is_some_and(|c| !c.is_empty()) => {}
+        Some("not_null_violation" | "23502") if expr.is_none() && column.as_deref().is_some_and(|c| !c.is_empty()) => {}
+        _ => return None,
+    }
+    Some(CheckPrecheck { schema, table, only, constraint, column, expr })
+}
+
 /// Whether the statement changes data rather than schema, however a server reads it: what no
 /// shadow can see happened.
 pub fn changes_data(statement: &Statement, dialect: Dialect) -> bool {
-    read_every_way(&statement.text, dialect).iter().flatten().any(|s| DATA.is_match(&head(s, 1)))
+    if dialect == Dialect::Sqlserver && tsql_changes_data(statement) {
+        return true;
+    }
+    read_every_way(&statement.text, dialect).iter().flatten().any(|s| {
+        if !DATA.is_match(&head(s, 1)) {
+            return false;
+        }
+        !(dialect == Dialect::Postgres && head(s, 1) == "DO" && parse_check_precheck(&s.text).is_some())
+    })
 }
 
-/// A dotted name's last part, as written, quotes and all: `"Accounts"` of `public."Accounts"`.
+/// Whether a T-SQL statement that no data statement heads changes data all the same: an `if`, a
+/// `while` or a `begin … end` with a write in it (a backfill run in batches), and an `exec` of a
+/// procedure, which may write anything, but for the system procedures Reylo's own plans call to
+/// change a schema.
+fn tsql_changes_data(statement: &Statement) -> bool {
+    const SCHEMA_PROCEDURES: [&str; 4] = ["SP_RENAME", "SP_ADDEXTENDEDPROPERTY", "SP_UPDATEEXTENDEDPROPERTY", "SP_DROPEXTENDEDPROPERTY"];
+    let words: Vec<String> = statement.tokens.iter().filter(|t| t.kind == TokenKind::Word).map(Token::upper).collect();
+    // The procedure an `exec` at `k` calls, past a `sys.` or `dbo.` and a `@result =`.
+    let runs_a_writer = |k: usize| !words.iter().skip(k + 1).take(3).any(|w| SCHEMA_PROCEDURES.contains(&w.as_str()));
+    let exec = |w: &str| matches!(w, "EXEC" | "EXECUTE");
+    match words.first().map(String::as_str) {
+        Some(w) if exec(w) => runs_a_writer(0),
+        Some("IF" | "WHILE" | "BEGIN") => words.iter().enumerate().any(|(k, w)| matches!(w.as_str(), "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "TRUNCATE") || (exec(w) && runs_a_writer(k))),
+        _ => false,
+    }
+}
+
+/// A SQL Server plan's batch separator: a statement of its own, written as the line `GO`.
+pub const GO: &str = "GO";
+
+/// A plan's statement as a script writes it: ended with `;`, but for a `GO` line, which ends nothing.
+pub fn ended(statement: &str) -> String {
+    if statement == GO {
+        GO.to_string()
+    } else {
+        format!("{};", statement.trim_end().trim_end_matches(';'))
+    }
+}
+
+/// A dotted name's last part, as written, quotes and all: `"Accounts"` of `public."Accounts"`, and
+/// `[Accounts]` of `app.[Accounts]`.
 pub fn last_written(name: &str) -> String {
     let mut quote: Option<char> = None;
     let mut at = 0;
@@ -700,6 +1311,7 @@ pub fn last_written(name: &str) -> String {
             Some(q) if ch == q => quote = None,
             Some(_) => {}
             None if ch == '"' || ch == '`' => quote = Some(ch),
+            None if ch == '[' => quote = Some(']'),
             None if ch == '.' => at = k + 1,
             None => {}
         }
@@ -710,6 +1322,69 @@ pub fn last_written(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whitespace_and_comments_are_the_dialects() {
+        let p = Dialect::Postgres;
+        // A vertical tab is whitespace to Postgres and MySQL, so the words around one are read.
+        assert!(builds_index_alone("create\u{b}index\u{b}concurrently users_h on users (handle)", p));
+        assert!(runs_alone("create\u{b}index concurrently users_h on users (handle)", p));
+        // MySQL's `--` before a control character is a comment; before DEL it splits as it always
+        // has, which a migration that already ran was split by. A `$` is a character of its names.
+        assert_eq!(texts("select 1 --\u{1} ; drop table t\n; select 2", Dialect::Mysql), ["select 1 --\u{1} ; drop table t", "select 2"]);
+        assert_eq!(texts("select 1 --\u{7f} ; select 2", Dialect::Mysql), ["select 1 --\u{7f}", "select 2"]);
+        assert_eq!(tokenize("select $a, b$c", Dialect::Mysql).iter().filter(|t| t.kind == TokenKind::Word).map(|t| t.text.as_str()).collect::<Vec<_>>(), ["select", "$a", "b$c"]);
+    }
+
+    #[test]
+    fn the_corpus_strings_are_strings_and_its_comments_hold_no_token() {
+        let Some(corpus) = reylo_engine_core::lexical::Corpus::beside(env!("CARGO_MANIFEST_DIR")) else { return };
+        for dialect in [Dialect::Postgres, Dialect::Mysql, Dialect::Sqlite] {
+            for case in &corpus.cases {
+                let Some(reading) = case.readings.get(dialect.name()).filter(|r| r.error.is_none()) else { continue };
+                // MySQL's `--` before DEL splits as two minus signs here ([`lex_on`]).
+                if dialect == Dialect::Mysql && case.text.contains("--\u{7f}") {
+                    continue;
+                }
+                let at = format!("{dialect:?}, {}: {:?}", case.about, case.text);
+                let tokens = tokenize(&case.text, dialect);
+                // An E'' string's token starts at its `E`, as the lexer's span does.
+                let strings: Vec<&str> = tokens.iter().filter(|t| matches!(t.kind, TokenKind::Str | TokenKind::Quoted)).map(|t| t.text.as_str()).collect();
+                assert_eq!(strings, reading.strings, "{at}");
+                let mut from = 0;
+                for comment in &reading.comments {
+                    let start = from + case.text[from..].find(comment.as_str()).expect("the comment is in the text");
+                    let end = start + comment.len();
+                    assert!(!tokens.iter().any(|t| t.start < end && t.end > start), "{at}: a token inside {comment:?}");
+                    from = end;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_concurrent_index_build_leaves_nothing_when_it_fails() {
+        let p = Dialect::Postgres;
+        assert!(builds_index_alone("-- by handle\ncreate unique index concurrently users_h on users (handle);", p));
+        assert!(builds_index_alone("CREATE INDEX CONCURRENTLY IF NOT EXISTS users_h ON users (handle)", p));
+        // A reindex may finish some indexes before it fails, and a detach may be left pending.
+        for sql in ["reindex database concurrently app", "reindex index concurrently users_h", "alter table t detach partition t1 concurrently", "drop index concurrently users_h"] {
+            assert!(!builds_index_alone(sql, p), "{sql}");
+        }
+        assert!(!builds_index_alone("create index users_h on users (handle)", Dialect::Mysql));
+    }
+
+    #[test]
+    fn what_postgres_runs_only_outside_a_transaction_runs_alone() {
+        let kind = |sql: &str| kind_of(&split_statements(sql, Dialect::Postgres)[0], Dialect::Postgres);
+        // Postgres 19's REPACK of every table, or with CONCURRENTLY or ANALYZE, refuses a transaction block, as CLUSTER of every table does.
+        for sql in ["repack", "repack (verbose)", "repack using index", "repack (verbose) using index", "repack (concurrently) t", "repack (analyze, verbose) t using index", "repack (analyse) t", "repack (verbose, analyze on) t", "repack (\"analyze\") t", "repack (analyze false, analyse) t", "cluster", "cluster (verbose)", "cluster verbose", "vacuum t"] {
+            assert_eq!(kind(sql), Kind::Alone, "{sql}");
+        }
+        for sql in ["repack t", "repack (verbose) t using index t_pkey", "repack (analyze false) t", "repack (concurrently off, verbose) t", "repack (analyze \"off\") t", "repack (analyze E'false') t", "repack (analyze +0) t", "repack (analyze true, analyse false) t", "cluster t using t_pkey", "cluster (verbose) t", "cluster verbose t", "cluster t_pkey on t", "repack \"Orders\""] {
+            assert_eq!(kind(sql), Kind::Transactional, "{sql}");
+        }
+    }
 
     fn texts(sql: &str, d: Dialect) -> Vec<String> {
         split_statements(sql, d).into_iter().map(|s| s.text).collect()
@@ -725,6 +1400,31 @@ mod tests {
         assert_eq!(texts("/* a /* nested */ ; */ select 1", Dialect::Postgres), ["select 1"]);
         assert_eq!(texts("select 'it''s'; # comment ;\nselect \"a;b\"", Dialect::Mysql), ["select 'it''s'", "select \"a;b\""]);
         assert!(is_blank("-- nothing\n/* at all */", Dialect::Sqlite));
+        // SQL Server: GO lines part batches, a module's create is its batch, and a block keeps its `;`s.
+        let tsql = "create table a (x int);\ncreate table [b;]] c] (y int);\nGO\ncreate or alter procedure p as\nbegin\n  select 1;\n  select 2;\nend\nGO 2\nif not exists (select 1 from a) begin insert into a values (1); insert into a values (2); end;\nbegin transaction;";
+        assert_eq!(texts(tsql, Dialect::Sqlserver).len(), 5);
+        assert!(texts(tsql, Dialect::Sqlserver)[2].starts_with("create or alter procedure p as") && texts(tsql, Dialect::Sqlserver)[2].ends_with("end"));
+        assert_eq!(batch_runs(tsql).iter().map(|(_, n)| *n).collect::<Vec<_>>(), [1, 2, 1]);
+        // `GO 0` is no GO line: the server refuses the batch that holds it.
+        assert_eq!(batches("select 1\nGO 0\nselect 2").len(), 1);
+        // END then IF is a block's end and the next statement, which the batch's later ones follow.
+        let ifs = "if 1 = 1 begin select 1; end\nif 2 = 2 begin select 2; end;\nselect 3";
+        assert_eq!(texts(ifs, Dialect::Sqlserver).len(), 2);
+        assert_eq!(atomicity_problem(&format!("create table a (x int);\n{ifs};\ncreate view v as select x from a"), Dialect::Sqlserver).unwrap(), "SQL Server runs a create view only as the first statement of its batch: put a GO line before it.");
+        assert!(atomicity_problem("create table a (x int); begin transaction; insert into a values (1); commit", Dialect::Sqlserver).unwrap().contains("It has its own begin"));
+        assert_eq!(atomicity_problem("create table a (x int);\nGO\ncreate view v as select x from a", Dialect::Sqlserver), None);
+        assert_eq!(atomicity_problem("create table a (x int); create view v as select x from a", Dialect::Sqlserver).unwrap(), "SQL Server runs a create view only as the first statement of its batch: put a GO line before it.");
+        assert!(shadow_problem("create login app with password = 'x'", Dialect::Sqlserver).is_some());
+        assert!(shadow_problem("insert into other.dbo.t select 1", Dialect::Sqlserver).is_some());
+        assert_eq!(shadow_problem("insert into dbo.t select 1", Dialect::Sqlserver), None);
+        // Postgres ends a `--` comment at a carriage return as at a line feed, so a file written with
+        // carriage returns alone holds its statements there; MySQL and SQLite read on to the line feed.
+        let cr = "select 1; -- one\rselect 2;\nselect 3";
+        assert_eq!(texts(cr, Dialect::Postgres), ["select 1", "select 2", "select 3"]);
+        assert_eq!(texts(cr, Dialect::Mysql), ["select 1", "select 3"]);
+        assert_eq!(texts(cr, Dialect::Sqlite), ["select 1", "select 3"]);
+        assert!(runs_alone("-- by handle\rcreate index concurrently users_h on users (handle);\r", Dialect::Postgres));
+        assert_eq!(texts("select 1; -- one\r\nselect 2", Dialect::Postgres), ["select 1", "select 2"]);
     }
 
     #[test]
@@ -776,6 +1476,14 @@ mod tests {
     }
 
     #[test]
+    fn mysql_reads_dash_dash_before_a_space_beyond_ascii_as_code() {
+        let m = Dialect::Mysql;
+        assert_eq!(texts("select 1 --\u{3000}; drop table users;", m), ["select 1 --\u{3000}", "drop table users"]);
+        // A U+3000 is part of a name there, so a statement keeps one at its end.
+        assert_eq!(texts("create view v as select 1 as x\u{3000};", m), ["create view v as select 1 as x\u{3000}"]);
+    }
+
+    #[test]
     fn a_comment_a_server_skips_ends_where_that_server_ends_it() {
         let m = Dialect::Mysql;
         let commit = |sql: &str| atomicity_problem(sql, m).is_some_and(|p| p.contains("its own commit"));
@@ -822,12 +1530,37 @@ mod tests {
         assert_eq!(atomicity_problem("call refresh_totals(); insert into a values (1)", Dialect::Mysql), None);
         assert!(atomicity_problem("set autocommit = 1; insert into a values (1)", Dialect::Mysql).unwrap().contains("a file of its own"));
         assert!(atomicity_problem("set password = 'x'; insert into a values (1)", Dialect::Mysql).unwrap().contains("a file of its own"));
+        // DDL under `lock tables` is one change, run outside a transaction; anything else beside the
+        // lock is not.
+        let swap = "lock tables users write;\ndrop trigger t;\ncreate trigger t before update on users for each row begin set new.n = 1; set new.m = 2; end;\nunlock tables;";
+        assert_eq!(atomicity_problem(swap, Dialect::Mysql), None);
+        assert!(runs_alone(swap, Dialect::Mysql));
+        assert!(atomicity_problem("lock tables users write;\ndrop trigger t;\ncreate trigger t before update on users for each row set new.n = 1;", Dialect::Mysql).is_some());
+        assert!(atomicity_problem("lock tables users write;\nupdate users set n = 1;\nunlock tables;", Dialect::Mysql).is_some());
+        assert!(atomicity_problem("lock tables users write;\ndrop trigger t;\nunlock tables;\ncreate table b (x int);", Dialect::Mysql).is_some());
+        assert!(atomicity_problem("lock tables users write;\nunlock tables;", Dialect::Mysql).is_some());
     }
 
     #[test]
     fn refuses_what_reaches_past_a_shadow() {
         assert!(shadow_problem("create role app", Dialect::Postgres).is_some());
         assert!(shadow_problem("grant app to bob", Dialect::Postgres).is_some());
+        // The statement whole, on one line, with what to do instead.
+        let grant = unreplayable("grant app\n  to bob;", Dialect::Postgres).unwrap();
+        assert_eq!(grant.statement, "grant app to bob");
+        assert_eq!(grant.instead, Some(PG_ROLE_INSTEAD));
+        assert_eq!(unreplayable("create database app", Dialect::Postgres).unwrap().instead, Some(SERVER_INSTEAD));
+        assert_eq!(unreplayable("create table app.t (id int)", Dialect::Mysql).unwrap().instead, None);
+        // Never a string, which may hold a password, and never past a long statement's first 16 tokens.
+        assert_eq!(shadow_problem("create role app login password 'secret'", Dialect::Postgres).unwrap(), "create role app login password …: it changes a role, which belongs to the server");
+        assert_eq!(unreplayable("alter subscription s connection 'host=db password=secret'", Dialect::Postgres).unwrap().statement, "alter subscription s connection …");
+        // Nor what follows the word a password comes after, however the lexer read the string.
+        assert_eq!(unreplayable(r"create role app password 'a\'b secret'", Dialect::Postgres).unwrap().statement, "create role app password …");
+        assert_eq!(unreplayable("create role app password $é$secret$é$ login", Dialect::Postgres).unwrap().statement, "create role app password …");
+        assert_eq!(split_statements("create role app password $é$sec;ret$é$; select 1", Dialect::Postgres).len(), 2);
+        assert_eq!(unreplayable("create user 'r'@'%' identified by 'secret'", Dialect::Mysql).unwrap().statement, "create user '…'@'…' identified …");
+        assert_eq!(unreplayable("grant app_role to 'r'@'%'", Dialect::Mysql).unwrap().statement, "grant app_role to '…'@'…'");
+        assert_eq!(unreplayable("create table app.t (a int, b int, c int, d int)", Dialect::Mysql).unwrap().statement, "create table app.t (a int, b int, c int, d …");
         assert!(shadow_problem("create user bob", Dialect::Postgres).is_some());
         assert_eq!(shadow_problem("create user mapping for current_user server s options (user 'u'); alter user mapping for public server s options (set user 'v'); drop user mapping for public server s", Dialect::Postgres), None);
         assert_eq!(shadow_problem("grant select on a to app", Dialect::Postgres), None);
@@ -856,6 +1589,18 @@ mod tests {
         assert!(!grants_on_objects("create table grants (id int); insert into grants values (1)"));
         assert!(shadow_problem("create table app.users (id int)", Dialect::Mysql).unwrap().contains("names the database app"));
         assert_eq!(shadow_problem("create table users (id int)", Dialect::Mysql), None);
+        // A `from` that takes a value, not a table.
+        assert_eq!(shadow_problem("update events as e set y = extract (year from e.at), s = trim(leading 'x' from e.name), t = substring(e.name from 2) where e.id in (select id from events)", Dialect::Mysql), None);
+        assert!(shadow_problem("update events set y = (select max(x) from app.t)", Dialect::Mysql).is_some());
+        assert!(shadow_problem("insert into trim (select id from sample.source)", Dialect::Mysql).is_some());
+        assert!(shadow_problem("insert into trim ((select id from sample.source))", Dialect::Mysql).is_some());
+        assert!(shadow_problem("insert into trim ((select 1) union all select id from sample.source)", Dialect::Mysql).is_some());
+        assert!(shadow_problem("insert trim ((select 1) union all select id from sample.source)", Dialect::Mysql).is_some());
+        assert!(shadow_problem("insert into app.trim (select id from source)", Dialect::Mysql).is_some());
+        assert!(shadow_problem("insert ignore trim (select id from sample.source)", Dialect::Mysql).is_some());
+        assert!(shadow_problem("replace low_priority trim (select id from sample.source)", Dialect::Mysql).is_some());
+        assert_eq!(shadow_problem("update events as e set c = trim(leading 'x' from trim(leading 'y' from e.name))", Dialect::Mysql), None);
+        assert_eq!(shadow_problem("update events as e set cleaned = trim(('x') from e.name), c = trim((select 'x') from e.name)", Dialect::Mysql), None);
         assert_eq!(shadow_problem("create view v as select u.email from users u left join posts p on p.user_id = u.id where u.name like p.title", Dialect::Mysql), None);
         assert!(shadow_problem("create index i on app.users (email)", Dialect::Mysql).is_some());
         assert!(shadow_problem("create trigger t before insert on app.users for each row set new.x = 1", Dialect::Mysql).is_some());
@@ -887,5 +1632,76 @@ mod tests {
         assert!(shadow_problem("revoke create on tablespace fast from app", Dialect::Postgres).is_some());
         assert!(shadow_problem("grant set on parameter work_mem to app", Dialect::Postgres).is_some());
         assert_eq!(shadow_problem("grant select on all tables in schema public to app", Dialect::Postgres), None);
+    }
+
+    #[test]
+    fn a_tsql_block_or_procedure_call_that_writes_changes_data() {
+        let d = Dialect::Sqlserver;
+        let data = |sql: &str| split_statements(sql, d).iter().any(|s| changes_data(s, d));
+        // A backfill run in batches, a conditional one, and a procedure, which may write anything.
+        assert!(data("while 1 = 1 begin update top (5000) users set status = 'active' where status is null; if @@rowcount = 0 break; end"));
+        assert!(data("if exists (select 1 from users where status is null) begin update users set status = 'active' where status is null end"));
+        assert!(data("exec dbo.backfill_status"));
+        assert!(data("execute @r = dbo.backfill_status"));
+        // The system procedures Reylo's own plans call change the schema alone.
+        assert!(!data("exec sp_rename N'users.name', N'display_name', N'COLUMN'"));
+        assert!(!data("exec sys.sp_addextendedproperty @name = N'MS_Description', @value = N'x', @level0type = N'SCHEMA', @level0name = N'dbo'"));
+        assert!(!data("if object_id(N't', N'U') is null create table t (id int)"));
+        assert!(!data("alter table users add status varchar(10) null"));
+        // A `GO` line ends at a carriage return too.
+        assert_eq!(batches("create table a (id int)\rGO\rcreate table b (id int)").len(), 2);
+    }
+
+    #[test]
+    fn check_precheck_is_read_only_and_any_other_do_block_changes_data() {
+        let p = Dialect::Postgres;
+        let check = "do $$\nbegin\n  if exists (select 1 from events where not (jsonb_matches_schema('{\"enum\":[\"create\",\"update\",\"delete\"]}', payload))) then\n    raise exception 'existing rows in events violate check constraint \"events_payload\"'\n      using errcode = 'check_violation', schema = 'public', table = 'events', constraint = 'events_payload';\n  end if;\nend $$";
+        let parsed = parse_check_precheck(check).expect("parses check precheck");
+        assert_eq!(parsed.schema.as_deref(), Some("public"));
+        assert_eq!(parsed.table, "events");
+        assert_eq!(parsed.constraint.as_deref(), Some("events_payload"));
+        assert_eq!(parsed.column, None);
+        assert_eq!(parsed.expr.as_deref(), Some("jsonb_matches_schema('{\"enum\":[\"create\",\"update\",\"delete\"]}', payload)"));
+        assert!(!changes_data(&split_statements(check, p)[0], p));
+
+        let custom_tag = "do $reylo$\nbegin\n  if exists (select 1 from only billing.\"Order Items\" where not (substring(code from 1 for 2) <> '$$')) then\n    raise exception 'existing rows violate check'\n      using errcode = 'check_violation', schema = 'billing', table = 'Order Items', constraint = 'code_ok';\n  end if;\nend $reylo$";
+        let parsed_custom = parse_check_precheck(custom_tag).expect("parses custom tag and ONLY");
+        assert!(parsed_custom.only);
+        assert!(!changes_data(&split_statements(custom_tag, p)[0], p));
+
+        // `timestamp with time zone` and unreserved Postgres keywords as column names (`lock`, `copy`, `update`).
+        let tz = "do $$\nbegin\n  if exists (select 1 from events where not (created_at >= '2020-01-01'::timestamp with time zone and copy >= 0)) then\n    raise exception 'existing rows in events violate check constraint \"events_recent\"'\n      using errcode = 'check_violation', schema = 'public', table = 'events', constraint = 'events_recent';\n  end if;\nend $$";
+        assert!(parse_check_precheck(tz).is_some(), "{tz}");
+        assert!(!changes_data(&split_statements(tz, p)[0], p));
+
+        let unreserved_col = "do $$\nbegin\n  if exists (select 1 from jobs where lock is null) then\n    raise exception 'existing rows in jobs have null values in column \"lock\"'\n      using errcode = 'not_null_violation', schema = 'public', table = 'jobs', column = 'lock';\n  end if;\nend $$";
+        assert_eq!(parse_check_precheck(unreserved_col).and_then(|c| c.column).as_deref(), Some("lock"));
+        assert!(!changes_data(&split_statements(unreserved_col, p)[0], p));
+
+        // `#variable_conflict use_column` directive for columns named `found`.
+        let found_col = "do $$\n#variable_conflict use_column\nbegin\n  if exists (select 1 from items where not (found)) then\n    raise exception 'existing rows in items violate check constraint \"items_found\"'\n      using errcode = 'check_violation', schema = 'public', table = 'items', constraint = 'items_found';\n  end if;\nend $$";
+        assert_eq!(parse_check_precheck(found_col).and_then(|c| c.expr).as_deref(), Some("found"));
+        assert!(!changes_data(&split_statements(found_col, p)[0], p));
+
+        let not_null = "do $$\nbegin\n  if exists (select 1 from users where phone is null) then\n    raise exception 'existing rows in users have null values in column \"phone\"'\n      using errcode = 'not_null_violation', schema = 'public', table = 'users', column = 'phone';\n  end if;\nend $$";
+        let parsed_nn = parse_check_precheck(not_null).expect("parses not null precheck");
+        assert!(!parsed_nn.only);
+        assert_eq!(parsed_nn.column.as_deref(), Some("phone"));
+        assert_eq!(parsed_nn.expr, None);
+        assert!(!changes_data(&split_statements(not_null, p)[0], p));
+
+        for writes in [
+            "do $$ begin update users set n = 1; end $$",
+            "do $$ begin if exists (select 1 from users where not (n > 0) for update) then raise exception 'x' using errcode = 'check_violation', table = 'users', constraint = 'c'; end if; end $$",
+            "do $$ begin if exists (select 1 from users where not (n > 0)) then delete from users; raise exception 'x' using errcode = 'check_violation', table = 'users', constraint = 'c'; end if; end $$",
+            "do $$ begin if exists (select 1 from users where not (n > 0)) then raise exception 'x' using errcode = 'check_violation', table = 'users', constraint = 'c'; end if; update users set n = 1; end $$",
+            "do $$ begin if exists (select 1 from users where not (exists (select 1 from other))) then raise exception 'x' using errcode = 'check_violation', table = 'users', constraint = 'c'; end if; end $$",
+            "do $$ begin if exists (select 1 from users where not (exists (table users for update))) then raise exception 'x' using errcode = 'check_violation', table = 'users', constraint = 'c'; end if; end $$",
+            "do $$ begin if exists (select 1 from users where not (setval('s', 1) > 0)) then raise exception 'x' using errcode = 'check_violation', table = 'users', constraint = 'c'; end if; end $$",
+            "do $$ begin if exists (select 1 from users where not (n > 0)) then raise exception 'x' using errcode = 'unique_violation', table = 'users', constraint = 'c'; end if; end $$",
+        ] {
+            assert_eq!(parse_check_precheck(writes), None, "{writes}");
+            assert!(changes_data(&split_statements(writes, p)[0], p), "{writes}");
+        }
     }
 }

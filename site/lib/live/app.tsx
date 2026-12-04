@@ -167,7 +167,7 @@ function ThemeButton({ theme }: { theme: Theme }) {
 
 /** The examples' groups in the menu, by each example's anchor on the main page, then the playground's own (lib/live/hard-examples.ts); an example in none is under More. */
 const GROUPS: [string, string[]][] = [
-  ['Reading', ['column-types', 'left-joins', 'computed-columns', 'unique-keys', 'aggregates', 'rollups', 'window-functions', 'subqueries', 'lateral-joins', 'unions']],
+  ['Reading', ['column-types', 'left-joins', 'computed-columns', 'unique-keys', 'aggregates', 'rollups', 'window-functions', 'subqueries', 'unions']],
   ['Parameters', ['naming', 'casts', 'nullable-parameters', 'dynamic-sorting', 'dynamic-filtering', 'filtering-by-a-list']],
   ['JSON', ['json', 'nested-fetching', 'typed-json']],
   ['Writing', ['returning-inserts', 'upserts', 'old-and-new-values', 'bulk-inserts', 'nested-inserts']],
@@ -613,7 +613,7 @@ export function PlayApp({ data, connect, theme, labels, home, github, api, about
     <div id="nd-page" className="play">
       {schemaEditable && <script dangerouslySetInnerHTML={{ __html: schemaLinkScript }} />}
       <header className="play-bar">
-        <a href={home} className="play-brand" aria-label="Reylo docs">
+        <a href={home} className="play-brand" aria-label="Reylo">
           <Wordmark className="play-wordmark" />
         </a>
         <StatusLine status={status} labels={labels} />

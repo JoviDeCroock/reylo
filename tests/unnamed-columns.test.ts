@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { sqlModule } from "../src/loader.ts";
 import { defineQuery } from "../src/index.ts";
-import { DRIVERS, INDEX, closeSessions, driver, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, transform } from "./helpers.ts";
+import { DRIVERS, INDEX, MODULE, closeSessions, driver, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, transform } from "./helpers.ts";
 
 // A statement whose one column is an expression with no alias gives that column's values, since the
 // only name it has is one the database makes up. Among several columns such a name is an error where
@@ -31,7 +31,7 @@ async function built(root: string, name: string, sql: string) {
   writeFileSync(file, sql);
   const { code } = await sqlModule(file, sql);
   const out = join(root, `${name}.mjs`);
-  writeFileSync(out, code.replace(`from "reylo"`, `from ${JSON.stringify(INDEX)}`));
+  writeFileSync(out, code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
   return (await import(pathToFileURL(out).href)).default;
 }
 
@@ -143,21 +143,6 @@ test("a query's type carries its cardinality in its Standard Query, which an out
   const query = defineQuery<Record<never, never>, number[], "one", "sqlite">({ dialect: "sqlite", sql: "select 1", params: [], cardinality: "one" });
   const cardinality: "one" = query["~standard"].query.cardinality;
   assert.equal(cardinality, "one");
-});
-
-test("the output's JSON Schema is the value's", async () => {
-  const { root } = sqlite();
-  const count = await built(root, "count", "select count(*) from users");
-  assert.equal(count.outputSchema.type, "integer");
-  const names = await built(root, "names", "select lower(name) from users");
-  assert.equal(names.outputSchema.type, "array");
-  assert.equal(names.outputSchema.items.type, "string");
-  // One null stands for NULL and for no row.
-  const email = await built(root, "email", "select lower(email) from users where id = 1");
-  assert.deepEqual(email.outputSchema.type, ["string", "null"]);
-  const bare = await built(root, "bare", "select name from users where id = 1");
-  assert.deepEqual(bare.outputSchema.anyOf[1], { type: "null" });
-  await closeSessions();
 });
 
 test("Postgres: the values on each driver, and the names only identifiers pass", { skip: pgLive }, async () => {

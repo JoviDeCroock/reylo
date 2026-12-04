@@ -44,3 +44,6 @@ __pycache__/
 
 # The comparison lab's servers, builds and scratch files
 lab/compare/.out/
+
+# The oracle's shrunk failures (reylo-oracle --generate), each a case to copy into oracle/cases/ with its fix
+oracle/generated/
