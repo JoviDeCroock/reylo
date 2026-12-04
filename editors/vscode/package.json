@@ -36,7 +36,9 @@
             "",
             "postgres",
             "mysql",
-            "sqlite"
+            "sqlite",
+            "clickhouse",
+            "sqlserver"
           ],
           "default": "",
           "markdownDescription": "The dialect of SQL files in a project that names no database."

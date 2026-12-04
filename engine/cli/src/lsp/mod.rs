@@ -22,7 +22,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime};
 use syntax::Dialect;
 
-pub const USAGE: &str = "Usage: reylo lsp [--dialect postgres | mysql | sqlite | sqlserver] [--allow-url-command]
+pub const USAGE: &str = "Usage: reylo lsp [--dialect postgres | mysql | sqlite | clickhouse | sqlserver] [--allow-url-command]
 
 Serves the language server for .sql files over standard input and output: syntax errors, the
 database's own diagnostics, hover with inferred types, completion from the schema and
@@ -77,7 +77,8 @@ pub fn run(args: &[String]) -> i32 {
         forced = match value.and_then(dialect_named) {
             Some(dialect) => Some(dialect),
             None => {
-                eprintln!("reylo lsp: --dialect takes postgres, mysql, sqlite or sqlserver\n\n{USAGE}");
+                let names: Vec<&str> = DIALECTS.iter().map(|(n, _)| *n).collect();
+                eprintln!("reylo lsp: --dialect takes {}\n\n{USAGE}", names.join(", "));
                 return 2;
             }
         };
@@ -105,15 +106,11 @@ pub fn run(args: &[String]) -> i32 {
     Server { locate, analyze, read, docs: HashMap::new(), places: HashMap::new(), pending: HashMap::new(), retrying: HashSet::new(), initialized: false, shutting_down: false }.serve(inbox)
 }
 
+/// Each dialect by the name a project's URL and `--dialect` give it. `USAGE` and the VS Code extension's `reylo.dialect` setting list these names, which a test holds them to.
+const DIALECTS: [(&str, Dialect); 5] = [("postgres", Dialect::Postgres), ("mysql", Dialect::Mysql), ("sqlite", Dialect::Sqlite), ("clickhouse", Dialect::ClickHouse), ("sqlserver", Dialect::SqlServer)];
+
 fn dialect_named(name: &str) -> Option<Dialect> {
-    Some(match name {
-        "postgres" => Dialect::Postgres,
-        "mysql" => Dialect::Mysql,
-        "sqlite" => Dialect::Sqlite,
-        "clickhouse" => Dialect::ClickHouse,
-        "sqlserver" => Dialect::SqlServer,
-        _ => return None,
-    })
+    DIALECTS.iter().find(|(n, _)| *n == name).map(|(_, d)| *d)
 }
 
 /// One message of the protocol: `Content-Length` and any other headers, a blank line, then JSON. Text that isn't JSON comes back as `Err`; a stream that can't be framed ends the server.
@@ -1584,6 +1581,16 @@ fn describe(place: &Place, analysis: Option<&Analysis>, stmt: &[Tok<'_>], names:
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_dialect_is_listed_where_users_pick_one() {
+        let names: Vec<&str> = super::DIALECTS.iter().map(|(n, _)| *n).collect();
+        let usage = super::USAGE.lines().next().unwrap();
+        assert_eq!(usage, format!("Usage: reylo lsp [--dialect {}] [--allow-url-command]", names.join(" | ")));
+        let manifest: serde_json::Value = serde_json::from_str(include_str!("../../../../editors/vscode/package.json")).unwrap();
+        let listed: Vec<&str> = manifest["contributes"]["configuration"]["properties"]["reylo.dialect"]["enum"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        assert_eq!(listed, [&[""][..], &names].concat(), "editors/vscode/package.json's reylo.dialect");
+    }
+
     use super::*;
 
     #[test]
