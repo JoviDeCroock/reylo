@@ -12,7 +12,11 @@ impl zed::Extension for Reylo {
     fn language_server_command(&mut self, _: &LanguageServerId, worktree: &zed::Worktree) -> Result<zed::Command> {
         let binary = LspSettings::for_worktree("reylo", worktree).ok().and_then(|s| s.binary);
         // The project's own reylo first, so the server runs the version the project types with, then one on PATH.
-        let local = "node_modules/.bin/reylo";
+        // On Windows npm writes a batch shim beside an extensionless shell script, which Windows can't start.
+        let local = match zed::current_platform().0 {
+            zed::Os::Windows => "node_modules/.bin/reylo.cmd",
+            _ => "node_modules/.bin/reylo",
+        };
         let installed = worktree.read_text_file(local).is_ok().then(|| format!("{}/{local}", worktree.root_path()));
         let command = binary.as_ref().and_then(|b| b.path.clone()).or(installed).or_else(|| worktree.which("reylo"));
         let command = command.ok_or("reylo isn't installed in this project or on PATH; set lsp.reylo.binary.path to it")?;
