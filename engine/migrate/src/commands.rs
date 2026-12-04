@@ -6601,6 +6601,24 @@ fn losses(before: &crate::diff::Schema, after: &crate::diff::Schema, alterer: &d
         };
         one.is_some_and(|one| one == id)
     };
+    // A table copied whole that ends under its name again keeps its rows, as SQLite changes one (a
+    // deploy runs SQLite's migrations with foreign keys off, so its drop deletes no row elsewhere):
+    // whole, each column it keeps copied as it is.
+    let kept_columns = |key: &str| -> Vec<String> {
+        let named: Named = match key.rsplit_once('.') {
+            Some((schema, name)) => (Some(schema.to_string()), name.to_string()),
+            None => (None, key.to_string()),
+        };
+        let Some(table) = tables.iter().map(|(id, _)| *id).find(|id| means(&named, id)) else { return vec!["*".to_string()] };
+        // A generated column's values are its expression's, which the table computes again.
+        let generated = |o: &crate::diff::Object| o.extra.iter().any(|l| l == crate::diff::GENERATED) || (d == Dialect::Sqlite && o.def.split(' ').collect::<Vec<_>>().windows(2).any(|w| w[0] == "as" && w[1].starts_with('(')));
+        before.objects.iter().filter(|(id, o)| o.owner.as_ref() == Some(table) && after.objects.get(*id).is_some_and(|a| !(generated(o) && generated(a)))).filter_map(|(id, _)| id.strip_prefix(&format!("column {}.", table.strip_prefix("table ").unwrap_or(table)))).map(|c| folded(&unquoted(c, d), d)).collect()
+    };
+    // A copy into a table whose constraint ignores or replaces a row that conflicts may leave rows
+    // out, even one it had, as a column's new type or collation can make two values one.
+    let drops_conflicts = |key: &str| after.objects.get(&format!("table {key}")).is_some_and(|t| t.def.contains("on conflict ignore") || t.def.contains("on conflict replace"));
+    let kept: Vec<String> = rows_kept(sql, d, &kept_columns).into_iter().filter(|t| !drops_conflicts(t)).collect();
+    let drop_tables: Vec<Named> = drop_tables.into_iter().filter(|(schema, name)| !kept.contains(&schema.iter().chain(std::iter::once(name)).map(|p| folded(p, d)).collect::<Vec<_>>().join("."))).collect();
     for (id, o) in &before.objects {
         if !after.objects.contains_key(id) || lost.contains(id) {
             continue;
@@ -6846,6 +6864,158 @@ fn name_parts(name: &str, d: Dialect) -> Vec<String> {
     }
     parts.push(unquoted(&name[at..], d));
     parts
+}
+
+/// The tables a migration drops that end it holding their own rows, by their names as the database
+/// keeps them: copied whole into another table, which renames and whole copies bring back under the
+/// name, as SQLite changes a table. A whole copy names its columns, the same on both sides, and reads
+/// every row (`insert into x (a, b) select a, b from t`, or `create table x as select a, b from t`,
+/// with nothing after the table), and a table keeps its rows where the copies carried each column
+/// `columns` says it keeps. A copy with a filter, a join, a limit or `distinct`, one that leaves a
+/// column out, a table made again empty, or a statement whose words don't say what it writes keeps nothing.
+#[cfg(feature = "cli")]
+fn rows_kept(sql: &str, d: Dialect, columns: &dyn Fn(&str) -> Vec<String>) -> Vec<String> {
+    use crate::sql::TokenKind;
+    // Whose rows each table holds so far, by name, and which of their columns (None for all): its own
+    // until a statement says otherwise, none for one made or dropped.
+    type Rows = Option<(String, Option<Vec<String>>)>;
+    let mut holds: BTreeMap<String, Rows> = BTreeMap::new();
+    let of = |holds: &BTreeMap<String, Rows>, name: &str| holds.get(name).cloned().unwrap_or_else(|| Some((name.to_string(), None)));
+    let mut dropped: Vec<String> = Vec::new();
+    for s in split_statements(sql, d) {
+        let t = &s.tokens;
+        let up: Vec<String> = t.iter().map(|x| x.upper()).collect();
+        let symbol = |k: usize, c: &str| t.get(k).is_some_and(|x| x.kind == TokenKind::Symbol && x.text == c);
+        let ident = |k: usize| t.get(k).is_some_and(|x| matches!(x.kind, TokenKind::Word | TokenKind::Quoted));
+        // A dotted name from token `k`, each part as the database keeps it, and the token after:
+        // a name written with its schema and one without are told apart, and keep nothing.
+        let name_at = |k: usize| -> Option<(String, usize)> {
+            if !ident(k) {
+                return None;
+            }
+            let mut parts = vec![folded(&unquoted(&t[k].text, d), d)];
+            let mut end = k;
+            while symbol(end + 1, ".") && ident(end + 2) {
+                end += 2;
+                parts.push(folded(&unquoted(&t[end].text, d), d));
+            }
+            // SQLite's `main` is the schema a bare name means.
+            if d == Dialect::Sqlite && parts.len() == 2 && parts[0] == "main" {
+                parts.remove(0);
+            }
+            Some((parts.join("."), end + 1))
+        };
+        // Bare names from `k`, separated by commas, up to the token `until`: the names and the token after.
+        let names_at = |mut k: usize, until: &dyn Fn(usize) -> bool| -> Option<(Vec<String>, usize)> {
+            let mut out = Vec::new();
+            loop {
+                if !ident(k) || symbol(k + 1, ".") {
+                    return None;
+                }
+                out.push(folded(&unquoted(&t[k].text, d), d));
+                k += 1;
+                if until(k) {
+                    return Some((out, k));
+                }
+                if !symbol(k, ",") {
+                    return None;
+                }
+                k += 1;
+            }
+        };
+        // What a query from `k` reads: every row of a table, `select a, b from t` and nothing after,
+        // with its columns.
+        let whole = |k: usize| -> Option<(String, Vec<String>)> {
+            if up.get(k).map(String::as_str) != Some("SELECT") {
+                return None;
+            }
+            let (list, from) = names_at(k + 1, &|j| up.get(j).map(String::as_str) == Some("FROM"))?;
+            let (table, next) = name_at(from + 1)?;
+            (next >= t.len() || (symbol(next, ";") && next + 1 == t.len())).then_some((table, list))
+        };
+        // Rows copied from `from`'s, with the columns `list` names of them.
+        let copied = |holds: &BTreeMap<String, Rows>, from: &str, list: Vec<String>| -> Rows {
+            let (origin, had) = of(holds, from)?;
+            Some((origin, Some(list.into_iter().filter(|c| had.as_ref().is_none_or(|h| h.contains(c))).collect())))
+        };
+        match (up.first().map(String::as_str), up.get(1).map(String::as_str)) {
+            (Some("INSERT"), Some("INTO")) => {
+                let Some((into, k)) = name_at(2) else { return Vec::new() };
+                // Into an empty table, a whole copy of the columns it names holds the rows it reads;
+                // anything else mixes them, or leaves them out.
+                let rows = match (symbol(k, "(").then(|| names_at(k + 1, &|j| symbol(j, ")"))).flatten(), of(&holds, &into)) {
+                    (Some((named, close)), None) => whole(close + 1).filter(|(_, list)| *list == named).and_then(|(from, list)| copied(&holds, &from, list)),
+                    _ => None,
+                };
+                holds.insert(into, rows);
+            }
+            (Some("CREATE"), _) if up.iter().take(6).any(|w| w == "TABLE") => {
+                let at = up.iter().position(|w| w == "TABLE").unwrap_or(0) + 1;
+                // One made only where none is, and so perhaps not made, holds what it held.
+                let guarded = up.get(at).map(String::as_str) == Some("IF");
+                let k = (at..t.len()).find(|&j| !matches!(up[j].as_str(), "IF" | "NOT" | "EXISTS")).unwrap_or(at);
+                let Some((made, next)) = name_at(k) else { return Vec::new() };
+                let rows = (!guarded && up.get(next).map(String::as_str) == Some("AS")).then(|| whole(next + 1)).flatten().and_then(|(from, list)| copied(&holds, &from, list));
+                holds.insert(made, rows);
+            }
+            (Some("DROP"), Some("TABLE")) => {
+                let mut k = (2..t.len()).find(|&j| !matches!(up[j].as_str(), "IF" | "EXISTS")).unwrap_or(2);
+                while let Some((table, next)) = name_at(k) {
+                    if !dropped.contains(&table) {
+                        dropped.push(table.clone());
+                    }
+                    holds.insert(table, None);
+                    if !symbol(next, ",") {
+                        break;
+                    }
+                    k = next + 1;
+                }
+            }
+            (Some("ALTER"), Some("TABLE")) => {
+                let k = (2..t.len()).find(|&j| !matches!(up[j].as_str(), "IF" | "EXISTS" | "ONLY")).unwrap_or(2);
+                let Some((table, k)) = name_at(k) else { continue };
+                match (up.get(k).map(String::as_str), up.get(k + 1).map(String::as_str)) {
+                    (Some("RENAME"), Some("TO")) => {
+                        let Some((to, _)) = name_at(k + 2) else { return Vec::new() };
+                        // A table renamed stays in its schema.
+                        let to = match table.rsplit_once('.') {
+                            Some((schema, _)) if !to.contains('.') => format!("{schema}.{to}"),
+                            _ => to,
+                        };
+                        let rows = of(&holds, &table);
+                        holds.insert(table, None);
+                        holds.insert(to, rows);
+                    }
+                    // Any other change to a table whose rows a copy holds may change their values.
+                    _ => {
+                        if holds.get(&table).is_some_and(|r| r.as_ref().is_some_and(|(origin, _)| *origin != table)) {
+                            holds.insert(table, None);
+                        }
+                    }
+                }
+            }
+            _ if crate::sql::changes_data(&s, d) => match written(&s, d) {
+                Some(w) => {
+                    for (table, _) in w.tables {
+                        let mut parts: Vec<String> = name_parts(&table, d).iter().map(|p| folded(p, d)).collect();
+                        if d == Dialect::Sqlite && parts.len() == 2 && parts[0] == "main" {
+                            parts.remove(0);
+                        }
+                        holds.insert(parts.join("."), None);
+                    }
+                }
+                None => return Vec::new(),
+            },
+            _ => {}
+        }
+    }
+    dropped
+        .into_iter()
+        .filter(|t| match of(&holds, t) {
+            Some((origin, had)) => origin == *t && had.is_none_or(|had| columns(t).iter().all(|c| had.contains(c))),
+            None => false,
+        })
+        .collect()
 }
 
 /// The tables and columns a migration's statements rename, by their old names as the database keeps
@@ -14104,6 +14274,41 @@ mod tests {
         assert_eq!(renames_of("rename table a to b, `C` to d;", m), (names(&["a", "C"]), vec![]));
         assert_eq!(renames_of("alter table users change column bio about text, change n n bigint;", m), (vec![], pairs(&[("users", "bio")])));
         assert_eq!(renames_of("alter table users drop column bio;", p), (vec![], vec![]));
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn a_table_copied_whole_under_its_name_keeps_its_rows() {
+        use super::rows_kept;
+        let (s, p) = (Dialect::Sqlite, Dialect::Postgres);
+        let columns = |_: &str| vec!["id".to_string(), "code".to_string()];
+        let kept = |sql: &str, d: Dialect| rows_kept(sql, d, &columns);
+        let t = || vec!["t".to_string()];
+        // Copied, then renamed back, as SQLite changes a table.
+        assert_eq!(kept("create table \"new_t\" (id integer primary key, code integer);\ninsert into \"new_t\" (rowid, \"id\", code) select rowid, \"id\", code from \"t\";\ndrop table \"t\";\nalter table \"new_t\" rename to \"t\";", s), t());
+        // Set aside, then copied back into the table made again.
+        assert_eq!(kept("create table \"reylo_aside_t\" as select id, code from \"t\";\ndrop table \"t\";\ncreate table \"t\" (id integer primary key, code integer);\ninsert into \"t\" (id, code) select id, code from \"reylo_aside_t\";\ndrop table \"reylo_aside_t\";", s), t());
+        // Made again empty, filtered, limited, joined, distinct, from another table, mixed with rows
+        // it had, a column left out, a column swapped, or a value changed after the copy.
+        for sql in [
+            "create table new_t (id integer);\ndrop table t;\nalter table new_t rename to t;",
+            "create table new_t (id integer);\ninsert into new_t (id, code) select id, code from t where id > 1;\ndrop table t;\nalter table new_t rename to t;",
+            "create table new_t (id integer);\ninsert into new_t (id, code) select id, code from t limit 0;\ndrop table t;\nalter table new_t rename to t;",
+            "create table new_t (id integer);\ninsert into new_t (id, code) select id, code from t join u on u.id = t.id;\ndrop table t;\nalter table new_t rename to t;",
+            "create table new_t (id integer);\ninsert into new_t (id, code) select distinct id, code from t;\ndrop table t;\nalter table new_t rename to t;",
+            "create table new_t (id integer);\ninsert into new_t (id, code) select id, code from other;\ndrop table t;\nalter table new_t rename to t;",
+            "insert into new_t (id, code) select id, code from t;\ndrop table t;\nalter table new_t rename to t;",
+            "create table new_t (id integer);\ninsert into new_t (id) select id from t;\ndrop table t;\nalter table new_t rename to t;",
+            "create table new_t (id integer);\ninsert into new_t (id, code) select code, id from t;\ndrop table t;\nalter table new_t rename to t;",
+            "create table new_t (id integer);\ninsert into new_t select * from t;\ndrop table t;\nalter table new_t rename to t;",
+            "create table new_t (id integer);\ninsert into new_t (id, code) select id, code from t;\nupdate new_t set code = null;\ndrop table t;\nalter table new_t rename to t;",
+            "create table new_t (id integer);\ninsert into new_t (id, code) select id, code from t;\nalter table new_t drop column code;\nalter table new_t add column code int;\ndrop table t;\nalter table new_t rename to t;",
+            "create table if not exists new_t as select id, code from t;\ndrop table t;\nalter table new_t rename to t;",
+        ] {
+            assert!(kept(sql, s).is_empty(), "{sql}");
+        }
+        // A copy from another schema's table of that name is not its own.
+        assert!(kept("create table new_t (id int);\ninsert into new_t (id, code) select id, code from archive.t;\ndrop table public.t;\nalter table new_t rename to t;", p).is_empty());
     }
 
     #[cfg(feature = "cli")]

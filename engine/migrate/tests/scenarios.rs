@@ -5427,13 +5427,12 @@ async fn a_dry_run_says_what_it_cant_try_on_this_databases_rows() {
         p.output();
         assert_eq!(p.dry_run().await, 0, "{d:?}: {}", p.peek());
         let out = p.output();
-        // SQLite changes a type by copying the table, which the dry run says it drops.
-        if d != Dialect::Sqlite {
-            assert_has!(&out, &format!(r"_narrow\.sql\n(      ! [^\n]*\n)*      ! It converts t\.code from {code}, which can't be tried here: 1 row holds a value in it on this database, and a value the new type can't hold fails the deploy\n"));
-            for column in ["t.wide", "t.n ", "t.blank"] {
-                assert!(!out.contains(&format!("converts {column}")), "{d:?}: {column} keeps every value, or holds none: {out}");
-            }
+        assert_has!(&out, &format!(r"_narrow\.sql\n(      ! [^\n]*\n)*      ! It converts t\.code from {code}, which can't be tried here: 1 row holds a value in it on this database, and a value the new type can't hold fails the deploy\n"));
+        for column in ["t.wide", "t.n ", "t.blank"] {
+            assert!(!out.contains(&format!("converts {column}")), "{d:?}: {column} keeps every value, or holds none: {out}");
         }
+        // SQLite changes a type by copying the table whole, which keeps its rows.
+        assert!(!out.contains("drops the table t"), "{d:?}: {out}");
         assert_has!(&out, r"_bump\.sql\n(      ! [^\n]*\n)*      ! It writes to t, which can't be tried on the 1 row it holds on this database(\n|$)");
         assert!(!out.contains("writes to logs"), "{d:?}: logs is empty: {out}");
     }
@@ -5479,6 +5478,34 @@ async fn a_dry_run_says_a_sqlite_write_through_a_trigger_cant_be_followed() {
     p.output();
     assert_eq!(p.dry_run().await, 0, "{}", p.peek());
     assert_has!(p.output(), r"_enqueue\.sql\n(      ! [^\n]*\n)*      ! It changes data it can't follow table by table, which can't be tried on this database's rows(\n|$)");
+}
+
+/// A table copied whole into another that takes its name keeps its rows, as SQLite changes one, and
+/// the dry run says nothing of dropping it, a generated column computed again; a copy that leaves
+/// rows or a column out, or deletes them after, is said to drop them.
+#[tokio::test(flavor = "current_thread")]
+async fn a_dry_run_keeps_the_rows_of_a_table_copied_whole() {
+    let Some(mut p) = P::new(Dialect::Sqlite).await else { return };
+    p.file("20261027100000_t.sql", "create table users (id integer primary key, name text);\ncreate table posts (id integer primary key, author integer references users (id) on delete cascade);\ncreate table tags (id integer primary key, name text, size int as (length(name)));");
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    p.exec("insert into users values (1, 'a'); insert into users values (2, 'b'); insert into posts values (1, 1); insert into tags values (1, 'x'); insert into tags values (2, 'y')").await;
+    p.schema("create table users (id integer primary key, name text);\ncreate table posts (id integer primary key, author integer references users (id) on delete cascade);\ncreate table tags (id integer primary key, name text not null, size int as (length(name)));\n");
+    let rebuild = |copy: &str| format!("create table new_tags (id integer primary key, name text not null, size int as (length(name)));\n{copy};\ndrop table tags;\nalter table new_tags rename to tags;");
+    p.file("20991231000000_tags.sql", &rebuild("insert into new_tags (id, name) select id, name from tags"));
+    // A table others reference with an action, copied whole: a deploy runs with foreign keys off,
+    // so its drop deletes none of theirs.
+    p.file("20991231000001_users.sql", "create table new_users (id integer primary key, name text);\ninsert into new_users (id, name) select id, name from users;\ndrop table users;\nalter table new_users rename to users;");
+    p.output();
+    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    let out = p.output();
+    assert!(!out.contains("drops the table"), "copied whole: {out}");
+    // A copy that leaves rows out, or a column, drops them.
+    for copy in ["insert into new_tags (id, name) select id, name from tags where id > 1", "insert into new_tags (id) select id from tags", "insert into new_tags (id, name) select id, name from tags;\ndelete from main.new_tags"] {
+        p.file("20991231000000_tags.sql", &rebuild(copy));
+        p.output();
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        assert_has!(p.output(), r"_tags\.sql\n(      ! [^\n]*\n)*      ! It drops the table tags and its 2 rows on this database\n");
+    }
 }
 
 /// A dry run checks each constraint a pending migration adds against the rows this database holds,
