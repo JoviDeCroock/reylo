@@ -1,15 +1,15 @@
 ---
 title: Editors
-description: Syntax errors, inferred types on hover, completion from your schema and go-to-definition in .sql files, through the reylo language server.
+description: Live syntax and database errors, inferred types on hover, schema completion, and go-to-definition in SQL files through Reylo's language server.
 ---
 
-Your editor reads `.sql` files through `reylo lsp`, Reylo's language server.
+<p className="dk-subheader">Live types, diagnostics, and completion in SQL files</p>
 
-It shows syntax errors and your database's own errors as you type. Hover over a column to see its inferred type. Completion lists your tables and columns, and go-to-definition jumps to their `create table`.
+Edit `.sql` files with live database errors, inferred types, and schema completion through `reylo lsp`.
 
 ## Setup
 
-Install the extension for your editor, or point it at `reylo lsp`:
+Install the extension for your editor, or point any LSP client at `reylo lsp`:
 
 ```bash tab="VS Code"
 code --install-extension reylosql.reylo
@@ -40,11 +40,22 @@ name = "sql"
 language-servers = ["reylo"]
 ```
 
-The extensions run your project's own `reylo` from `node_modules`, else the one on your `PATH`. Each file reads the database its project names, as the type check does.
+The VS Code and Zed extensions run your workspace's `node_modules/.bin/reylo` first, falling back to `reylo` on your `PATH`. In VS Code, set `reylo.path` to use another binary, or run **Reylo: Restart the language server**. Each file resolves its project and database from its own directory, just like `reylo analyze`.
 
-## Files with no database
+## Features
 
-A project with no database still gets syntax errors and completion from its own SQL. Name its dialect:
+What `reylo lsp` provides as you edit a `.sql` file:
+
+- **Live diagnostics.** Syntax errors update on every edit from the dialect's grammar. Database errors, such as `column u.emial does not exist` with SQLSTATE `42703`, appear from your database after a 250 ms pause. Hover any squiggle to read the full error.
+- **Inferred types on hover.** Hover a column to see its inferred type (`posts.published_at timestamptz?`) and result type. Hover a table to list its declared columns (`posts ( id int4, … )`). Hover `select` to see the query's cardinality (`-- SELECT (many)`) alongside its parameters and columns.
+- **Schema completion.** Completion suggests tables and columns along with their types.
+- **Go to definition.** Jump from a table or column to its `create table` in `reylo/`. Jump from an alias to its definition, or from a parameter to its first use.
+
+Analysis runs off the editor's message loop, so a locked table or unreachable server doesn't block edits.
+
+## Files without a database
+
+Projects without a configured database still get syntax errors and completion from their own SQL. Set a default dialect:
 
 ```json title="settings.json" tab="VS Code"
 {
@@ -56,9 +67,9 @@ A project with no database still gets syntax errors and completion from its own 
 reylo lsp --dialect postgres
 ```
 
-## A URL that runs a command
+## URLs that run commands
 
-Opening a file runs nothing your project wrote. A `direct_url` with a `$(command)` runs only once you allow it in your editor:
+Opening a `.sql` file never runs shell commands from `.reylo.yaml`. A `direct_url` containing `$(command)` runs only once you opt in:
 
 ```json title="settings.json" tab="VS Code"
 {
