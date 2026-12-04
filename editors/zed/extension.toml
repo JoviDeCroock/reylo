@@ -1,4 +1,4 @@
-id = "reylo"
+id = "reylo-lsp"
 name = "Reylo"
 description = "SQL errors, inferred types, completion and go-to-definition from your database"
 version = "0.0.1"
