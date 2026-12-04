@@ -2,7 +2,7 @@
 title: "Usage"
 ---
 
-{/* Usage is basic usage only: the first example, then one h2 per member of an imported query (.sql, .run(), .runSync(), .try(), .with()). Anything else, such as tracing, goes in a section of its own or in the FAQ, never under Usage. */}
+{/* Usage is basic usage only: the first example, then one h2 per member of an imported query (.sql, .run(), .runSync(), .try(), .with(), .bind()). Anything else, such as tracing, goes in a section of its own or in the FAQ, never under Usage. */}
 
 ## Usage
 
@@ -1176,3 +1176,15 @@ import getUser from "./get_user.sql";
 const get = getUser.with(db);
 const user = await get({ id: 1 });
 ```
+
+### `.bind()`
+
+To bind parameters without running the query, call `.bind()`:
+
+```ts twoslash
+import getUser from "./get_user.sql";
+
+const bound = getUser.bind({ id: 1 });
+```
+
+Parameters are type-checked in `.bind()`. Pass bound queries to [`batch()`](/docs/d1#batches) to run them atomically on Cloudflare D1.

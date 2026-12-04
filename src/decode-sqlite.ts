@@ -39,7 +39,7 @@
 //   libSQL's BigInt or digits, is its BigInt.
 import { lastOfEach, namesInResult, rowOf } from "./row.ts";
 import { bigInteger, DecodeError, toBytes, exactInteger, ParameterError, refuseTruth, truth, type Columns, type Kind } from "./values.ts";
-import { driversOf, EFFECT_SQL, executeSync, isDurableObjectSql, kindOf, knexDriver, type AnyClient as Client, type Bound, type DriverClient, type EffectSql, type QueryModule, type Runtime } from "./execute.ts";
+import { driversOf, EFFECT_SQL, executeSync, isDurableObjectSql, kindOf, knexDriver, type AnyClient as Client, type Batcher, type Bound, type DriverClient, type EffectSql, type QueryModule, type Runtime } from "./execute.ts";
 import { readSqliteError } from "./query-error.ts";
 
 type AnyClient = Record<string, any>;
@@ -410,6 +410,15 @@ async function runSqlite(c: Client, query: QueryModule<"sqlite">, bound: Bound):
   return undefined;
 }
 
+/** How `c` runs SQLite statements as one batch, by the first of the module's drivers that runs one there, or undefined where none does. */
+function batchSqlite(c: Client, query: QueryModule<"sqlite">): Batcher<Prepared> | undefined {
+  for (const driver of driversOf(query)) {
+    const batcher = driver.batch?.(c);
+    if (batcher !== undefined) return batcher;
+  }
+  return undefined;
+}
+
 /** A SQLite statement bound for its drivers (src/execute.ts, `DriverClient`). */
 type Prepared = { readonly query: QueryModule<"sqlite">; readonly bound: Bound };
 
@@ -493,19 +502,47 @@ export const sqlite3Driver: SqliteDriver = {
   },
 };
 
+// A database with prepare() that answers through a promise: a database that answers at once is its
+// own driver's, which this module may not have, never D1's.
+const isD1Like = (c: Client) => typeof c.prepare === "function" && typeof c.unsafe !== "function" && typeof c.execute !== "function" && !(typeof c.all === "function" && typeof c.exec === "function") && typeof c.getDatabaseInstance !== "function" && !isTurso(c) && !isSyncSqlite(c) && !isDurableObjectSql(c);
+
+/** D1's statement with the values bound, which refuses a BigInt and sends an infinity as null. */
+function d1Statement(statement: { bind(...values: unknown[]): Client }, { query, bound: { values, names } }: Prepared): Client {
+  refuseInfinities(names, values);
+  const type = typeAt(query, names);
+  return statement.bind(...values.map((v, i) => numberOrDigits(v, type(i), "d1")));
+}
+
+/** The rows of D1's result, `{ results }`. */
+const d1Rows = (query: QueryModule<"sqlite">, result: { results: unknown[] }) => normalize(result.results, query.columns, { d1: true });
+
 /** Cloudflare D1's database and sessions: prepare(sql).bind(...values).all(), and refuses a BigInt, which `.run()` returns for a BIGINT column. A database with prepare() that answers through a promise is read the same way. */
 export const d1Driver: SqliteDriver = {
   label: "prepare(sql) as on Cloudflare D1",
-  run(c, { query, bound: { text, values, names } }) {
-    // A database that answers at once is its own driver's, which this module may not have: never D1's.
-    if (typeof c.prepare !== "function" || typeof c.unsafe === "function" || typeof c.execute === "function" || (typeof c.all === "function" && typeof c.exec === "function") || typeof c.getDatabaseInstance === "function" || isTurso(c) || isSyncSqlite(c) || isDurableObjectSql(c)) return undefined;
-    const prepared = c.prepare(text);
-    // A statement with bind() is D1's, or a wrapper's around it that may skip first().
-    if (typeof prepared.bind === "function") refuseInfinities(names, values);
-    if (typeof prepared.first !== "function") return prepared.all(...values).then((rows: unknown[]) => normalize(rows, query.columns));
-    const type = typeAt(query, names);
-    return prepared.bind(...values.map((v, i) => numberOrDigits(v, type(i), "d1"))).all().then((r: { results: unknown[] }) => normalize(r.results, query.columns, { d1: true }));
+  run(c, prepared) {
+    if (!isD1Like(c)) return undefined;
+    const { query, bound } = prepared;
+    const statement = c.prepare(bound.text);
+    // A statement with first() is D1's; a wrapper's around it may have bind() and skip first().
+    if (typeof statement.first === "function") return d1Statement(statement, prepared).all().then((r: { results: unknown[] }) => d1Rows(query, r));
+    if (typeof statement.bind === "function") refuseInfinities(bound.names, bound.values);
+    return statement.all(...bound.values).then((rows: unknown[]) => normalize(rows, query.columns));
   },
+  // batch() runs D1's statements as one, all of them or none: it is D1's only atomic write, since
+  // D1 refuses BEGIN. Its results are in the statements' order.
+  batch: (c) =>
+    isD1Like(c) && typeof c.batch === "function"
+      ? {
+          statement(p) {
+            const statement = c.prepare(p.bound.text);
+            // A wrapper around D1 whose statement has no first() reads its rows otherwise (`run`), and its batch's results with them.
+            if (typeof statement.first !== "function") throw new TypeError("batch() takes Cloudflare D1's database and sessions, whose statements have first(): this client's statements have none.");
+            return d1Statement(statement, p);
+          },
+          run: (statements) => c.batch(statements),
+          rows: (p, result) => d1Rows(p.query, result as { results: unknown[] }),
+        }
+      : undefined,
 };
 
 /** A SQLite-backed Durable Object's SQL storage, whose exec() answers at once and refuses a BigInt ("Cannot convert a BigInt value to a number"). */
@@ -668,6 +705,7 @@ function bindSqlite(_query: QueryModule<"sqlite">, bound: Bound, _run: boolean):
 export const sqlite: Runtime<"sqlite"> = {
   dialect: "sqlite",
   run: runSqlite,
+  batch: batchSqlite,
   runSync: runSqliteSync,
   executeSync,
   answersAtOnce,

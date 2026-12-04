@@ -91,9 +91,37 @@ select id, name, email from users where id = :id
 
 D1 differs from SQLite in three ways:
 
-- D1 has no transaction a query can join. Its `batch()` takes D1's own prepared statements.
+- D1 has no transaction a query can join. Run multiple queries atomically with [`batch()`](#batches).
 - D1 rounds an integer past 2^53, so Reylo throws an error rather than return it, even for a `BIGINT` column. A whole number from 2^53 to 2^63 in a column with no type throws too, since it may be such an integer.
 - D1 sends rows as JSON, so a `REAL` infinity returns as `null` and `-0` as `0`. It also sends an infinity parameter as `null`, so Reylo refuses `Infinity` and `-Infinity` parameters on D1.
+
+## Batches
+
+Pass bound queries to `batch()` to run them atomically on D1:
+
+```ts twoslash tab="worker.ts"
+import type { D1Database } from "@cloudflare/workers-types";
+import { batch } from "reylo";
+import getUser from "./get_user.sql";
+import setEmail from "./set_email.sql";
+
+export default {
+  async fetch(request: Request, env: { DB: D1Database }) {
+    const [, , user] = await batch(env.DB, [
+      setEmail.bind({ id: 1, email: null }),
+      setEmail.bind({ id: 2, email: "ada@example.com" }),
+      getUser.bind({ id: 2 }),
+    ]);
+    return Response.json(user);
+  },
+};
+```
+
+```sql tab="set_email.sql" dialect="sqlite"
+update users set email = :email where id = :id
+```
+
+Pass a D1 binding, a session from `.withSession()`, or a Drizzle connection over D1. The batch resolves to a tuple of each query's `.run()` result, or an array when built with `.map()`. If a statement fails, `batch()` rejects with D1's error and writes nothing. An error that starts with "The batch committed" came after every write landed.
 
 <Callout title="Blocked functions">
 

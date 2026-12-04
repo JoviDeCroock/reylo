@@ -112,6 +112,8 @@ export type DurableObjectStorage = { readonly sql: DurableObjectSql };
 export type D1Client = {
   prepare(sql: string): { bind(...values: any[]): { all(): Promise<{ results: unknown[] }> } };
 };
+/** The clients `batch()` takes: Cloudflare D1's database and sessions, whose batch() runs D1's statements as one, and a Drizzle database over one. */
+export type BatchClient = (D1Client & { batch(statements: any[]): Promise<unknown[]> }) | DrizzleDatabase<D1Client & { batch(statements: any[]): Promise<unknown[]> }>;
 /** @libsql/client's Client and Transaction: execute({ sql, args }) → { rows }. */
 export type LibsqlClient = {
   execute(statement: { sql: string; args: any[] }): Promise<{ rows: unknown[] }>;
@@ -279,6 +281,8 @@ export type DriverClient<D extends Dialect = Dialect, P = Bound> = {
   atOnce?(c: AnyClient): boolean;
   /** The rows of the statement on a client `atOnce` took: at once, or a promise where its statement answers with one. */
   runSync?(c: AnyClient, prepared: P): unknown[] | Promise<unknown[]>;
+  /** How `c` runs statements as one batch of the driver's own (Cloudflare D1's batch()), or undefined where `c` is not this driver's or runs no batch. */
+  batch?(c: AnyClient): Batcher<P> | undefined;
   /** The rows of `run` on a connection a wrapper lends (a Knex instance's), or undefined where `c` is no such wrapper. */
   lend?(c: AnyClient, dialect: Dialect, run: (connection: AnyClient) => unknown[] | Promise<unknown[]>, signal?: AbortSignal): Promise<unknown[]> | undefined;
 };
@@ -320,6 +324,8 @@ export type Runtime<D extends Dialect = Dialect> = {
   readonly dialect: D;
   /** The rows of the bound statement on `c`, or undefined where `c` is none of this database's clients that answer through a promise. */
   run(c: AnyClient, query: QueryModule<D>, bound: Bound): Promise<unknown[] | undefined>;
+  /** How `c` runs bound statements as one batch, by the first of the module's drivers that runs one there (`executeBatch`), or undefined where none does. */
+  batch?(c: AnyClient, query: QueryModule<D>): Batcher<{ readonly query: QueryModule<D>; readonly bound: Bound }> | undefined;
   /** SQLite's synchronous clients (better-sqlite3, node:sqlite, bun:sqlite, Turso's compat Database, SQLite Wasm's and sql.js's Database, a Durable Object's SQL storage): the rows at once, or a promise where a statement answers with one. */
   runSync?(c: AnyClient, query: QueryModule<D>, bound: Bound): unknown[] | Promise<unknown[]>;
   /** Whether `c` is one of the clients `runSync` takes, which `.run()` hands to it too. */
@@ -555,12 +561,92 @@ export function execute<D extends Dialect>(
     return withCodecs(query, syncRows(c, query, params));
   }
   const rows = executeAsync(c, query, params, signal);
-  const plans = jsonPlans(query);
-  const after = runtime.after;
-  const codecs = query.codecs !== undefined && Object.keys(query.codecs).length > 0;
-  if (!plans.length && !after && !codecs) return rows;
+  if (!jsonPlans(query).length && !runtime.after && !(query.codecs !== undefined && Object.keys(query.codecs).length > 0)) return rows;
   // What a later step throws carries the columns the decoder found retyped, which are often why.
-  return rows.then((r) => readingRetyped(retypedOf(r), () => withCodecs(query, after ? after(query, inJson(query, r, plans)) : inJson(query, r, plans)) as unknown[]));
+  return rows.then((r) => readingRetyped(retypedOf(r), () => finished(query, r) as unknown[]));
+}
+
+/** A driver's rows as `.run()` returns them: what each JSON column's plan reads inside its document, the database's own last step (`Runtime`, `after`), then the codecs. */
+function finished(query: QueryModule, rows: unknown[]): unknown[] | Promise<unknown[]> {
+  const plans = jsonPlans(query);
+  const after = query.runtime.after;
+  return withCodecs(query, after ? after(query, inJson(query, rows, plans)) : inJson(query, rows, plans));
+}
+
+/** A driver's batch, in three steps, so that an error in one statement's names its query: each bound statement as the driver's own, all of them run as one, then each one's rows from its result. */
+export type Batcher<P> = {
+  statement(prepared: P): unknown;
+  run(statements: unknown[]): Promise<readonly unknown[]>;
+  rows(prepared: P, result: unknown): unknown[];
+};
+
+const COMMITTED = "The batch committed, and a result could not be read: ";
+
+/** An error reading a batch's result, which comes once the database has committed every statement of it: its message says so, since nothing was rolled back. */
+export function committed(error: unknown): unknown {
+  if (error instanceof Error && error.message.startsWith(COMMITTED)) return error;
+  try {
+    if (!(error instanceof Error)) throw error;
+    const message = error.message;
+    error.message = COMMITTED + message;
+    if (typeof error.stack === "string" && !error.stack.includes(error.message)) error.stack = error.stack.replace(message, () => error.message);
+    return error;
+  } catch {
+    // A value that is no Error, or one whose message can't be written (a frozen error, a DOMException).
+    return new Error(COMMITTED + (error instanceof Error ? error.message : String(error)), { cause: error });
+  }
+}
+
+/** A statement of a batch (`executeBatch`): its query, its parameters, and the naming of Reylo's errors about it with its file. */
+export type BatchItem = { readonly query: QueryModule; readonly params: ParamsInput; named(error: unknown): unknown };
+
+/**
+ * Runs the statements on `client` as one batch of its driver's own, which commits all of them or
+ * none (`batch()`, src/index.ts): each bound as `.run()` binds it, so a value is refused before
+ * anything is sent, and each one's rows read as `.run()` reads them. A client whose driver runs no
+ * batch is refused, naming the ones that do.
+ */
+export async function executeBatch(client: BatchClient, items: readonly BatchItem[]): Promise<(() => Promise<unknown[]>)[]> {
+  const first = items[0]?.query;
+  if (first === undefined) return [];
+  const c = unwrapped(first, client as unknown as AnyClient);
+  const prepared: { query: QueryModule; bound: Bound }[] = [];
+  const statements: unknown[] = [];
+  let batcher: Batcher<{ query: QueryModule; bound: Bound }> | undefined;
+  for (const { query, params, named } of items) {
+    try {
+      if (query.dialect !== first.dialect) throw new TypeError(`batch() runs the statements of one database, and has a ${first.dialect} statement beside a ${query.dialect} one.`);
+      // Each query runs on the client only where its own drivers run a batch there, as `.run()` runs it only where its drivers take the client.
+      const own = c != null && (typeof c === "object" || typeof c === "function") ? query.runtime.batch?.(c, query) : undefined;
+      if (own === undefined) throw refuseBatch(query);
+      batcher ??= own;
+      checkParams(query, params);
+      if (query.runtime.before) await query.runtime.before(c!, query);
+      const p = { query, bound: statement(query, params) };
+      statements.push(batcher.statement(p));
+      prepared.push(p);
+    } catch (error) {
+      throw named(error);
+    }
+  }
+  const results = await batcher!.run(statements);
+  // Each query's rows are read when its result is, so that an error reading one names it alone.
+  return prepared.map((p, i) => async () => {
+    try {
+      const rows = batcher!.rows(p, results[i]);
+      return await readingRetyped(retypedOf(rows), () => finished(p.query, rows));
+    } catch (error) {
+      throw committed(items[i]!.named(error));
+    }
+  });
+}
+
+/** A client the query's drivers run no batch on, naming the ones that do. */
+function refuseBatch(query: QueryModule): TypeError {
+  const takes = (query.drivers ?? []).filter((d) => d.batch).map((d) => d.label);
+  const where = query.source ? `${query.source}: ` : "";
+  if (!takes.length) return new TypeError(`${where}batch() runs no ${query.dialect} statement${query.dialect === "sqlite" ? " on the drivers this query's app depends on" : ""}: run each query with .run() inside the driver's own transaction.`);
+  return new TypeError(`${where}batch() takes ${takes.concat("a Drizzle database over one of them").join("; ")}, whose batch runs the statements as one. On any other client, run each query with .run() inside the driver's own transaction.`);
 }
 
 /**
