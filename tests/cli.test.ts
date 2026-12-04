@@ -50,9 +50,9 @@ test("the migration commands and reylo run are the binary's, with their output a
   const root = project();
   const help = reylo(root, ["--help"]);
   assert.equal(help.status, 0, help.err);
-  for (const usage of ["  migrate <command>", "  db <command>", "  run <sql>"]) assert.ok(help.out.includes(usage), usage);
-  // Plumbing a language's tooling runs is no command of a person's.
-  assert.doesNotMatch(help.out, /\n  (engine|lsp)\b/);
+  for (const usage of ["  migrate <command>", "  db <command>", "  run <sql>", "  lsp  "]) assert.ok(help.out.includes(usage), usage);
+  // Plumbing a language's tooling runs is no command of a person's; the language server is, since a person names it in an editor's settings.
+  assert.doesNotMatch(help.out, /\n  engine\b/);
   const migrate = reylo(root, ["migrate", "--help"]);
   assert.equal(migrate.status, 0, migrate.err);
   assert.match(migrate.out, /^Usage: reylo migrate <command> \[flags\]\n/);
