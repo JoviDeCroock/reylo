@@ -11,7 +11,7 @@ use reylo_migrate::catalog::{catalog, difference};
 use reylo_migrate::db::{with_database, Db};
 use reylo_migrate::{diff, locks, sql::runs_alone, Dialect};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -41,7 +41,10 @@ fn read(path: &Path) -> String {
 async fn with_writer(url: &str, db: &mut Db, files: &[String], writer: &str) -> Result<(Duration, usize), String> {
     let stop = Arc::new(AtomicBool::new(false));
     let pid = Arc::new(AtomicI32::new(0));
-    let (writer_url, writer, flag, writer_pid) = (url.to_string(), writer.to_string(), stop.clone(), pid.clone());
+    // How many of the writer and the monitor are under way: the writer once it has run, the
+    // monitor once it is connected.
+    let ready = Arc::new(AtomicUsize::new(0));
+    let (writer_url, writer, flag, writer_pid, writer_ready) = (url.to_string(), writer.to_string(), stop.clone(), pid.clone(), ready.clone());
     let task = tokio::spawn(async move {
         let mut db = Db::connect(&writer_url, &std::env::temp_dir()).await.unwrap();
         writer_pid.store(db.rows("select pg_backend_pid() as p").await.unwrap()[0].text("p").parse().unwrap(), Ordering::Relaxed);
@@ -49,6 +52,9 @@ async fn with_writer(url: &str, db: &mut Db, files: &[String], writer: &str) -> 
         while !flag.load(Ordering::Relaxed) {
             db.exec(&writer).await.unwrap();
             runs += 1;
+            if runs == 1 {
+                writer_ready.fetch_add(1, Ordering::Relaxed);
+            }
             tokio::task::yield_now().await;
         }
         db.close().await;
@@ -56,9 +62,10 @@ async fn with_writer(url: &str, db: &mut Db, files: &[String], writer: &str) -> 
     });
     // What the writer waits for is read off the server, every few milliseconds: only time spent
     // waiting for a lock counts, never a write made slow by a scan sharing the machine.
-    let (monitor_url, flag, watched) = (url.to_string(), stop.clone(), pid.clone());
+    let (monitor_url, flag, watched, monitor_ready) = (url.to_string(), stop.clone(), pid.clone(), ready.clone());
     let monitor = tokio::spawn(async move {
         let mut db = Db::connect(&monitor_url, &std::env::temp_dir()).await.unwrap();
+        monitor_ready.fetch_add(1, Ordering::Relaxed);
         let (mut longest, mut since): (Duration, Option<Instant>) = (Duration::ZERO, None);
         while !flag.load(Ordering::Relaxed) {
             let p = watched.load(Ordering::Relaxed);
@@ -73,8 +80,21 @@ async fn with_writer(url: &str, db: &mut Db, files: &[String], writer: &str) -> 
         db.close().await;
         longest
     });
-    // The writer is running before the first file is.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The writer is running, and the monitor reading it, before the first file is: a fixed pause
+    // let a slow connection miss a file's whole lock, which then measured as no wait at all.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while ready.load(Ordering::Relaxed) < 2 {
+        if task.is_finished() || monitor.is_finished() {
+            // One of them failed on its way up: its own error, at once, rather than the deadline's.
+            stop.store(true, Ordering::Relaxed);
+            let (runs, longest) = (task.await, monitor.await);
+            runs.unwrap();
+            longest.unwrap();
+            return Err("the writer or the monitor stopped before the first file".to_string());
+        }
+        assert!(Instant::now() < deadline, "the writer and the monitor were not under way within a minute");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     let mut failed = None;
     for file in files {
         let sql = if runs_alone(file, Dialect::Postgres) { file.clone() } else { format!("begin;\n{file}\ncommit;") };
