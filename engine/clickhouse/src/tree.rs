@@ -770,6 +770,34 @@ pub fn written_subqueries(lines: &[&str]) -> Option<Vec<bool>> {
     out
 }
 
+/// Which items of a SELECT's list are a `CAST` at their top as the statement writes them, from the
+/// tree the server builds before it reads any name (`EXPLAIN QUERY TREE run_passes = 0`), `::`
+/// included. The resolved tree may show a `CAST` at the top of one that is none as written: a `CASE`
+/// whose first branch the server folded in, whose type its other branches still decide. Of a set
+/// operation, an item where every one of its queries' is. `None` where the lines are no such tree.
+pub fn written_casts(lines: &[&str]) -> Option<Vec<bool>> {
+    let tree = Tree::read(lines, &[])?;
+    let mut queries = Vec::new();
+    let mut pending = vec![0];
+    while let Some(q) = pending.pop() {
+        match tree.kind(q) {
+            "UNION" => pending.extend(tree.listed(q, "QUERIES")?),
+            "QUERY" => queries.push(q),
+            _ => return None,
+        }
+    }
+    let mut out: Option<Vec<bool>> = None;
+    for q in queries {
+        let cast: Vec<bool> = tree.listed(q, "PROJECTION")?.into_iter().map(|i| function(tree.nodes[i].1).is_some_and(|(name, _)| matches!(name, "CAST" | "_CAST"))).collect();
+        out = Some(match out {
+            Some(before) if before.len() == cast.len() => before.iter().zip(&cast).map(|(a, b)| *a && *b).collect(),
+            Some(_) => return None,
+            None => cast,
+        });
+    }
+    out
+}
+
 /// Which of a SELECT's columns are each a conversion to a type the statement names, a `CAST` at
 /// the top of what the column computes: the type such a column has is the statement's to say,
 /// whatever value a parameter the server read as a constant has. `None` where the lines are no
@@ -1286,6 +1314,54 @@ mod tests {
         .join("\n");
         assert_eq!(written_subqueries(&tree.lines().collect::<Vec<_>>()), Some(vec![true, true, false, false, false]));
         assert_eq!(written_subqueries(&["Expression"]), None);
+    }
+
+    #[test]
+    fn an_item_is_a_cast_where_one_is_written_at_its_top() {
+        // SELECT CAST((SELECT 1) AS UInt8) AS a, CASE WHEN 1 THEN CAST(1 AS Date) END AS b, (SELECT 2)::Int32 AS c, d.x AS e FROM (SELECT 3 AS x) AS d, as ClickHouse 26.9 parses it.
+        let tree = r#"QUERY id: 0
+  PROJECTION
+    LIST id: 1, nodes: 4
+      FUNCTION id: 2, alias: a, function_name: CAST, function_type: ordinary
+        ARGUMENTS
+          LIST id: 3, nodes: 2
+            QUERY id: 4, is_subquery: 1
+              PROJECTION
+                LIST id: 5, nodes: 1
+                  CONSTANT id: 6, constant_value: UInt64_1, constant_value_type: UInt8
+              JOIN TREE
+                IDENTIFIER id: 7, identifier: system.one
+            CONSTANT id: 8, constant_value: \'UInt8\', constant_value_type: String
+      FUNCTION id: 9, alias: b, function_name: multiIf, function_type: ordinary
+        ARGUMENTS
+          LIST id: 10, nodes: 3
+            CONSTANT id: 11, constant_value: UInt64_1, constant_value_type: UInt8
+            FUNCTION id: 12, function_name: CAST, function_type: ordinary
+              ARGUMENTS
+                LIST id: 13, nodes: 2
+                  CONSTANT id: 14, constant_value: UInt64_1, constant_value_type: UInt8
+                  CONSTANT id: 15, constant_value: \'Date\', constant_value_type: String
+            CONSTANT id: 16, constant_value: NULL, constant_value_type: Nullable(Nothing)
+      FUNCTION id: 17, alias: c, function_name: CAST, function_type: ordinary
+        ARGUMENTS
+          LIST id: 18, nodes: 2
+            QUERY id: 19, is_subquery: 1
+              PROJECTION
+                LIST id: 20, nodes: 1
+                  CONSTANT id: 21, constant_value: UInt64_2, constant_value_type: UInt8
+              JOIN TREE
+                IDENTIFIER id: 22, identifier: system.one
+            CONSTANT id: 23, constant_value: \'Int32\', constant_value_type: String
+      IDENTIFIER id: 24, alias: e, identifier: d.x
+  JOIN TREE
+    QUERY id: 25, alias: d, is_subquery: 1
+      PROJECTION
+        LIST id: 26, nodes: 1
+          CONSTANT id: 27, alias: x, constant_value: UInt64_3, constant_value_type: UInt8
+      JOIN TREE
+        IDENTIFIER id: 28, identifier: system.one"#;
+        assert_eq!(written_casts(&tree.lines().collect::<Vec<_>>()), Some(vec![true, false, true, false]));
+        assert_eq!(written_casts(&["Expression"]), None);
     }
 
     /// The types of a statement's placeholders, by their numbers.

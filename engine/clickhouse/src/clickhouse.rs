@@ -872,8 +872,11 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
         (one, other) => one.or(other),
     };
     // A column a CAST at its top converts has the type the statement names, whatever the subquery
-    // found ([`crate::tree::conversions`]).
-    let converted = crate::tree::conversions(&lines).filter(|converted| converted.len() == columns.len()).unwrap_or_default();
+    // found ([`crate::tree::conversions`]), where the statement writes it so: the server may fold a
+    // CASE into the CAST of its first branch, whose type its other branches still decide
+    // ([`crate::tree::written_casts`]).
+    let written_casts = parsed.as_ref().ok().and_then(|rows| crate::tree::written_casts(&node_lines(rows))).filter(|casts| casts.len() == columns.len());
+    let converted: Vec<bool> = crate::tree::conversions(&lines).filter(|converted| converted.len() == columns.len()).unwrap_or_default().into_iter().enumerate().map(|(c, converted)| converted && written_casts.as_ref().is_none_or(|casts| casts[c])).collect();
     let folded = folded.map(|folded| folded.iter().enumerate().map(|(c, f)| *f && !converted.get(c).copied().unwrap_or(false)).collect::<Vec<bool>>());
     if let Some(folded) = folded {
         for (column, _) in columns.iter_mut().zip(folded).filter(|(_, folded)| *folded) {

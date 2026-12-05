@@ -1,0 +1,1 @@
+SELECT CASE WHEN 1.5 = 1.5 THEN CAST(toDate('1970-01-01') AS Date) WHEN 1 = 1 THEN (SELECT toDate('2024-01-02') FROM unnamed) END AS d
