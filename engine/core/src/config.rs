@@ -75,11 +75,18 @@ pub struct Project {
 pub struct Js {
     #[serde(default, skip_serializing_if = "Codecs::is_empty")]
     pub codecs: Codecs,
+    /// The drivers the app runs on, by the package's name, or `node:sqlite`, `bun:sqlite`, `bun`,
+    /// `d1` and `durable-object` for those no package brings: what a bundle and the module
+    /// `reylo generate typescript` writes take, and what the type check prepares a SQLite
+    /// statement on, in place of the ones the app declares. The names are checked by the type
+    /// check, which knows each dialect's (src/installed-drivers.ts).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drivers: Option<Vec<String>>,
 }
 
 impl Js {
     fn is_empty(&self) -> bool {
-        self.codecs.is_empty()
+        self.codecs.is_empty() && self.drivers.is_none()
     }
 }
 
@@ -509,6 +516,8 @@ mod tests {
         // A default spelled out is a setting like any other; an empty section reads back as none.
         assert_eq!(serde_json::to_value(parse("js:\n  codecs:\n    set: Set\n    bytes: Uint8Array\n").unwrap()).unwrap(), serde_json::json!({ "js": { "codecs": { "set": "Set", "bytes": "Uint8Array" } } }));
         assert_eq!(serde_json::to_value(parse("js:\n  codecs: {}\n").unwrap()).unwrap(), serde_json::json!({}));
+        assert_eq!(serde_json::to_value(parse("js:\n  drivers: [d1, node:sqlite]\n").unwrap()).unwrap(), serde_json::json!({ "js": { "drivers": ["d1", "node:sqlite"] } }));
+        assert!(parse("js:\n  drivers: d1\n").is_err());
         // A family or a type the section does not know is an error that names what it takes.
         // A decimal library is named by its package.
         for (library, codec) in [("decimal.js", DecimalCodec::DecimalJs), ("bignumber.js", DecimalCodec::BigNumberJs), ("big.js", DecimalCodec::BigJs)] {

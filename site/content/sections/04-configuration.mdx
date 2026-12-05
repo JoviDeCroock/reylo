@@ -170,6 +170,32 @@ The directory beside `.reylo.yaml` that holds Reylo's files. You commit its [mig
 dir: db
 ```
 
+## `js.drivers`
+
+The JavaScript drivers kept in bundled queries and generated files, in place of the ones Reylo detects. On SQLite, it also sets which drivers the type check prepares statements on:
+
+```yaml title=".reylo.yaml"
+js:
+  drivers: [d1]
+```
+
+Without `js.drivers`, Reylo reads drivers from `package.json`, including adapters like `@prisma/adapter-libsql` or `@astrojs/db`. When none are listed, every driver is kept. Two cases need no driver package:
+
+- **Node SQLite, Cloudflare D1, and Durable Objects** have no package and stay in every SQLite query. A Cloudflare tool like `wrangler` counts as declaring D1 and Durable Objects.
+- **Bun's drivers** are kept when Bun's lockfile, its types, or a `packageManager` field names Bun.
+
+Use npm driver names such as `pg` or `better-sqlite3`, adapters like `@prisma/adapter-pg`, or these built-in names:
+
+| Value | Driver |
+| --- | --- |
+| `node:sqlite` | Node's built-in SQLite |
+| `bun:sqlite` | Bun's SQLite `Database` |
+| `bun` | `Bun.sql` |
+| `d1` | Cloudflare D1 |
+| `durable-object` | Cloudflare Durable Objects SQLite |
+
+Leave wrappers like Drizzle, Knex, and Effect out of `js.drivers`. Reylo keeps them when `package.json` lists them. An unknown name fails the type check and lists the valid names. ClickHouse and SQL Server refuse `js.drivers`, since each uses one client. Preload and Jest always include every driver.
+
 ## `shadow_url`
 
 The server where [migrations](/docs/migrate) build their shadow databases, for a database whose own server refuses `create database`:

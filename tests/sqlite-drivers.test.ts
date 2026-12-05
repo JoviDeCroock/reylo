@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Session } from "../src/analyze.ts";
-import { driverPackages } from "../src/installed-drivers.ts";
+import { CARRIERS, DRIVERS as DECLARED, UNPACKAGED } from "../src/installed-drivers.ts";
 import { DRIVERS as CHECKED, placeRefusal, projectDrivers, SQLEAN_AGGREGATES, SQLEAN_FUNCTIONS, withoutSqlean } from "../src/sqlite-drivers.ts";
 import { DRIVERS } from "./helpers.ts";
 
@@ -203,14 +203,27 @@ test("sql.js refuses a statement on a virtual table of a module it lacks as it r
   assert.deepEqual((await analyze(root, env, "select body from _cf_notes")).analysis.diagnostics, []);
 });
 
-test("every SQLite driver the run time takes is one the type check asks, or says why it can't", () => {
-  const { packages, bun, runtime } = driverPackages("sqlite");
-  const named = new Set(CHECKED.flatMap((d) => d.from));
-  assert.deepEqual(packages.filter((p) => !named.has(p)), []);
-  const names = CHECKED.map((d) => d.name);
-  if (bun) assert.ok(names.includes("bun:sqlite"));
-  if (runtime) for (const name of ["node:sqlite", "wrangler"]) assert.ok(names.includes(name), name);
+test("every name that declares a SQLite driver is one the type check asks, or says why it can't", () => {
+  const asked = new Set(CHECKED.map((d) => d.name));
+  const named = DECLARED.sqlite.flatMap(([, names, wrapper]) => (wrapper ? [] : names));
+  // Each package is asked from its own install; a name no package brings, by the type check's own name for it (Cloudflare's through wrangler).
+  for (const name of named) assert.ok(UNPACKAGED[name] !== undefined ? asked.has(name) || ["bun", "d1", "durable-object"].includes(name) : CHECKED.some((d) => d.from.includes(name)), name);
+  // Each package that brings one is asked as the driver it brings.
+  for (const carrier of Object.keys(CARRIERS.sqlite)) assert.ok(CHECKED.some((d) => d.from.includes(carrier)), carrier);
   for (const d of CHECKED) assert.ok(typeof d.check === "function" || d.check.unchecked.length > 0, d.name);
+});
+
+test("js.drivers names the drivers a statement is prepared on, from where each resolves", { skip }, () => {
+  const { root } = project(["better-sqlite3", "@libsql/client"]);
+  assert.deepEqual(projectDrivers(root, ["node:sqlite"]), ["node:sqlite"]);
+  assert.deepEqual(projectDrivers(root, ["@libsql/client", "node:sqlite"]), ["@libsql/client", "node:sqlite"]);
+  // A driver that can't be loaded here is left out, as one the package.json names is.
+  assert.deepEqual(projectDrivers(root, ["sqlite3"]), []);
+  assert.deepEqual(projectDrivers(root, ["bun:sqlite"]), []);
+  // One the package.json installs under an alias, by the name it aliases.
+  writeFileSync(join(root, "package.json"), JSON.stringify({ dependencies: { lite: "npm:sqlite3@*" } }));
+  symlinkSync(join(DRIVERS, "sqlite3"), join(root, "node_modules", "lite"));
+  assert.deepEqual(projectDrivers(root, ["sqlite3"]), ["sqlite3"]);
 });
 
 test("an analysis read from reylo/.cache/ is checked on the drivers too", { skip }, async () => {

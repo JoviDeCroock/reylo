@@ -20,6 +20,7 @@ import { fileURLToPath } from "node:url";
 import { type Engine, MissingEngine } from "./engine.ts";
 import { nativeBinary } from "./native.ts";
 import { DECIMAL_LIBRARIES, type Codecs, type DecimalLibrary, type Library } from "./codecs.ts";
+import { driverNames } from "./installed-drivers.ts";
 
 export type Dialect = "postgres" | "sqlite" | "mysql" | "clickhouse" | "sqlserver";
 
@@ -34,7 +35,7 @@ export type ProjectFile = {
   sqlcommenter?: boolean;
   /** The directory of the project's own files, `reylo` beside the project file when absent. */
   dir?: string;
-  js?: { codecs?: Codecs };
+  js?: { codecs?: Codecs; drivers?: string[] };
   /** Reylo Migrate's settings, which its own code reads. */
   migrate?: { exclude?: unknown; schema?: string; strict_checks?: boolean };
 };
@@ -55,6 +56,8 @@ export type ResolvedProject = {
   sqlcommenter: boolean;
   /** The type `.run()` gives each family of values where the file's `js.codecs` names one (src/codecs.ts). */
   codecs: Codecs;
+  /** The drivers the app runs on where the file's `js.drivers` names them, which a bundle and the type check take in place of the ones the app declares (src/installed-drivers.ts). */
+  drivers?: readonly string[];
   /** The connection the type check uses: a dry run's shadow inside its command, else `direct_url` when the file names one, else `DATABASE_URL`; never `url`. */
   url: string | undefined;
   /** Where the URL came from, for a diagnostic: never the URL itself. */
@@ -407,8 +410,8 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
   const shown = (path: string) => (isAbsolute(path) ? relative(projectDir, path).split(sep).join("/") || path : path);
   let config: ProjectFile = {};
   let error: string | undefined;
+  let text: string | undefined;
   if (file) {
-    let text: string | undefined;
     try {
       text = readFileSync(file, "utf8");
     } catch (e) {
@@ -533,7 +536,31 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
   const cache = join(resolve(root, config.dir ?? "reylo"), ".cache");
   const cached = url ? [] : cachedDialects(cache);
   if (cached.length === 1) dialect = cached[0];
-  return { file, root, cache, dialect: dialect ?? "postgres", strictParams: !(config.allow_untyped_params ?? false), allowNestedArrays: config.allow_nested_arrays ?? false, sqlcommenter: config.sqlcommenter ?? true, codecs: config.js?.codecs ?? {}, url, urlSource, refreshUrl, watched, error, unread, ...(config.migrate?.exclude !== undefined && { exclude: config.migrate.exclude }), schemaDeclared: config.migrate?.schema !== undefined, notice, missingUrl };
+  // Checked against the dialect a URL or the cache names, and taken only then: with neither, a build
+  // reads whichever dialect's cache entries it finds, which a list of another's drivers would refuse.
+  const known = url ? dialect !== undefined : cached.length === 1;
+  const drivers = known ? config.js?.drivers : undefined;
+  if (drivers !== undefined) {
+    // The place of a name in the key's list, or of the key.
+    const at = (name?: string) => {
+      const key = /^([ \t]*)drivers[ \t]*:/m.exec(text ?? "");
+      const from = key ? key.index + key[1]!.length : 0;
+      const found = name === undefined ? -1 : (text ?? "").indexOf(name, from);
+      return `${shown(file!)}:${place(text ?? "", Buffer.byteLength((text ?? "").slice(0, found < 0 ? from : found)))}`;
+    };
+    error ??= driversProblem(drivers, dialect!, at);
+  }
+  return { file, root, cache, dialect: dialect ?? "postgres", strictParams: !(config.allow_untyped_params ?? false), allowNestedArrays: config.allow_nested_arrays ?? false, sqlcommenter: config.sqlcommenter ?? true, codecs: config.js?.codecs ?? {}, ...(drivers !== undefined && { drivers }), url, urlSource, refreshUrl, watched, error, unread, ...(config.migrate?.exclude !== undefined && { exclude: config.migrate.exclude }), schemaDeclared: config.migrate?.schema !== undefined, notice, missingUrl };
+}
+
+/** Why `js.drivers` can't name the drivers of a `dialect` project, the place of a name, or of the key, written by `at`. */
+function driversProblem(drivers: readonly string[], dialect: Dialect, at: (name?: string) => string): string | undefined {
+  const known = driverNames(dialect);
+  if (known === undefined) return `${at()}: js.drivers: a ${dialect} query runs on the one client it is given, so there are no drivers to name. Delete js.drivers.`;
+  if (!drivers.length) return `${at()}: js.drivers names no driver. Name the drivers the app runs on, or delete js.drivers to read them from the app.`;
+  const unknown = drivers.find((d) => !known.includes(d));
+  if (unknown !== undefined) return `${at(unknown)}: js.drivers: ${unknown} is no ${dialect} driver Reylo runs on. It takes ${known.join(", ")}.`;
+  return undefined;
 }
 
 /**

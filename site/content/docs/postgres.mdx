@@ -862,7 +862,7 @@ Since a function may raise any code, TypeScript takes any string for `code`. A c
 
 Reylo decodes its query results itself, so your client's type parsers don't affect Reylo's queries, or the reverse. Type checking reads your schema over its own connection, whatever driver your app uses.
 
-A bundled query holds the code of the drivers your app depends on, and no other. Every driver checks an [`AbortSignal`](/docs/typescript#cancellation) before sending; drivers that also cancel a running query say so below.
+Bundled queries and generated files keep only drivers from `package.json` and Bun, or every driver when none are listed. Name the drivers yourself with [`js.drivers`](/docs/configuration#jsdrivers). Every driver checks an [`AbortSignal`](/docs/typescript#cancellation) before sending; drivers that also cancel a running query say so below.
 
 Each example below runs this query:
 

@@ -595,7 +595,7 @@ When the query fires no trigger and calls only MySQL's own functions, its error 
 
 Reylo decodes its query results itself, so your client's options don't affect Reylo's queries, or the reverse. Type checking reads your schema over its own connection, whatever driver your app uses.
 
-A bundled query holds the code of the drivers your app depends on, and no other. MySQL drivers check an [`AbortSignal`](/docs/typescript#cancellation) before sending only; running queries finish normally.
+Bundled queries and generated files keep only drivers from `package.json` and Bun, or every driver when none are listed. Name the drivers yourself with [`js.drivers`](/docs/configuration#jsdrivers). MySQL drivers check an [`AbortSignal`](/docs/typescript#cancellation) before sending only; running queries finish normally.
 
 Each example below runs this query:
 

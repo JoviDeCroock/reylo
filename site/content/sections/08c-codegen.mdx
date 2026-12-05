@@ -32,7 +32,7 @@ const db = postgres(process.env.DATABASE_URL);
 const user = await getUser.run(db, { id: 1 });
 ```
 
-The file needs no TypeScript 7.1, content mapper, bundler plugin or preload.
+The file needs no TypeScript 7.1, content mapper, bundler plugin or preload. It includes only the drivers declared in its package or elsewhere in its workspace, or listed in [`js.drivers`](/docs/configuration#jsdrivers). Generate it again when your drivers change.
 
 ### Types
 

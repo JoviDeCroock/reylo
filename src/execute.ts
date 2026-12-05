@@ -755,7 +755,7 @@ export function executeSync<D extends Dialect>(client: SyncClientFor<D>, query: 
   if (!query.runtime.runSync) throw refuseSync(`a ${query.dialect} statement has none`);
   if (!query.runtime.answersAtOnce?.(c, query)) {
     const atOnce = query.drivers?.filter((d) => d.atOnce).map((d) => d.label);
-    throw refuseSync(`this client answers through a promise, or is none of the synchronous drivers its app depends on (${atOnce?.join("; ") || "none"})`);
+    throw refuseSync(`this client answers through a promise, or is none of the synchronous drivers its app declares (${atOnce?.join("; ") || "none"})`);
   }
   const rows = syncRows(c, query, params);
   if (Array.isArray(rows)) return withCodecs(query, rows) as unknown[];
@@ -1165,6 +1165,6 @@ function unsupported(c: unknown, { dialect, runtime, drivers }: QueryModule): Ty
               : "";
   // The drivers' own clients first, then the wrappers over them.
   const labels = drivers && [...drivers.filter((d) => d.run || d.atOnce), ...drivers.filter((d) => !d.run && !d.atOnce)].map((d) => d.label).concat("a Drizzle database over one of them");
-  const takes = labels ? `It takes ${labels.join("; ")}. A module a bundler builds takes the drivers its app depends on: add your client's driver to the app's package.json, or to a package of its workspace it depends on, and build again.` : `It takes a client with ${runtime.clients}.`;
+  const takes = labels ? `It takes ${labels.join("; ")}. A module a bundler builds, or reylo generate typescript writes, takes the drivers its app declares: add your client's driver to the app's package.json, or to a package of its workspace it depends on, or name it in js.drivers in the project file, then build or generate again.` : `It takes a client with ${runtime.clients}.`;
   return new TypeError(`reylo cannot run a ${dialect} statement on ${seen}. ${takes}${hint}`);
 }

@@ -139,6 +139,29 @@ test("reylo generate typescript writes one module that type-checks with no conte
   assert.deepEqual(reylo(root, ["generate", "typescript", "src/**/*.sql", "--out", "src/queries.ts"]), { status: 0, out: "» No change to src/queries.ts\n", err: "" });
 });
 
+test("reylo generate typescript writes the drivers the package it is written into declares, or js.drivers names", () => {
+  const sql = { "src/delete_session.sql": "delete from sessions where id = :id\n" };
+  const schema = "create table sessions (id text primary key not null, expires_at integer not null)";
+  const drivers = (root: string) => {
+    const r = reylo(root, ["generate", "typescript", "src", "--out", "src/queries.ts"]);
+    assert.equal(r.status, 0, r.err);
+    return /\n  drivers: \[([^\]]*)\],\n/.exec(readFileSync(join(root, "src", "queries.ts"), "utf8"))?.[1];
+  };
+  // A Worker that declares no SQLite driver but Cloudflare's: those with no package stay, and no other.
+  const worker = project(sql, { sqlite: schema });
+  writeFileSync(join(worker, "package.json"), JSON.stringify({ type: "module", devDependencies: { wrangler: "*" } }));
+  assert.equal(drivers(worker), "reylo.durableObjectDriver, reylo.syncSqliteDriver, reylo.d1Driver");
+  // js.drivers names them outright.
+  writeFileSync(join(worker, ".reylo.yaml"), "js:\n  drivers: [d1]\n");
+  assert.equal(drivers(worker), "reylo.d1Driver");
+  // A package that declares nothing passes every driver, as a bundle of it would.
+  const bare = project(sql, { sqlite: schema });
+  assert.equal(drivers(bare)?.split(", ").length, 12);
+  // A package.json that names a driver narrows it as a bundle's does.
+  writeFileSync(join(bare, "package.json"), JSON.stringify({ type: "module", dependencies: { "@libsql/client": "*" } }));
+  assert.equal(drivers(bare), "reylo.durableObjectDriver, reylo.syncSqliteDriver, reylo.libsqlDriver, reylo.d1Driver");
+});
+
 test("reylo generate typescript writes nothing where a name is taken twice or reserved, a statement fails, or the file is not its own", async () => {
   const root = project(
     {
