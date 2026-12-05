@@ -57,19 +57,26 @@ function mapToStatement(text: string, sql: string): number[][] {
  * The module's map with the lowering's (src/intellisense.ts) in it: the atom that takes the module
  * to its statement is cut around each column the lowering maps inside the module, since TypeScript
  * takes no overlapping segments, and every segment is in order of where it starts in the module.
+ * An atom takes a position in the statement to one of its ends, and TypeScript reads a position at
+ * either end of a name as the name; so each piece of the atom stops a byte short of a cut, at the
+ * space before a key, and resumes where its field ends, at the space after it, and no position in
+ * the statement reads as a column it is not.
  */
 function around(atoms: number[][], inside: number[][]): number[][] {
   const out: number[][] = [];
   const cuts = inside.filter((m) => atoms.some((a) => m[0]! >= a[0]! && m[0]! < a[0]! + a[1]!)).sort((a, b) => a[0]! - b[0]!);
   for (const atom of atoms) {
-    let at = atom[0]!;
+    let from = atom[0]!;
+    const piece = (to: number) => {
+      if (to > from) out.push([from, to - from, ...atom.slice(2)]);
+    };
     const end = atom[0]! + atom[1]!;
-    for (const cut of cuts.filter((c) => c[0]! >= at && c[0]! < end)) {
-      if (cut[0]! > at) out.push([at, cut[0]! - at, ...atom.slice(2)]);
+    for (const cut of cuts.filter((c) => c[0]! >= from && c[0]! < end)) {
+      piece(cut[0]! - 1);
       out.push(cut);
-      at = cut[0]! + cut[1]!;
+      from = cut[0]! + cut[1]!;
     }
-    if (at < end) out.push([at, end - at, ...atom.slice(2)]);
+    piece(end);
   }
   out.push(...inside.filter((m) => !cuts.includes(m)));
   return out.sort((a, b) => a[0]! - b[0]!);

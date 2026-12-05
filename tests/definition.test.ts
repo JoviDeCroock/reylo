@@ -151,6 +151,10 @@ test("a row's key opens and lists its column's name in the .sql file, which a re
     // statement names it again.
     const references = await lsp.request("textDocument/references", { ...at("queries/headings.sql", "order by total", 9), context: { includeDeclaration: true } });
     assert.deepEqual(named(references), ["queries/headings.sql:1:38 total", "queries/headings.sql:4:10 total", "reads.ts:3:96 total"]);
+    // From the statement, a name SQLite resolved to an `AS` name opens that name alone, and a keyword
+    // nothing, beside a column with no place (`min(title)`).
+    assert.deepEqual(named(await lsp.request("textDocument/definition", at("queries/headings.sql", "order by total", 10))), ["queries/headings.sql:1:38 total"]);
+    assert.deepEqual(await lsp.request("textDocument/definition", at("queries/headings.sql", "from posts", 1)), []);
     assert.deepEqual(named(await lsp.request("textDocument/references", { ...at("queries/headings.sql", "group by heading", 9), context: { includeDeclaration: true } })), ["queries/headings.sql:1:17 heading", "queries/headings.sql:3:10 heading", "queries/headings.sql:4:22 heading", "reads.ts:3:82 heading", "reads.ts:6:41 heading"]);
     // A new name may mean another column to SQLite (a table's, which WHERE reads before an `AS`
     // name), so a rename edits no statement, from either side.

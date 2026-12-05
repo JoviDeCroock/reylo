@@ -45,8 +45,9 @@ export function lower(text: string, query: string, rows: readonly number[], keys
       // One code lens a name, the query's row's, which `.run()` gives: two on one name would each count half.
       const lens = i === rows.length - 1;
       mappings.push([bytes(text.slice(0, start)), bytes(text.slice(start, start + key.length)), ...name, ALIAS, lens ? KEY : USE]);
-      // The rest of its field, for the code lens, whose range is the whole field.
-      if (lens) mappings.push([bytes(text.slice(0, start + key.length)), bytes(text.slice(start + key.length, start + key.field)), ...name, ALIAS, FEATURE.codeLens]);
+      // The rest of its field, for the code lens, whose range is the whole field; and so that the
+      // statement's atom resumes past the field (src/mapper-server.ts, `around`).
+      mappings.push([bytes(text.slice(0, start + key.length)), bytes(text.slice(start + key.length, start + key.field)), ...name, ALIAS, lens ? FEATURE.codeLens : 0]);
     });
     // A read of the key in each row type, its name inside its quotes onto the name as the statement
     // writes it.
