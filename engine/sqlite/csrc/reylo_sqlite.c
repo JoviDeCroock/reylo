@@ -41,6 +41,8 @@ static reylo_insert_select_fn reylo_insert_select_hook;
 static reylo_trigger_fn reylo_trigger_hook;
 static reylo_name_fn reylo_name_hook;
 static reylo_alias_fn reylo_alias_hook;
+/* How deep SQLite is in trying a compound's ORDER BY term against an arm, a match it may discard. */
+static int reylo_trying;
 
 #include "sqlite3-patched.c"
 
@@ -79,11 +81,10 @@ static int gNameAt[256];
 static int gnNames;
 /* Each name SQLite resolved to a result column's `AS` name (aliasHook), by that name, with its
 ** offset: SQLite then replaces the name with a copy of the column's expression. Past the last
-** slot, none: an `AS` name is then placed nowhere, since its uses are not all here. */
+** slot, none: an editor then lists fewer. */
 static const char *gUses[256];
 static int gUseAt[256];
 static int gnUses;
-static int gUsesLost;
 static int gInView;             /* how many views' subqueries the walker is inside */
 static int gHeightDepth;        /* how many SELECTs selectHeight is inside */
 /* SQLite codes each arm of a compound inside the arm after it, so coding the first of 500 arms
@@ -283,7 +284,7 @@ static int missingField(Expr *p){
 ** that refers to it, where aliasHook saw them. */
 static void nameAt(sqlite3_str *s, struct ExprList_item *pItem){
   int i, n = 0;
-  if( gInView || gUsesLost || pItem->fg.eEName!=ENAME_NAME ) return;
+  if( gInView || pItem->fg.eEName!=ENAME_NAME ) return;
   for(i=0; i<gnNames; i++) if( gNames[i]==pItem->zEName ){ kv_int(s, "nameAt", gNameAt[i]); break; }
   if( i==gnNames ) return;
   for(i=0; i<gnUses; i++){
@@ -299,8 +300,7 @@ static void nameHook(Parse *pParse, const char *zName, const Token *pName){
   gNameAt[gnNames++] = (int)(pName->z - pParse->zTail);
 }
 static void aliasHook(Parse *pParse, const char *zName, const Expr *pExpr){
-  if( pParse->nested ) return;
-  if( pExpr->op!=TK_ID || ExprUseWJoin(pExpr) || gnUses>=(int)(sizeof(gUses)/sizeof(gUses[0])) ){ gUsesLost = 1; return; }
+  if( pParse->nested || reylo_trying || pExpr->op!=TK_ID || !ExprUseWOfst(pExpr) || gnUses>=(int)(sizeof(gUses)/sizeof(gUses[0])) ) return;
   gUses[gnUses] = zName;
   gUseAt[gnUses++] = pExpr->w.iOfst;
 }
@@ -1748,7 +1748,7 @@ char *reylo_sqlite_analyze(
     return sqlite3_str_finish(out);
   }
   gStmt = sqlite3_str_new(0); gDml = sqlite3_str_new(0); gReturning = sqlite3_str_new(0); gUpdateFrom = sqlite3_str_new(0); gDdlSelect = sqlite3_str_new(0);
-  gCaptured = 0; gInsertSelect = 0; gUpdateFromNext = 0; gnTables = 0; gnVirtual = 0; gTooDeep = 0; gTooTall = 0; gDepth = 0; gFrames = 0; gInView = 0; gnNames = 0; gnUses = 0; gUsesLost = 0;
+  gCaptured = 0; gInsertSelect = 0; gUpdateFromNext = 0; gnTables = 0; gnVirtual = 0; gTooDeep = 0; gTooTall = 0; gDepth = 0; gFrames = 0; gInView = 0; gnNames = 0; gnUses = 0;
   gHost = azHost; gnHost = nHost; gExtra = azFn; gnExtra = nFn; gnDenied = 0; gDeniedView = 0; gDeniedFn = 0; gPragma = 0;
   sqlite3_set_authorizer(gDb, statementAuth, 0);
   installHooks(1);

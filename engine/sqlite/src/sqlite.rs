@@ -215,7 +215,7 @@ fn result_targets(t: &Tree) -> Option<Vec<ResultTarget>> {
 /// Where the statement as written names each output column ([`Places`]), from the offsets its
 /// parse keeps (csrc/patch-sqlite.py): its `AS` name, with each name SQLite resolved to it, or the
 /// column it reads as it is. A place whose text does not spell the name SQLite resolved there
-/// (`rowid` for the column that is the rowid) is left out, and so is a column with a use left out.
+/// (`rowid` for the column that is the rowid) is left out.
 fn places(sql: &str, numbered: &lex::Rewritten, t: &Tree, columns: &[Column]) -> Places {
     let spelled = |at: usize, name: &str| {
         let start = numbered.to_original(at);
@@ -237,7 +237,7 @@ fn places(sql: &str, numbered: &lex::Rewritten, t: &Tree, columns: &[Column]) ->
             return Some(Place { at: spelled(at, &out.name)?, alias: false, uses: Vec::new() });
         };
         // SQLite may resolve one name twice (an ORDER BY term of a compound): it is one use.
-        let mut uses = c.uses.iter().map(|&u| spelled(u, &out.name)).collect::<Option<Vec<_>>>()?;
+        let mut uses: Vec<_> = c.uses.iter().filter_map(|&u| spelled(u, &out.name)).collect();
         uses.sort_unstable();
         uses.dedup();
         Some(Place { at: spelled(at, &out.name)?, alias: true, uses })
@@ -246,11 +246,12 @@ fn places(sql: &str, numbered: &lex::Rewritten, t: &Tree, columns: &[Column]) ->
 }
 
 /// The length of the name written at the start of `rest`: a quoted one to its closing quote (a
-/// doubled quote inside it is one), or a bare one's letters, digits, `_` and `$` and any character
-/// past ASCII, as SQLite's tokenizer reads them.
+/// doubled quote inside it is one; SQLite takes a string as an `AS` name), or a bare one's letters,
+/// digits, `_` and `$` and any character past ASCII, as SQLite's tokenizer reads them.
 fn written_name_len(rest: &str) -> Option<usize> {
     let close = match rest.chars().next()? {
         '"' => '"',
+        '\'' => '\'',
         '`' => '`',
         '[' => ']',
         _ => return Some(rest.char_indices().find(|&(_, c)| !(c.is_ascii_alphanumeric() || c == '_' || c == '$' || !c.is_ascii())).map_or(rest.len(), |(i, _)| i)).filter(|&n| n > 0),
@@ -271,7 +272,7 @@ fn written_name_len(rest: &str) -> Option<usize> {
 /// A name as SQLite reads it: without its quotes, a doubled quote inside it as one.
 fn dequoted(written: &str) -> String {
     match written.chars().next() {
-        Some(q @ ('"' | '`')) => written[1..written.len() - 1].replace(&format!("{q}{q}"), &q.to_string()),
+        Some(q @ ('"' | '\'' | '`')) => written[1..written.len() - 1].replace(&format!("{q}{q}"), &q.to_string()),
         Some('[') => written[1..written.len() - 1].to_string(),
         _ => written.to_string(),
     }
@@ -5645,9 +5646,12 @@ mod tests {
         assert_eq!(placed("select * from users a join users b on a.id = b.id"), "-, -, -, -, -, -, -, -, -, -, -, -");
         assert_eq!(placed("select x.n from (select name as n from users order by n) x"), "n@9");
         assert_eq!(placed("update users set name = :n where id = :id returning email as mail"), "-");
-        // Past the uses SQLite's resolution hands over that the engine keeps, an `AS` name is placed nowhere.
+        assert_eq!(placed("select id as 'k' from users order by k"), "'k'@13 as k@37");
+        // A compound's ORDER BY term SQLite tried against an arm and matched to another arm is no use.
+        assert_eq!(placed("select email as name from users union all select lower(name) from users order by lower(name)"), "name@16 as");
+        // Past the uses the engine keeps, an editor lists fewer.
         let many = format!("select name as n, email from users order by {}", vec!["n"; 300].join(", "));
-        assert_eq!(placed(&many), "-, email@18");
+        assert_eq!(placed(&many).matches(" n@").count(), 256);
     }
 
     /// What a SQLite with none of the optional families lists, as [`FUNCTIONS_QUERY`]'s rows: the

@@ -8,11 +8,13 @@
 # any hook. The last two apply only while the hooks are installed, so the schema replays unchanged.
 # And a hook in sqlite3BeginTrigger, which hands over a CREATE TRIGGER's header as the grammar read it,
 # before SQLite checks what it names and before it reads the body.
-# And four that keep where the statement writes a name, for an editor: a column written `t.c` takes
+# And five that keep where the statement writes a name, for an editor: a column written `t.c` takes
 # the offset of its `c` once SQLite resolves it (its parse leaves the `t.c` node at none); a result
 # column's `AS` name is handed over with its offset, which SQLite keeps nowhere; and so is each name
 # SQLite resolves to an `AS` name (`order by total`, and in WHERE, GROUP BY and HAVING), before it
-# replaces the name with a copy of the column's expression. All only while the hooks are installed.
+# replaces the name with a copy of the column's expression, except while SQLite tries a compound's
+# ORDER BY term against each arm in turn, whose matches it may throw away. All only while the hooks
+# are installed.
 # Every anchor must occur exactly once, so a SQLite upgrade that moves one fails loudly here.
 import sys
 src_path, out_path = sys.argv[1], sys.argv[2]
@@ -37,13 +39,15 @@ hooks = [
     ("   && xferOptimization(pParse, pTab, pSelect, onError, iDb)\n",
      "   && reylo_insert_hook==0\n   && xferOptimization(pParse, pTab, pSelect, onError, iDb)\n"),
     ("      return lookupName(pParse, zDb, zTable, pRight, pNC, pExpr);\n",
-     "      if( reylo_name_hook!=0 && pRight!=pExpr ){\n        int iOfst = pRight->w.iOfst;\n        int rc = lookupName(pParse, zDb, zTable, pRight, pNC, pExpr);\n        if( pExpr->op==TK_COLUMN && !ExprUseWJoin(pExpr) ) pExpr->w.iOfst = iOfst;\n        return rc;\n      }\n      return lookupName(pParse, zDb, zTable, pRight, pNC, pExpr);\n"),
+     "      if( reylo_name_hook!=0 && pRight!=pExpr && ExprUseWOfst(pRight) ){\n        int iOfst = pRight->w.iOfst;\n        int rc = lookupName(pParse, zDb, zTable, pRight, pNC, pExpr);\n        if( pExpr->op==TK_COLUMN && !ExprUseWJoin(pExpr) ) pExpr->w.iOfst = iOfst;\n        return rc;\n      }\n      return lookupName(pParse, zDb, zTable, pRight, pNC, pExpr);\n"),
     ("        sqlite3RenameTokenMap(pParse, (const void*)pItem->zEName, pName);\n      }\n",
      "        sqlite3RenameTokenMap(pParse, (const void*)pItem->zEName, pName);\n      }\n      if( reylo_name_hook ) reylo_name_hook(pParse, pItem->zEName, pName);\n"),
     ("          resolveAlias(pParse, pEList, j, pExpr, nSubquery);\n",
      "          if( reylo_alias_hook ) reylo_alias_hook(pParse, pEList->a[j].zEName, pExpr);\n          resolveAlias(pParse, pEList, j, pExpr, nSubquery);\n"),
     ("       && sqlite3_stricmp(pEList->a[i].zEName, zCol)==0\n      ){\n        return i+1;\n",
      "       && sqlite3_stricmp(pEList->a[i].zEName, zCol)==0\n      ){\n        if( reylo_alias_hook ) reylo_alias_hook(pParse, pEList->a[i].zEName, pE);\n        return i+1;\n"),
+    ("            iCol = resolveOrderByTermToExprList(pParse, pSelect, pDup);\n",
+     "            reylo_trying++;\n            iCol = resolveOrderByTermToExprList(pParse, pSelect, pDup);\n            reylo_trying--;\n"),
 ]
 for old, new in hooks:
     n = src.count(old)
