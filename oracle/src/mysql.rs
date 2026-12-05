@@ -77,7 +77,7 @@ use mysql_async::{Conn, Opts, OptsBuilder, Statement, Value as My};
 use reylo_engine::clients::mysql_async::{message, quote};
 use reylo_engine::AnswerCache;
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
@@ -1086,7 +1086,12 @@ async fn check(server: &mut Server, state: &mut State<'_>, statements: &[(String
                     // The rows are checked as they come, so a statement that returns rows without end
                     // holds none of them.
                     let mut found: Vec<String> = Vec::new();
+                    // The pairs of columns whose values differed in some row.
+                    let mut unequal: HashSet<(usize, usize)> = HashSet::new();
                     let mut each = |returned: &[Returned], row: &[My]| {
+                        for i in 0..row.len() {
+                            unequal.extend((i + 1..row.len()).filter(|&j| row[i] != row[j]).map(|j| (i, j)));
+                        }
                         for (i, col) in columns.iter().enumerate() {
                             let name = col["name"].as_str().unwrap_or("?");
                             match row.get(i) {
@@ -1150,8 +1155,9 @@ async fn check(server: &mut Server, state: &mut State<'_>, statements: &[(String
                                 // MySQL before 26.10 names a column by the alias of a later one where
                                 // both select the same expression of a derived table or a view and the
                                 // result goes through a temporary table (its bug 120918): the later
-                                // column keeps its alias, and the two come back under one name.
-                                let later = names.iter().zip(&returned).skip(i + 1).any(|(n, r)| *n == came.name && r.name == *n);
+                                // column keeps its alias, and the two come back under one name, with
+                                // the same value in every row.
+                                let later = server.version < 261000 && names.iter().zip(&returned).enumerate().skip(i + 1).any(|(j, (n, r))| *n == came.name && r.name == *n && !unequal.contains(&(i, j)));
                                 if came.name != name && later {
                                     notes.push(format!("{file}: column {name} came back named {} with ({shown}), the alias of a later column, which keeps it: MySQL's bug 120918, fixed in MySQL 26.10", came.name));
                                 } else if came.name != name {
