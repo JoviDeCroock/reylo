@@ -264,6 +264,7 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
         tables: statements.as_ref().map(|_| all_tables(&all)),
         domains: Default::default(),
         does: None,
+        places: Default::default(),
     };
     crate::analysis::names(sql, Dialect::Sqlserver, &mut analysis, targets.as_deref(), &|_| None);
     Some(analysis)

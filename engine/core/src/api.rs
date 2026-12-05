@@ -298,6 +298,38 @@ pub struct Analysis {
     /// Never on the wire, where the capabilities say it.
     #[serde(skip)]
     pub does: Option<crate::errors::Does>,
+    /// Where the statement as written names what its database resolved ([`Places`]), for an editor.
+    #[serde(skip_serializing_if = "Places::is_empty")]
+    pub places: Places,
+}
+
+/// Where the statement as written names its output columns, as UTF-8 byte spans of it. Only where
+/// the database's own parse keeps the offset (SQLite's), and only where the text there spells the
+/// name it resolved; empty on every other database.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Places {
+    /// By output column: where the statement writes the name a row's key is.
+    pub columns: Vec<Option<Place>>,
+}
+
+impl Places {
+    pub fn is_empty(&self) -> bool {
+        self.columns.iter().all(Option::is_none)
+    }
+}
+
+/// Where the statement writes an output column's name: its `AS` name, or the column it reads as it
+/// is (`u.email`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Place {
+    pub at: (usize, usize),
+    /// The name is the column's `AS` name, which nothing outside the statement names.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub alias: bool,
+    /// Where the statement refers to the `AS` name (`order by total`), each where the database
+    /// resolved the name to the column.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub uses: Vec<(usize, usize)>,
 }
 
 fn reads_no_body(tables: &Option<crate::fresh::Tables>) -> bool {

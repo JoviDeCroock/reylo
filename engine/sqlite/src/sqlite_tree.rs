@@ -371,6 +371,14 @@ pub struct Col {
     #[serde(deserialize_with = "present")]
     pub name: Option<String>,
     pub named: bool,
+    /// Where the statement writes its `AS` name, in the statement SQLite prepared; absent for a
+    /// column with none, and for one SQLite copied (a view's, a RETURNING's).
+    #[serde(default)]
+    pub name_at: Option<usize>,
+    /// Where the statement refers to that `AS` name (`order by total`), each where SQLite resolved
+    /// the name to it, in the statement SQLite prepared.
+    #[serde(default)]
+    pub uses: Vec<usize>,
     pub expr: Node,
 }
 
@@ -518,9 +526,9 @@ pub struct Node {
     // A variable's and a function's.
     #[serde(default)]
     pub name: Option<String>,
-    /// A function's: the byte its name starts at in the statement SQLite prepared; absent where
-    /// the call is a view's, whose text is the view's own, or SQLite keeps no offset for it (a
-    /// join's ON term).
+    /// A function's and a column's: the byte its name starts at in the statement SQLite prepared;
+    /// absent where it is a view's, whose text is the view's own, or SQLite keeps no offset for it
+    /// (a join's ON term, a column a `*` stands for).
     #[serde(default)]
     pub at: Option<usize>,
     // A literal's.

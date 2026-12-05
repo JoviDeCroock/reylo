@@ -373,6 +373,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
             tables: None,
             domains: Default::default(),
             does: None,
+            places: Default::default(),
         });
     }
     let parsed = if misread.is_some() { None } else { read.clone() };
@@ -655,6 +656,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         tables: read.as_ref().map(crate::mysql_params::tables),
         domains: Default::default(),
         does,
+        places: Default::default(),
     };
     crate::analysis::names(sql, Dialect::Mysql, &mut analysis, targets.as_deref(), &|_| None);
     Some(analysis)

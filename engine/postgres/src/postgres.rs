@@ -1251,6 +1251,7 @@ impl<'a> Engine<'a> {
             tables: None,
             domains: Default::default(),
             does: None,
+            places: Default::default(),
         };
         // The domains its types name, with the base type each is made from.
         let names: Vec<String> = analysis.params.iter().map(|p| &p.ty).chain(analysis.columns.iter().map(|c| &c.ty)).flat_map(Type::names).collect();
@@ -1373,6 +1374,7 @@ impl<'a> Engine<'a> {
             tables: None,
             domains: Default::default(),
             does: None,
+            places: Default::default(),
         })
     }
 
