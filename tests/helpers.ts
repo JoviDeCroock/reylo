@@ -386,8 +386,8 @@ function sameTypescript(root: string, name: string, content: string, module: str
   if (run.stdout !== expected) throw new Error(`reylo analyze --format typescript prints ${name} otherwise than the content mapper declares it:\n--- content mapper\n${expected}--- reylo analyze\n${run.stdout}`);
 }
 
-/** TypeScript's language server for the project at `root`, over stdio with LSP framing, as an editor talks to it. */
-export function languageServer(root: string) {
+/** TypeScript's language server for the project at `root`, over stdio with LSP framing, as an editor talks to it, with `settings` as each section it asks for. */
+export function languageServer(root: string, settings: object | null = null) {
   const child = spawn(process.execPath, [join(ROOT, "node_modules", "typescript", "bin", "tsc"), "--lsp", "--stdio"], { cwd: root, stdio: ["pipe", "pipe", "ignore"] });
   const pending = new Map<number, (result: any) => void>();
   let buffer = Buffer.alloc(0);
@@ -405,8 +405,8 @@ export function languageServer(root: string) {
       if (buffer.length < end + 4 + length) return;
       const message = JSON.parse(buffer.subarray(end + 4, end + 4 + length).toString("utf8"));
       buffer = buffer.subarray(end + 4 + length);
-      // A request from the server (registerCapability, workspace/configuration) is answered as a client that has nothing to add.
-      if (message.method && message.id !== undefined) write({ id: message.id, result: message.method === "workspace/configuration" ? message.params.items.map(() => null) : null });
+      // A request from the server (registerCapability, workspace/configuration) is answered as a client that has nothing to add but `settings`.
+      if (message.method && message.id !== undefined) write({ id: message.id, result: message.method === "workspace/configuration" ? message.params.items.map(() => settings) : null });
       else if (message.id !== undefined) pending.get(message.id)?.(message.result);
     }
   });

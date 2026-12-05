@@ -22,7 +22,7 @@ import { nativeBinary } from "./native.ts";
 
 export type { EngineType } from "./engine-type.ts";
 export { reason, Unreachable } from "./connection.ts";
-export type { Analysis, Answer, DbError, Described, Diagnostic, Dialect, EngineIo, Lexed, MysqlDescribed, Need, Response } from "./engine-core.ts";
+export type { Analysis, Answer, DbError, Described, Diagnostic, Dialect, EngineIo, Lexed, MysqlDescribed, Need, Places, Response } from "./engine-core.ts";
 export { AnswerCache, DIAGNOSTIC, EngineCore } from "./engine-core.ts";
 
 /** The version of reylo, which the engine it runs must have: that of the package this module ships in. */

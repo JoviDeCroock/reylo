@@ -103,6 +103,65 @@ test("go-to-definition on a query, its Row and a column opens the .sql file at i
   }
 });
 
+test("a row's key opens, lists and renames its column's name in the .sql file, and a code lens there counts its reads", async () => {
+  const root = project();
+  // `heading` and `total` are the statement's own names, which GROUP BY and ORDER BY name again;
+  // `title` is the table's column.
+  const statement = "select title as heading, count(*) as total, min(title)\nfrom posts\ngroup by heading\norder by total desc, heading\n";
+  writeFileSync(join(root, "queries", "headings.sql"), statement);
+  const reads = `import headings from "@/queries/headings.sql";\nimport posts from "@/queries/posts.sql";\nexport const lines = async (db: any) => (await headings.run(db)).map((r) => \`\${r.heading}: \${r.total}\`);\nexport const first = async (db: any) => (await posts.run(db, { after: 0 }))[0]?.title;\n`;
+  writeFileSync(join(root, "reads.ts"), reads);
+  const tsconfig = JSON.parse(readFileSync(join(root, "tsconfig.json"), "utf8"));
+  writeFileSync(join(root, "tsconfig.json"), JSON.stringify({ ...tsconfig, include: ["reads.ts"] }));
+  const texts: Record<string, string> = { "reads.ts": reads, "queries/headings.sql": statement, "queries/posts.sql": readFileSync(join(root, "queries", "posts.sql"), "utf8") };
+  const uri = (file: string) => pathToFileURL(join(root, file)).href;
+  const at = (file: string, needle: string, offset: number) => {
+    const before = texts[file]!.slice(0, texts[file]!.indexOf(needle) + offset).split("\n");
+    return { textDocument: { uri: uri(file) }, position: { line: before.length - 1, character: before.at(-1)!.length } };
+  };
+  // Each place as `file:line:column name`, in order.
+  const named = (places: { uri?: string; targetUri?: string; range?: Range; targetSelectionRange?: Range; newText?: string }[]) =>
+    places
+      .map((p) => {
+        const file = fileURLToPath(p.uri ?? p.targetUri!).slice(root.length + 1).replaceAll("\\", "/");
+        const { start, end } = (p.range ?? p.targetSelectionRange)!;
+        return `${file}:${start.line + 1}:${start.character + 1} ${texts[file]!.split("\n")[start.line]!.slice(start.character, end.character)}`;
+      })
+      .sort();
+  const edits = (rename: { changes: Record<string, { range: Range }[]> }) => named(Object.entries(rename.changes).flatMap(([uri, edits]) => edits.map((e) => ({ uri, range: e.range }))));
+  const lsp = languageServer(root, { referencesCodeLens: { enabled: true } });
+  try {
+    await lsp.request("initialize", { processId: process.pid, rootUri: pathToFileURL(root).href, capabilities: { workspace: { configuration: true } }, initializationOptions: { runExternalCode: true } });
+    lsp.notify("initialized", {});
+    for (const [file, text] of Object.entries(texts)) lsp.notify("textDocument/didOpen", { textDocument: { uri: uri(file), languageId: file.endsWith(".sql") ? "sql" : "typescript", version: 1, text } });
+    let hover = "";
+    for (let i = 0; i < 100 && !hover.includes("total: number"); i++) {
+      if (i) await new Promise((resolve) => setTimeout(resolve, 200));
+      hover = (await lsp.request("textDocument/hover", at("reads.ts", "r.total", 2)))?.contents?.value ?? "";
+    }
+    assert.match(hover, /total: number/);
+
+    assert.deepEqual(named(await lsp.request("textDocument/definition", at("reads.ts", "r.total", 2))), ["queries/headings.sql:1:38 total"]);
+    assert.deepEqual(named(await lsp.request("textDocument/definition", at("reads.ts", "?.title", 2))), ["queries/posts.sql:3:12 title"]);
+    // References from the name in the statement: where TypeScript reads the key, and where the
+    // statement names it again.
+    const references = await lsp.request("textDocument/references", { ...at("queries/headings.sql", "order by total", 9), context: { includeDeclaration: true } });
+    assert.deepEqual(named(references), ["queries/headings.sql:1:38 total", "queries/headings.sql:4:10 total", "reads.ts:3:96 total"]);
+    // A rename of an `AS` name from either side renames it everywhere the statement names it.
+    const fromTypescript = await lsp.request("textDocument/rename", { ...at("reads.ts", "r.heading", 2), newName: "title_" });
+    assert.deepEqual(edits(fromTypescript), ["queries/headings.sql:1:17 heading", "queries/headings.sql:3:10 heading", "queries/headings.sql:4:22 heading", "reads.ts:3:82 heading"]);
+    assert.deepEqual(edits(await lsp.request("textDocument/rename", { ...at("queries/headings.sql", "order by total", 9), newName: "posts" })), ["queries/headings.sql:1:38 total", "queries/headings.sql:4:10 total", "reads.ts:3:96 total"]);
+    // A table's column is the schema's name, which a rename of the key leaves alone.
+    assert.ok(edits(await lsp.request("textDocument/rename", { ...at("reads.ts", "?.title", 2), newName: "name" })).every((edit) => edit.startsWith("reads.ts:")));
+
+    const lenses: { range: Range; data: unknown }[] = await lsp.request("textDocument/codeLens", { textDocument: { uri: uri("queries/headings.sql") } });
+    const counted = await Promise.all(lenses.map(async (lens) => `${named([{ uri: uri("queries/headings.sql"), range: lens.range }])[0]}: ${(await lsp.request("codeLens/resolve", lens)).command.title}`));
+    assert.deepEqual(counted, ["queries/headings.sql:1:17 heading: 3 references", "queries/headings.sql:1:38 total: 2 references"]);
+  } finally {
+    await lsp.close();
+  }
+});
+
 test("a project that emits declarations writes the type of a value that holds a query", () => {
   const root = project();
   writeFileSync(join(root, "emit.ts"), `import posts from "@/queries/posts.sql";\nexport const handle = posts;\n`);
