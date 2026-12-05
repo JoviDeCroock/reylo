@@ -41,18 +41,22 @@ export function AboutDialog({ about, open, onClose }: { about: About; open: bool
       <div className="play-api-body">
         <section>
           <h3>Reylo</h3>
-          <p>Reylo is a general-purpose SQL type inference engine. Give it a query and a database, and it infers the query's parameters, its columns and their nullability, nested JSON shapes and cardinality, from the database's own analysis, with nothing declared by hand.</p>
-          <p>It is language-agnostic: TypeScript is one rendering of what it infers, and its API answers any language.</p>
+          <p>
+            Reylo infers types from your database's own analysis of each SQL query, with nothing declared by hand. TypeScript is one output; the same analysis is available as JSON in <a href="https://reylo.dev/docs/typedefs">Reylo Type Defs</a> for any language.
+          </p>
+          <p>
+            See <a href="https://reylo.dev/docs/compare">Comparison</a> for how Reylo compares with sqlc, sqlx, PgTyped, Kysely, and Prisma TypedSQL.
+          </p>
         </section>
         <section>
           <h3>This playground</h3>
-          <p>Edit the query, and the Params and Returns Reylo infers update as you type, with each error underlined where it is.</p>
+          <p>Edit the query, and the inferred Params and Returns update as you type, with errors underlined in place. Edit the schema and apply it to try your own tables.</p>
           <p>{about.runs}</p>
         </section>
         <section>
           <h3>Next</h3>
           <p>
-            Use it from TypeScript with the <a href="https://reylo.dev/docs/typescript#setup">setup guide</a>, or from any language, script or agent through <a href="https://reylo.dev/play/api.md">the API</a>. <a href="https://reylo.dev/docs">The docs</a> cover the rest.
+            Use Reylo in TypeScript with the <a href="https://reylo.dev/docs/typescript#setup">setup guide</a>, or from any language or agent through the <a href="https://reylo.dev/play/api.md">API</a>. The <a href="https://reylo.dev/docs">docs</a> cover Postgres, MySQL, SQLite, and ClickHouse.
           </p>
         </section>
       </div>

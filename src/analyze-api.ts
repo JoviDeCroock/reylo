@@ -9,11 +9,9 @@ import type { StatementDescriptor } from "../spec/index.ts";
 import type { AnalyzeInput } from "./build-time.ts";
 import { NotMysql, reason, refusedLogin } from "./connection.ts";
 import { anyEngine, engine, Unreachable, type Analysis, type Connection, type Engine } from "./engine.ts";
+import { descriptor, SCHEMA } from "./descriptor.ts";
 import { placeholdersOf, untypedParams } from "./module-types.ts";
 import { dialectOf, PROJECT_FILE, resolveProject, sqlitePath, sqliteUrlProblem, type Dialect as Database } from "./project.ts";
-
-/** The format `analyze` writes, as the URL of its JSON Schema (spec/typedefs.schema.json), which the type holds to the spec's. */
-const SCHEMA: StatementDescriptor["$schema"] = "https://reylo.dev/typedefs/preview.json";
 
 /** What a statement's untyped parameters answer to: whether each is an error, and the project file its message names. */
 type Strict = { params: boolean; file: string };
@@ -138,49 +136,8 @@ async function untyped(e: Engine, sql: string, dialect: Database, analysis: Anal
   return untypedParams(sql, analysis, placeholdersOf(analysis, dialect, lexed), strict.file);
 }
 
-/**
- * The engine's analysis as the format writes it: the format's fields alone, a diagnostic's place
- * in UTF-16 units of the statement as written, and the database's own code (`Analysis::descriptor`
- * in engine/core/src/api.rs, which `reylo analyze` prints).
- */
-export function descriptor(sql: string, dialect: Database, version: string, a: Analysis, untyped: Analysis["diagnostics"] = []): StatementDescriptor {
-  return {
-    $schema: SCHEMA,
-    dialect: { name: dialect, version },
-    sql: a.rewritten.sql,
-    ...(a.kind !== undefined && { kind: a.kind }),
-    ...(a.comment !== undefined && { comment: a.comment }),
-    params: a.params.map((p) => ({ name: p.name, type: p.type, ...(p.nullable && { nullable: true }), ...(p.optional && { optional: true }), ...(p.comment !== undefined && { comment: p.comment }) })),
-    // A table's keys and order, only where it can hold more than one row.
-    result: {
-      kind: "table",
-      cardinality: a.cardinality,
-      columns: a.columns.map((c) => ({ name: c.name, type: c.type, ...(c.nullable && { nullable: true }), ...(c.comment !== undefined && { comment: c.comment }) })),
-      ...(a.cardinality === "many" && a.unique?.length && { unique: a.unique }),
-      ...(a.cardinality === "many" && a.order?.length && { order: a.order }),
-    },
-    ...(a.capabilities !== undefined && { capabilities: a.capabilities }),
-    diagnostics: [...a.diagnostics, ...untyped].map((d) => {
-      const start = utf16(sql, d.start);
-      return { message: d.message, start, end: Math.max(utf16(sql, d.start + d.length), start), ...(d.server_code !== undefined && { code: d.server_code }) };
-    }),
-  };
-}
-
 /** A statement the engine could not analyze: no parameters or columns, and one diagnostic over the whole of it. */
 function refused(sql: string, dialect: Database, version: string, message: string): StatementDescriptor {
   return { $schema: SCHEMA, dialect: { name: dialect, version }, sql, params: [], result: { kind: "table", cardinality: "many", columns: [] }, diagnostics: [{ message, start: 0, end: sql.length }] };
 }
 
-/** The UTF-16 offset of the UTF-8 byte offset `byte` of `text`: a byte inside a character counts from the character's start, and one past the end at the end (`utf16_offset` in engine/core/src/api.rs). */
-function utf16(text: string, byte: number): number {
-  let bytes = 0;
-  let units = 0;
-  for (const ch of text) {
-    const cp = ch.codePointAt(0)!;
-    bytes += cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
-    if (bytes > byte) return units;
-    units += ch.length;
-  }
-  return units;
-}

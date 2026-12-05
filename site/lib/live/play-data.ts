@@ -14,11 +14,14 @@ import { answerJson, REYLO_API } from './api-docs.ts';
 import { analyzeStatement, type LiveResult } from './analyze.ts';
 import { engineDir } from './engine-dir.ts';
 import { instantiateEngine } from './engine.ts';
-import type { Example, PlayData } from './app.tsx';
+import type { Built, Example, PlayData } from './app.tsx';
 import { loadHighlighter, tokens } from './highlight.ts';
 import { HARD_EXAMPLES } from './hard-examples.ts';
 import { inferenceStatements, START } from './inference.ts';
-import { pgliteIo, readCatalog } from './pg-io.ts';
+import { pgliteIo, readCatalog, replaceSchema, serverVersion } from './pg-io.ts';
+import { pgJsonschemaStub } from './pg-stub.ts';
+import { EDITS, FEATURED, made, type Edit } from './showcase.ts';
+import type { Extension, PGlite as PGliteDb } from '@electric-sql/pglite';
 
 export type { Example, PlayData } from './app.tsx';
 
@@ -32,27 +35,29 @@ export function playData(): Promise<PlayData> {
 async function compute(): Promise<PlayData> {
   const site = process.cwd();
   const { PGlite } = await import('@electric-sql/pglite');
-  const pg = await PGlite.create({ loadDataDir: new Blob([readFileSync(path.join(site, '.live', 'postgres.tar'))]) });
+  // The stub's files, as the worker loads it, so an edit to the schema can be made here too.
+  const extensions = { pgJsonschemaStub: pgJsonschemaStub as unknown as Extension };
+  const pg = (await PGlite.create({ loadDataDir: new Blob([readFileSync(path.join(site, '.live', 'postgres.tar'))]), extensions } as never)) as PGliteDb;
   try {
     const dir = engineDir(site);
     const cores = Object.fromEntries(await Promise.all(readdirSync(dir).filter((n) => n.endsWith('.wasm')).map(async (n) => [n, await WebAssembly.compile(readFileSync(path.join(dir, n)))] as const)));
     const engine = instantiateEngine(cores);
     const io = pgliteIo(pg);
     const h = await loadHighlighter();
+    const version = await serverVersion(pg);
+    const analyze = (sql: string) => analyzeStatement(engine, io, new AnswerCache(), sql, undefined, version);
     const examples: Example[] = [];
-    const example = (title: string, slug: string, sql: string, result: LiveResult): Example => ({
-      title,
-      slug,
+    const built = (sql: string, result: LiveResult): Built => ({
       sql,
-      sqlTokens: tokens(h, sql, 'sql'),
       result,
       params: result.params === undefined ? undefined : tokens(h, result.params, 'ts'),
       returns: tokens(h, result.returns, 'ts'),
     });
+    const example = (title: string, slug: string, sql: string, result: LiveResult): Example => ({ title, slug, sqlTokens: tokens(h, sql, 'sql'), ...built(sql, result) });
     const cards = collectFiles(pageFiles(site), site).filter((b) => b.inferenceCard && b.dialect === 'postgres');
     const modules = readModules(site);
     for (const { title, slug, sql } of inferenceStatements(readFileSync(path.join(site, 'content', 'sections', '03-inference.mdx'), 'utf8'))) {
-      const result = await analyzeStatement(engine, io, new AnswerCache(), sql);
+      const result = await analyze(sql);
       if (result.diagnostics.length) {
         console.warn(`lib/live/play-data.ts: the Inference example "${title}" is left out: against the main page's Postgres schema, ${result.diagnostics[0]!.message}`);
         continue;
@@ -71,7 +76,7 @@ async function compute(): Promise<PlayData> {
     // The playground's own examples are shown here alone, so one that stops typing is an error, not an example left out.
     for (const { title, slug, sql } of HARD_EXAMPLES) {
       if (examples.some((e) => e.slug === slug)) throw new Error(`lib/live/hard-examples.ts: the slug "${slug}" of "${title}" is an Inference example's`);
-      const result = await analyzeStatement(engine, io, new AnswerCache(), sql);
+      const result = await analyze(sql);
       if (result.diagnostics.length) throw new Error(`lib/live/hard-examples.ts: the example "${title}" no longer types against the main page's Postgres schema: ${result.diagnostics[0]!.message}`);
       examples.push(example(title, slug, sql, result));
     }
@@ -82,8 +87,39 @@ async function compute(): Promise<PlayData> {
     // The schema's comments follow their code by two spaces, where the docs line them up in a
     // column: the playground's pane is narrower than that column.
     const schema = pagePostgresSchema().replace(/(\S)[ \t]{2,}--/g, '$1  --');
+    // Each edit of an example the page shows, typed: a query's edit drawn complete, as its example
+    // is; a schema's checked against a database holding the edited schema, then the sample again.
+    const variants: Built[] = [];
+    const edits: Edit[] = [];
+    const typesOf = (r: LiveResult) => `${r.params ?? ''}\n${r.returns}`;
+    for (const edit of EDITS) {
+      const base = examples.find((e) => e.slug === edit.example);
+      if (!base) {
+        console.warn(`lib/live/showcase.ts: the edit "${edit.label}" is left out with its example "${edit.example}"`);
+        continue;
+      }
+      const where = `lib/live/showcase.ts: the edit "${edit.label}" of "${base.title}"`;
+      const text = edit.target === 'query' ? base.sql : schema;
+      const next = made(edit, text);
+      if (next === undefined) throw new Error(`${where} no longer finds its text exactly once in the ${edit.target}`);
+      let result: LiveResult;
+      if (edit.target === 'query') result = await analyze(next);
+      else {
+        await replaceSchema(pg, next);
+        try {
+          result = await analyze(base.sql);
+        } finally {
+          await replaceSchema(pg, schema);
+        }
+      }
+      if (result.diagnostics.length) throw new Error(`${where} makes an error: ${result.diagnostics[0]!.message}`);
+      if (typesOf(result) === typesOf(base.result)) throw new Error(`${where} leaves its types as they were`);
+      if (edit.target === 'query') variants.push(built(next, result));
+      edits.push(edit);
+    }
+    const featured = FEATURED.filter((slug) => examples.some((e) => e.slug === slug));
     const apiAnswer = answerJson(await analyzeStatement(engine, io, new AnswerCache(), REYLO_API.example));
-    return { schema: tokens(h, schema, 'sql'), examples, start, catalog: await readCatalog(io), apiAnswer };
+    return { schema: tokens(h, schema, 'sql'), examples, variants, edits, featured, start, catalog: await readCatalog(io), apiAnswer };
   } finally {
     await pg.close();
   }

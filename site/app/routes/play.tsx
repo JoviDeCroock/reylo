@@ -20,10 +20,10 @@ export async function loader() {
   return { ...data, og: hash.digest('hex').slice(0, 16) };
 }
 
-const description = 'Edit a SQL query against a sample Postgres schema and see the types Reylo infers for it, with Postgres running in your browser.';
+const description = 'Edit a Postgres 18 schema and SQL query in your browser and see the TypeScript and JSON types Reylo infers live, running locally in WebAssembly.';
 
 export function meta({ loaderData, location }: Route.MetaArgs<typeof loader>): Route.MetaDescriptors {
-  const title = 'Reylo playground: a query and its types, live';
+  const title = 'Reylo playground: live SQL type inference';
   const examples = new Map(loaderData?.examples.map((e) => [e.slug, e.sql]));
   // A shared query's own card, on the address the reader opened, as its page was served; else the card of the example the page opens with.
   const origin = typeof window === 'undefined' ? siteUrl : window.location.origin;

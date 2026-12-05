@@ -77,3 +77,31 @@ export async function readCatalog(io: Pick<EngineIo, "query">): Promise<Catalog>
   const q = CATALOG_QUERIES.postgres;
   return catalog("postgres", await io.query(q.tables, []), await io.query(q.functions!, []), await io.query(q.types!, []));
 }
+
+// Every schema but Postgres's own goes, with all it holds, and the settings a schema's DDL may have
+// set, such as its search_path; then an empty public schema, as a new database has.
+const EMPTY = `reset all;
+do $$ declare s name; begin
+  for s in select nspname from pg_namespace where nspname !~ '^pg_' and nspname <> 'information_schema' loop
+    execute format('drop schema %I cascade', s);
+  end loop;
+end $$;
+create schema public;`;
+
+// DDL that creates pg_jsonschema itself; any other has the stub created first, as the sample's
+// first line does, so a CHECK may call jsonb_matches_schema either way.
+const CREATES_JSONSCHEMA = /\bcreate\s+extension\s+(?:if\s+not\s+exists\s+)?"?pg_jsonschema\b/i;
+
+/** The database's schema replaced by `ddl`, in one transaction, so DDL that fails leaves the schema as it was. PGlite needs the pg_jsonschema stub (lib/live/pg-stub.ts). */
+export async function replaceSchema(pg: PGlite, ddl: string): Promise<void> {
+  await pg.transaction(async (tx) => {
+    await tx.exec(EMPTY);
+    if (!CREATES_JSONSCHEMA.test(ddl)) await tx.exec("create extension pg_jsonschema");
+    await tx.exec(ddl);
+  });
+}
+
+/** The server's version, as a descriptor names its dialect's: `18.1`. */
+export async function serverVersion(pg: PGlite): Promise<string> {
+  return (await pg.query<{ v: string }>("select current_setting('server_version') as v")).rows[0]!.v.split(" ")[0]!;
+}

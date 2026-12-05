@@ -13,7 +13,7 @@ import snapshotUrl from '../../.live/postgres.tar?url';
 import { analyzeStatement } from './analyze.ts';
 import type { FromChannel, ToChannel } from './app.tsx';
 import { instantiateEngine } from './engine.ts';
-import { pgliteIo, readCatalog } from './pg-io.ts';
+import { pgliteIo, readCatalog, replaceSchema, serverVersion } from './pg-io.ts';
 import { pgJsonschemaStub } from './pg-stub.ts';
 
 export type FromWorker = FromChannel;
@@ -22,7 +22,7 @@ export type FromWorker = FromChannel;
 // directory loaded from the snapshot never runs initdb.
 const EMPTY_MODULE = new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]);
 
-type Loaded = { engine: EngineCore; io: EngineIo; cache: AnswerCache; pg: PGlite };
+type Loaded = { engine: EngineCore; io: EngineIo; cache: AnswerCache; pg: PGlite; version: string };
 
 // The engine component's core modules (lib/live/engine-dir.ts), by their file names, which jco's
 // output asks for by name.
@@ -46,23 +46,9 @@ function load(): Promise<Loaded> {
     // not hold, so that a schema of the reader's own can create the extension again.
     const extensions = { pgJsonschemaStub: pgJsonschemaStub as unknown as Extension };
     const pg = await PGlite.create({ pgliteWasmModule, fsBundle, loadDataDir, initdbWasmModule, extensions, postgresqlconf: ['shared_buffers = 16MB'] } as never);
-    return { engine: instantiateEngine(engineModules), io: pgliteIo(pg), cache: new AnswerCache(), pg };
+    return { engine: instantiateEngine(engineModules), io: pgliteIo(pg), cache: new AnswerCache(), pg, version: await serverVersion(pg) };
   })());
 }
-
-// Every schema but Postgres's own goes, with all it holds, and the settings a schema's DDL may have
-// set, such as its search_path; then an empty public schema, as a new database has.
-const EMPTY = `reset all;
-do $$ declare s name; begin
-  for s in select nspname from pg_namespace where nspname !~ '^pg_' and nspname <> 'information_schema' loop
-    execute format('drop schema %I cascade', s);
-  end loop;
-end $$;
-create schema public;`;
-
-// DDL that creates pg_jsonschema itself; any other has the stub created first, as the sample's
-// first line does, so a CHECK may call jsonb_matches_schema either way.
-const CREATES_JSONSCHEMA = /\bcreate\s+extension\s+(?:if\s+not\s+exists\s+)?"?pg_jsonschema\b/i;
 
 /** The line and column of a character offset in `text`, as Postgres reports an error's position: 1-based, in characters. */
 function lineColumn(text: string, position: number): { line: number; column: number } {
@@ -71,14 +57,10 @@ function lineColumn(text: string, position: number): { line: number; column: num
   return { line: lines.length, column: lines.at(-1)!.length + 1 };
 }
 
-async function replaceSchema(ddl: string, id: number): Promise<FromWorker> {
+async function loadSchema(ddl: string, id: number): Promise<FromWorker> {
   const { pg, io, cache } = await load();
   try {
-    await pg.transaction(async (tx) => {
-      await tx.exec(EMPTY);
-      if (!CREATES_JSONSCHEMA.test(ddl)) await tx.exec('create extension pg_jsonschema');
-      await tx.exec(ddl);
-    });
+    await replaceSchema(pg, ddl);
   } catch (e) {
     const error = e as Error & { position?: string; code?: string };
     const position = Number(error.position);
@@ -105,7 +87,7 @@ async function pump() {
       const { ddl, id } = schema;
       schema = undefined;
       try {
-        const reply = await replaceSchema(ddl, id);
+        const reply = await loadSchema(ddl, id);
         postMessage(reply);
         if (reply.kind === 'schema' && reply.ok) waiting ??= last;
       } catch (e) {
@@ -117,8 +99,8 @@ async function pump() {
     waiting = undefined;
     last = sql;
     try {
-      const { engine, io, cache } = await load();
-      postMessage({ kind: 'result', result: await analyzeStatement(engine, io, cache, sql) } satisfies FromWorker);
+      const { engine, io, cache, version } = await load();
+      postMessage({ kind: 'result', result: await analyzeStatement(engine, io, cache, sql, undefined, version) } satisfies FromWorker);
     } catch (e) {
       postMessage({ kind: 'failed', message: String((e as Error)?.message ?? e) } satisfies FromWorker);
     }
@@ -128,8 +110,7 @@ async function pump() {
 }
 
 load().then(
-  async ({ pg }) => {
-    const version = (await pg.query<{ v: string }>("select current_setting('server_version') as v")).rows[0]!.v;
+  async ({ version }) => {
     postMessage({ kind: 'ready', label: `Postgres ${version.split('.')[0]} via PGlite` } satisfies FromWorker);
   },
   (e) => postMessage({ kind: 'failed', message: String((e as Error)?.message ?? e) } satisfies FromWorker),
