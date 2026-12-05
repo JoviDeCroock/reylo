@@ -99,7 +99,9 @@ fn script(sql: &str) -> Vec<String> {
             }
         }
     }
-    out.into_iter().filter(|s| !s.trim().is_empty()).collect()
+    // A part of comments alone, as a shrunk case's setup with no table left, is no statement: the
+    // server refuses it as an empty query.
+    out.into_iter().filter(|s| s.lines().any(|line| !line.trim().is_empty() && !line.trim_start().starts_with("--"))).collect()
 }
 
 fn first_word(sql: &str) -> String {
@@ -596,8 +598,9 @@ fn check(states: &[Http], analyzed: &[(String, String, Value)], reads: &HashMap<
                     // A column computed from a scalar subquery comes back without the `Nullable`
                     // where the subquery finds a row, and the analysis marks it so.
                     let loose = (column["folded"].as_bool() == Some(true)).then(|| types::parse(described).and_then(|d| types::without_null(&d)).map(|d| d.to_string())).flatten();
+                    let matched = matches!(&came, Some(came) if came.to_string() == described || loose.as_deref() == Some(came.to_string().as_str()));
                     match &came {
-                        Some(came) if came.to_string() == described || loose.as_deref() == Some(came.to_string().as_str()) => {
+                        _ if matched => {
                             held.insert((state, format!("type of {name}")));
                         }
                         // A column computed from a scalar subquery the server folded in takes its type
@@ -605,7 +608,7 @@ fn check(states: &[Http], analyzed: &[(String, String, Value)], reads: &HashMap<
                         _ if column["folded"].as_bool() == Some(true) => notes.push(format!("{file}: column {name} came back as a {ty}, typed {described} (with {}): it is computed from a scalar subquery, whose answer ClickHouse folds into its type", shown())),
                         _ => differed.push((state, format!("type of {name}"), format!("{file}: column {name} came back as a {ty}, typed {described} (with {})", shown()))),
                     }
-                    named.push(came);
+                    named.push((came, matched));
                 }
                 match (cardinality, rows.len()) {
                     ("one", n) if n != 1 => problems.push(format!("{file}: returned {n} row(s), typed one (with {})", shown())),
@@ -613,11 +616,15 @@ fn check(states: &[Http], analyzed: &[(String, String, Value)], reads: &HashMap<
                     _ => {}
                 }
                 for row in &rows {
-                    for ((value, column), came) in row.iter().zip(&columns).zip(&named) {
+                    for ((value, column), (came, matched)) in row.iter().zip(&columns).zip(&named) {
                         let name = column["name"].as_str().unwrap_or("?");
                         let nullable = column["nullable"].as_bool().unwrap_or(false);
                         if value.is_null() {
-                            if !nullable {
+                            // A NULL in a column that came back as another type than the analysis's,
+                            // a `Nullable` one, is that type's difference, which the check of the
+                            // type reports: a failure, or where another value of the parameters gives
+                            // the analysis's type on the same rows, the parameter's value it follows.
+                            if !nullable && *matched {
                                 problems.push(format!("{file}: column {name} holds NULL, typed non-null (with {})", shown()));
                             }
                             continue;
@@ -707,6 +714,7 @@ mod tests {
     #[test]
     fn a_script_s_statements_end_at_a_line_s_semicolon() {
         assert_eq!(script("CREATE TABLE t (\n  a UInt8\n) ENGINE = Memory;\nINSERT INTO t VALUES (1); \n\nSELECT ';' AS x"), ["CREATE TABLE t (\n  a UInt8\n) ENGINE = Memory", "INSERT INTO t VALUES (1)", "\nSELECT ';' AS x\n"]);
+        assert!(script("-- Drawn by reylo-oracle, then shrunk:\n-- with no table left\n").is_empty());
         assert_eq!(with_database("http://u:p@h:58123/?role=r", "d"), "http://u:p@h:58123/d?role=r");
         assert_eq!(port_of("http://u@h:8123/x"), Some(8123));
     }

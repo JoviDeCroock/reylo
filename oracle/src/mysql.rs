@@ -1144,12 +1144,20 @@ async fn check(server: &mut Server, state: &mut State<'_>, statements: &[(String
                             if returned.len() != columns.len() {
                                 problems.push(format!("{file}: typed with {} column(s), returned {} with ({shown})", columns.len(), returned.len()));
                             }
-                            for (col, returned) in columns.iter().zip(&returned) {
-                                let name = col["name"].as_str().unwrap_or("?");
-                                if returned.name != name {
-                                    problems.push(format!("{file}: column {name} came back named {} with ({shown})", returned.name));
+                            let names: Vec<&str> = columns.iter().map(|col| col["name"].as_str().unwrap_or("?")).collect();
+                            for (i, (col, came)) in columns.iter().zip(&returned).enumerate() {
+                                let name = names[i];
+                                // MySQL before 26.10 names a column by the alias of a later one where
+                                // both select the same expression of a derived table or a view and the
+                                // result goes through a temporary table (its bug 120918): the later
+                                // column keeps its alias, and the two come back under one name.
+                                let later = names.iter().zip(&returned).skip(i + 1).any(|(n, r)| *n == came.name && r.name == *n);
+                                if came.name != name && later {
+                                    notes.push(format!("{file}: column {name} came back named {} with ({shown}), the alias of a later column, which keeps it: MySQL's bug 120918, fixed in MySQL 26.10", came.name));
+                                } else if came.name != name {
+                                    problems.push(format!("{file}: column {name} came back named {} with ({shown})", came.name));
                                 }
-                                if let Some(why) = type_contradiction(&col["type"], returned.code, returned.charset) {
+                                if let Some(why) = type_contradiction(&col["type"], came.code, came.charset) {
                                     problems.push(format!("{file}: column {name} {why} with ({shown})"));
                                 }
                             }
