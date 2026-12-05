@@ -64,6 +64,9 @@ pub struct Report {
     pub empty_only: Vec<(String, String)>,
 }
 
+/// The REAL of extreme magnitude a SQLite pool holds in the edge state ([`sqlite_pool`]).
+const SQLITE_REAL_EDGE: f64 = 1e19;
+
 /// A seeded state: the edge state holds every pool whole, the plain state leaves out the values of
 /// extreme magnitude, and the empty state holds no row in any table.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -2204,8 +2207,11 @@ fn sqlite_pool(declared: &str, scenario: Scenario, autoincrement: bool) -> Vec<r
         out.extend([Blob(vec![0]), Blob(Vec::new())]);
     } else if t.contains("real") || t.contains("floa") || t.contains("doub") {
         out.extend([Real(1.5), Real(0.0), Real(-0.0)]);
+        // Past every integer, where a conversion to one saturates, and no further: SQLite answers
+        // NULL for a NaN (a documented limit), which arithmetic makes of an infinity (`inf - inf`,
+        // `inf * 0`), and a product of as many of these as a statement may multiply stays finite.
         if edges {
-            out.push(Real(1e308));
+            out.push(Real(SQLITE_REAL_EDGE));
         }
     } else if t.is_empty() {
         out.extend([Integer(1), Text("a".into())]);
@@ -2295,7 +2301,7 @@ fn empty_sqlite<D: SqliteDb + ?Sized>(db: &D, tables: &[SqliteTable], timeout_ms
 fn seed_sqlite<D: SqliteDb + ?Sized>(db: &D, tables: &[SqliteTable], scenario: Scenario, timeout_ms: u64, refused: &mut HashSet<(usize, usize)>) -> Result<Option<String>, String> {
     let quoted = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
     let mut out = Vec::new();
-    let mut fresh = 0i64;
+    let mut fresh = 0usize;
     for (t, table) in tables.iter().enumerate() {
         if table.rows != Rows::Inserted {
             continue;
@@ -2337,7 +2343,9 @@ fn seed_sqlite<D: SqliteDb + ?Sized>(db: &D, tables: &[SqliteTable], scenario: S
                         for column in failed {
                             if let Some(i) = columns.iter().position(|(n, _)| *n == column) {
                                 fresh += 1;
-                                row[i] = if columns[i].1.to_ascii_lowercase().contains("int") { rusqlite::types::Value::Integer(1000 + fresh) } else { rusqlite::types::Value::Text(format!("k{fresh}")) };
+                                // A value of the column's own type: a REAL key given text would hold
+                                // what its type does not promise, outside a STRICT table.
+                                row[i] = sqlite_fresh(&columns[i].1, 1000 + fresh);
                                 changed = true;
                             }
                         }
@@ -2522,6 +2530,20 @@ mod tests {
     }
 
     #[test]
+    fn a_key_refilled_after_a_unique_conflict_keeps_its_column_s_type() {
+        // 0.0 and -0.0 are one key, so the edge state refills one of them.
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("create table t (k real primary key, n int, s text unique)").unwrap();
+        let tables = sqlite_tables(&db).unwrap();
+        begin_seeded(&db, &tables, Scenario::Edges, 5000, &mut HashSet::new()).unwrap();
+        let kinds = |column: &str| -> Vec<String> { db.prepare(&format!("select distinct typeof({column}) from t")).unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect() };
+        assert!(kinds("k").iter().all(|k| k == "real" || k == "null"), "{:?}", kinds("k"));
+        assert!(kinds("s").iter().all(|k| k == "text" || k == "null"), "{:?}", kinds("s"));
+        // The refilled key is a REAL no pool holds.
+        assert!(db.query_row("select count(*) from t where k > 1000 and k < 1e10", [], |r| r.get::<_, i64>(0)).unwrap() >= 1);
+    }
+
+    #[test]
     fn the_plain_state_holds_no_extreme_value() {
         for (category, base) in [("N", "numeric"), ("D", "timestamptz"), ("T", "interval")] {
             let edges = pool(&column(category, base), Scenario::Edges);
@@ -2532,8 +2554,10 @@ mod tests {
         }
         assert!(sqlite_pool("INTEGER", Scenario::Edges, false).contains(&Integer(i64::MAX)));
         assert!(!sqlite_pool("INTEGER", Scenario::Plain, false).contains(&Integer(i64::MAX)));
-        assert!(sqlite_pool("REAL", Scenario::Edges, false).contains(&Real(1e308)));
-        assert!(!sqlite_pool("REAL", Scenario::Plain, false).contains(&Real(1e308)));
+        assert!(sqlite_pool("REAL", Scenario::Edges, false).contains(&Real(SQLITE_REAL_EDGE)));
+        assert!(!sqlite_pool("REAL", Scenario::Plain, false).contains(&Real(SQLITE_REAL_EDGE)));
+        // Sixteen of them multiply to a finite number, and the first past every integer.
+        assert!(SQLITE_REAL_EDGE.powi(16).is_finite() && SQLITE_REAL_EDGE > i64::MAX as f64);
     }
 
     #[test]
