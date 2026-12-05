@@ -1,0 +1,1 @@
+WITH w AS (SELECT CAST((SELECT toInt32(id) FROM named LIMIT 1) AS Int32) AS n) SELECT w.n FROM w

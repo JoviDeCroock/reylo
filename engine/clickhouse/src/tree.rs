@@ -352,6 +352,117 @@ impl<'a> Tree<'a> {
         out
     }
 
+    /// In the tree as the statement writes it, the item of a derived table's or a WITH query's
+    /// select list that an item of the query at `query` names, `d.n` or `n`: the one item, of the
+    /// one source the name can reach, that has its column's name as its alias or reads a column of
+    /// that name. `None` where the item names nothing so, a table's column may be the one it names,
+    /// or the name could reach several.
+    fn written_source(&self, query: usize, item: usize) -> Option<(usize, usize)> {
+        let field = |i: usize, key: &str| fields(self.nodes[i].1).into_iter().find(|(k, _)| *k == key).map(|(_, v)| v);
+        if self.kind(item) != "IDENTIFIER" {
+            return None;
+        }
+        let name = field(item, "identifier")?;
+        let (qualifier, column) = match name.rsplit_once('.') {
+            Some((qualifier, column)) => (Some(qualifier), column),
+            None => (None, name),
+        };
+        let sources = self.written_sources(query)?;
+        let mut found = Vec::new();
+        for (alias, source) in sources {
+            if qualifier.is_some_and(|q| q != alias) {
+                continue;
+            }
+            let source = source?;
+            let reads = |i: usize| field(i, "alias").map_or_else(|| self.kind(i) == "IDENTIFIER" && field(i, "identifier").is_some_and(|n| n.rsplit('.').next() == Some(column)), |alias| alias == column);
+            found.extend(self.written_items(source, 0)?.into_iter().filter(|&(_, i)| reads(i)));
+        }
+        match found[..] {
+            [one] => Some(one),
+            _ => None,
+        }
+    }
+
+    /// What the FROM of the query at `query` reads, in the tree as the statement writes it, by the
+    /// name it gives each: a derived table or a WITH query an identifier names, as its query, or a
+    /// table or a table function, which have columns the tree does not show, as none. A join's
+    /// condition reads names; it is no source.
+    fn written_sources(&self, query: usize) -> Option<Vec<(&'a str, Option<usize>)>> {
+        let field = |i: usize, key: &str| fields(self.nodes[i].1).into_iter().find(|(k, _)| *k == key).map(|(_, v)| v);
+        let join = self.section(query, "JOIN TREE")?;
+        let mut sources = Vec::new();
+        let mut j = join + 1;
+        while j < self.end(join) {
+            match self.kind(j) {
+                "QUERY" | "UNION" => sources.push((field(j, "alias").unwrap_or_default(), (self.kind(j) == "QUERY").then_some(j))),
+                "TABLE_FUNCTION" => sources.push((field(j, "alias").or_else(|| field(j, "table_function_name")).unwrap_or_default(), None)),
+                "IDENTIFIER" => sources.extend(field(j, "identifier").map(|named| (field(j, "alias").unwrap_or(named), self.cte(named)))),
+                _ if self.nodes[j].1 != "JOIN EXPRESSION" => {
+                    j += 1;
+                    continue;
+                }
+                _ => {}
+            }
+            j = self.end(j);
+        }
+        Some(sources)
+    }
+
+    /// The items of the query at `query`'s select list, in the tree as the statement writes it, one
+    /// per column it returns: a `*` stands for each item of the derived tables and WITH queries it
+    /// reads, in turn, and `d.*` for those of `d`'s. `None` where a `*` reaches a table or a table
+    /// function, or is a matcher of another kind (`COLUMNS(…)`, `* EXCEPT …`).
+    fn written_items(&self, query: usize, depth: usize) -> Option<Vec<(usize, usize)>> {
+        let mut out = Vec::new();
+        for item in self.listed(query, "PROJECTION")? {
+            if self.kind(item) != "MATCHER" {
+                out.push((query, item));
+                continue;
+            }
+            let fields = fields(self.nodes[item].1);
+            let qualifier = match fields[..] {
+                [("matcher_type", "ASTERISK")] => None,
+                [("matcher_type", "ASTERISK"), ("qualified_identifier", q)] => Some(q),
+                _ => return None,
+            };
+            if depth >= 32 || !self.children(item).is_empty() {
+                return None;
+            }
+            for (alias, source) in self.written_sources(query)? {
+                if qualifier.is_some_and(|q| q != alias) {
+                    continue;
+                }
+                out.extend(self.written_items(source?, depth + 1)?);
+            }
+        }
+        Some(out)
+    }
+
+    /// The WITH query of the name, where the tree has one alone.
+    fn cte(&self, name: &str) -> Option<usize> {
+        let found: Vec<usize> = (0..self.nodes.len()).filter(|&i| !self.names[i] && self.kind(i) == "QUERY" && fields(self.nodes[i].1).contains(&("cte_name", name))).collect();
+        match found[..] {
+            [one] => Some(one),
+            _ => None,
+        }
+    }
+
+    /// Whether `holds` holds of the item at `item` of the query at `query`, or of the item of a
+    /// derived table or a WITH query it names, followed as far as they go ([`Tree::written_source`]).
+    fn written(&self, query: usize, item: usize, holds: &dyn Fn(usize) -> bool) -> bool {
+        let (mut query, mut item) = (query, item);
+        for _ in 0..32 {
+            if holds(item) {
+                return true;
+            }
+            match self.written_source(query, item) {
+                Some(next) => (query, item) = next,
+                None => return false,
+            }
+        }
+        false
+    }
+
     fn section(&self, i: usize, name: &str) -> Option<usize> {
         self.children(i).into_iter().find(|&child| self.nodes[child].1 == name)
     }
@@ -721,8 +832,9 @@ pub fn folded(lines: &[&str]) -> Option<Vec<bool>> {
 /// subquery among what the item computes that is no argument of an `IN` or an `exists`. The server
 /// runs it as it describes the statement, and its answer types the item even where a parameter's
 /// value folds away the branch that holds it, which the resolved tree then no longer shows
-/// ([`folded`]). Of a set operation, an item where any of its queries' does. `None` where the lines
-/// are no such tree.
+/// ([`folded`]). An item that names a column of a derived table or a WITH query holds what that
+/// column's item holds ([`Tree::written_source`]). Of a set operation, an item where any of its
+/// queries' does. `None` where the lines are no such tree.
 pub fn written_subqueries(lines: &[&str]) -> Option<Vec<bool>> {
     const SETS: &[&str] = &["in", "notIn", "globalIn", "globalNotIn", "nullIn", "notNullIn", "globalNullIn", "globalNotNullIn", "exists"];
     let tree = Tree::read(lines, &[])?;
@@ -760,7 +872,7 @@ pub fn written_subqueries(lines: &[&str]) -> Option<Vec<bool>> {
     }
     let mut out: Option<Vec<bool>> = None;
     for q in queries {
-        let held: Vec<bool> = tree.listed(q, "PROJECTION")?.into_iter().map(holds).collect();
+        let held: Vec<bool> = tree.written_items(q, 0)?.into_iter().map(|(q, item)| tree.written(q, item, &holds)).collect();
         out = Some(match out {
             Some(before) if before.len() == held.len() => before.iter().zip(&held).map(|(a, b)| *a || *b).collect(),
             Some(_) => return None,
@@ -773,8 +885,10 @@ pub fn written_subqueries(lines: &[&str]) -> Option<Vec<bool>> {
 /// Which items of a SELECT's list are a `CAST` at their top as the statement writes them, from the
 /// tree the server builds before it reads any name (`EXPLAIN QUERY TREE run_passes = 0`), `::`
 /// included. The resolved tree may show a `CAST` at the top of one that is none as written: a `CASE`
-/// whose first branch the server folded in, whose type its other branches still decide. Of a set
-/// operation, an item where every one of its queries' is. `None` where the lines are no such tree.
+/// whose first branch the server folded in, whose type its other branches still decide. An item
+/// that names a column of a derived table or a WITH query is one where that column's item is
+/// ([`Tree::written_source`]). Of a set operation, an item where every one of its queries' is.
+/// `None` where the lines are no such tree.
 pub fn written_casts(lines: &[&str]) -> Option<Vec<bool>> {
     let tree = Tree::read(lines, &[])?;
     let mut queries = Vec::new();
@@ -788,7 +902,8 @@ pub fn written_casts(lines: &[&str]) -> Option<Vec<bool>> {
     }
     let mut out: Option<Vec<bool>> = None;
     for q in queries {
-        let cast: Vec<bool> = tree.listed(q, "PROJECTION")?.into_iter().map(|i| function(tree.nodes[i].1).is_some_and(|(name, _)| matches!(name, "CAST" | "_CAST"))).collect();
+        let cast_at = |i: usize| function(tree.nodes[i].1).is_some_and(|(name, _)| matches!(name, "CAST" | "_CAST"));
+        let cast: Vec<bool> = tree.written_items(q, 0)?.into_iter().map(|(q, item)| tree.written(q, item, &cast_at)).collect();
         out = Some(match out {
             Some(before) if before.len() == cast.len() => before.iter().zip(&cast).map(|(a, b)| *a && *b).collect(),
             Some(_) => return None,
@@ -1362,6 +1477,130 @@ mod tests {
         IDENTIFIER id: 28, identifier: system.one"#;
         assert_eq!(written_casts(&tree.lines().collect::<Vec<_>>()), Some(vec![true, false, true, false]));
         assert_eq!(written_casts(&["Expression"]), None);
+    }
+
+    #[test]
+    fn a_name_of_a_derived_table_s_or_a_with_query_s_column_reads_its_item() {
+        // WITH w AS (SELECT CAST((SELECT 4) AS UInt32) AS m) SELECT d.n, n AS n2, w.m, e.k, CASE WHEN 1 THEN CAST(1 AS Date) END AS b FROM (SELECT CAST((SELECT 3) AS UInt16) AS n) AS d, w, (SELECT CASE WHEN 1 = 1 THEN CAST(1 AS Date) WHEN 2 = 2 THEN (SELECT toDate('2024-01-02')) END AS k) AS e, as ClickHouse 26.9 parses it: `e.k` is a CASE whose first branch the server would fold into its CAST.
+        let tree = r#"QUERY id: 0
+  WITH
+    LIST id: 1, nodes: 1
+      QUERY id: 2, is_subquery: 1, is_cte: 1, cte_name: w
+        PROJECTION
+          LIST id: 3, nodes: 1
+            FUNCTION id: 4, alias: m, function_name: CAST, function_type: ordinary
+              ARGUMENTS
+                LIST id: 5, nodes: 2
+                  QUERY id: 6, is_subquery: 1
+                    PROJECTION
+                      LIST id: 7, nodes: 1
+                        CONSTANT id: 8, constant_value: UInt64_4, constant_value_type: UInt8
+                    JOIN TREE
+                      IDENTIFIER id: 9, identifier: system.one
+                  CONSTANT id: 10, constant_value: \'UInt32\', constant_value_type: String
+        JOIN TREE
+          IDENTIFIER id: 11, identifier: system.one
+  PROJECTION
+    LIST id: 12, nodes: 5
+      IDENTIFIER id: 13, identifier: d.n
+      IDENTIFIER id: 14, alias: n2, identifier: n
+      IDENTIFIER id: 15, identifier: w.m
+      IDENTIFIER id: 16, identifier: e.k
+      FUNCTION id: 17, alias: b, function_name: multiIf, function_type: ordinary
+        ARGUMENTS
+          LIST id: 18, nodes: 3
+            CONSTANT id: 19, constant_value: UInt64_1, constant_value_type: UInt8
+            FUNCTION id: 20, function_name: CAST, function_type: ordinary
+              ARGUMENTS
+                LIST id: 21, nodes: 2
+                  CONSTANT id: 22, constant_value: UInt64_1, constant_value_type: UInt8
+                  CONSTANT id: 23, constant_value: \'Date\', constant_value_type: String
+            CONSTANT id: 24, constant_value: NULL, constant_value_type: Nullable(Nothing)
+  JOIN TREE
+    CROSS JOIN id: 25
+      TABLE EXPRESSION
+        QUERY id: 26, alias: d, is_subquery: 1
+          PROJECTION
+            LIST id: 27, nodes: 1
+              FUNCTION id: 28, alias: n, function_name: CAST, function_type: ordinary
+                ARGUMENTS
+                  LIST id: 29, nodes: 2
+                    QUERY id: 30, is_subquery: 1
+                      PROJECTION
+                        LIST id: 31, nodes: 1
+                          CONSTANT id: 32, constant_value: UInt64_3, constant_value_type: UInt8
+                      JOIN TREE
+                        IDENTIFIER id: 33, identifier: system.one
+                    CONSTANT id: 34, constant_value: \'UInt16\', constant_value_type: String
+          JOIN TREE
+            IDENTIFIER id: 35, identifier: system.one
+      TABLE EXPRESSION
+        IDENTIFIER id: 36, identifier: w
+      TABLE EXPRESSION
+        QUERY id: 37, alias: e, is_subquery: 1
+          PROJECTION
+            LIST id: 38, nodes: 1
+              FUNCTION id: 39, alias: k, function_name: multiIf, function_type: ordinary
+                ARGUMENTS
+                  LIST id: 40, nodes: 5
+                    FUNCTION id: 41, function_name: equals, function_type: ordinary
+                      ARGUMENTS
+                        LIST id: 42, nodes: 2
+                          CONSTANT id: 43, constant_value: UInt64_1, constant_value_type: UInt8
+                          CONSTANT id: 44, constant_value: UInt64_1, constant_value_type: UInt8
+                    FUNCTION id: 45, function_name: CAST, function_type: ordinary
+                      ARGUMENTS
+                        LIST id: 46, nodes: 2
+                          CONSTANT id: 47, constant_value: UInt64_1, constant_value_type: UInt8
+                          CONSTANT id: 48, constant_value: \'Date\', constant_value_type: String
+                    FUNCTION id: 49, function_name: equals, function_type: ordinary
+                      ARGUMENTS
+                        LIST id: 50, nodes: 2
+                          CONSTANT id: 51, constant_value: UInt64_2, constant_value_type: UInt8
+                          CONSTANT id: 52, constant_value: UInt64_2, constant_value_type: UInt8
+                    QUERY id: 53, is_subquery: 1
+                      PROJECTION
+                        LIST id: 54, nodes: 1
+                          FUNCTION id: 55, function_name: toDate, function_type: ordinary
+                            ARGUMENTS
+                              LIST id: 56, nodes: 1
+                                CONSTANT id: 57, constant_value: \'2024-01-02\', constant_value_type: String
+                      JOIN TREE
+                        IDENTIFIER id: 58, identifier: system.one
+                    CONSTANT id: 59, constant_value: NULL, constant_value_type: Nullable(Nothing)
+          JOIN TREE
+            IDENTIFIER id: 60, identifier: system.one"#;
+        let lines: Vec<&str> = tree.lines().collect();
+        assert_eq!(written_casts(&lines), Some(vec![true, true, true, false, false]));
+        assert_eq!(written_subqueries(&lines), Some(vec![true, true, true, true, false]));
+        // SELECT *, d.*, 1 AS z FROM (SELECT CAST((SELECT 1) AS UInt8) AS n, 2 AS m) AS d: each `*`
+        // stands for `d`'s items.
+        let star = r#"QUERY id: 0
+  PROJECTION
+    LIST id: 1, nodes: 3
+      MATCHER id: 2, matcher_type: ASTERISK
+      MATCHER id: 3, matcher_type: ASTERISK, qualified_identifier: d
+      CONSTANT id: 4, alias: z, constant_value: UInt64_1, constant_value_type: UInt8
+  JOIN TREE
+    QUERY id: 5, alias: d, is_subquery: 1
+      PROJECTION
+        LIST id: 6, nodes: 2
+          FUNCTION id: 7, alias: n, function_name: CAST, function_type: ordinary
+            ARGUMENTS
+              LIST id: 8, nodes: 2
+                QUERY id: 9, is_subquery: 1
+                  PROJECTION
+                    LIST id: 10, nodes: 1
+                      CONSTANT id: 11, constant_value: UInt64_1, constant_value_type: UInt8
+                  JOIN TREE
+                    IDENTIFIER id: 12, identifier: system.one
+                CONSTANT id: 13, constant_value: \'UInt8\', constant_value_type: String
+          CONSTANT id: 14, alias: m, constant_value: UInt64_2, constant_value_type: UInt8
+      JOIN TREE
+        IDENTIFIER id: 15, identifier: system.one"#;
+        let lines: Vec<&str> = star.lines().collect();
+        assert_eq!(written_casts(&lines), Some(vec![true, false, true, false, false]));
+        assert_eq!(written_subqueries(&lines), Some(vec![true, false, true, false, false]));
     }
 
     /// The types of a statement's placeholders, by their numbers.

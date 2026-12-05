@@ -3,6 +3,10 @@ answer_of_none.sql: many () -> { n: String(UTF-8, ill-formed)? }
 case_branch.sql: many () -> { c: String(UTF-8, ill-formed)? }
 cast_answer.sql: many () -> { a: Int32[] }
 cast_branch.sql: many () -> { d: Date? }
+cast_branch_derived.sql: many () -> { n: Date? }
+cast_branch_star.sql: many () -> { n: Date? }
+cast_through_derived.sql: many () -> { n: Int32 }
+cast_through_with.sql: many () -> { n: Int32 }
 computed.sql: many () -> { n: UInt64? }
 low_cardinality.sql: many () -> { t: String(UTF-8, ill-formed)? }
 pruned_branch.sql: many (p: Int32[]) -> { d: Decimal(19,4)? }
