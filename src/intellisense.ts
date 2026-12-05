@@ -1,25 +1,26 @@
 // What the content mapper maps inside a `.sql` file's module, so that TypeScript answers for the
-// statement's output columns in the `.sql` file itself: each key of the query's row is mapped onto
-// where the statement writes its column's name, as the engine places it (engine/core/src/api.rs,
-// `Places`), which only the database's own parse gives. Nothing here reads the statement's text but
-// to compare a name the engine placed with the key.
+// statement's output columns in the `.sql` file itself: each key of the row, in the exported `Row`
+// and in the query's type alike (two declarations of one row), is mapped onto where the statement
+// writes its column's name, as the engine places it (engine/core/src/api.rs, `Places`), which only
+// the database's own parse gives. Nothing here reads the statement's text.
 //
-// - Go-to-definition on `user.email` opens `email` in the select list, and find-references (and its
-//   code lens) on `email` lists each TypeScript read of the key by name.
-// - An `AS` name is the statement's own, so a rename of the key renames it, together with each name
-//   in the statement that refers to it (`order by total`): each is lowered to a type-only read of the
-//   key, which TypeScript renames with the key. Where any of them is written other than as the key
-//   is (`"Total"`), or the name is a table's column, a rename leaves the statement as it is.
+// - Go-to-definition on `user.email` opens `email` in the select list, and find-references on
+//   `email` lists each TypeScript read of the key by name. Its code lens counts the reads of the
+//   query's row, which `.run()` gives, and the statement's own.
+// - Each name in the statement that refers to an `AS` name (`order by total`) is lowered to a
+//   type-only read of the key in both, so it is one of the key's references.
 //
-// Everything lowered is ambient (`declare const`), so nothing reaches emitted JavaScript.
+// Every segment is an Alias, which a rename does not cross: whether a new name means the same in the
+// statement is SQLite's to say (`where total > 1` reads a table's `total` before an `AS` name), and
+// TypeScript asks the mapper nothing about it. Everything lowered is ambient (`declare const`), so
+// nothing reaches emitted JavaScript.
 import type { Places } from "./engine.ts";
 
 /** `[virtualStart, virtualLength, originalStart, originalLength, kind, features]`, in UTF-8 bytes. */
 export type Mapping = [number, number, number, number, number, number];
 
-const VERBATIM = 0;
 const ALIAS = 2;
-const FEATURE = { hover: 1, definition: 8, references: 64, highlights: 128, rename: 256, codeLens: 524288 } as const;
+const FEATURE = { hover: 1, definition: 8, references: 64, highlights: 128, codeLens: 524288 } as const;
 const KEY = FEATURE.hover | FEATURE.definition | FEATURE.references | FEATURE.highlights | FEATURE.codeLens;
 const USE = FEATURE.hover | FEATURE.definition | FEATURE.references | FEATURE.highlights;
 
@@ -27,31 +28,37 @@ const USE = FEATURE.hover | FEATURE.definition | FEATURE.references | FEATURE.hi
 export type Key = { name: string; column: number; start: number; length: number; field: number };
 
 /**
- * The module `text`, which declares the query as `query`, with each name in `sql` that refers to an
- * `AS` name lowered after it, and the mappings of both.
+ * The module `text`, which declares the query as `query` and writes its row type at each of `rows`,
+ * with each name in the statement that refers to an `AS` name lowered after it, and the mappings of
+ * both.
  */
-export function lower(text: string, query: string, sql: string, keys: readonly Key[], places: Places | undefined): { text: string; mappings: Mapping[] } {
+export function lower(text: string, query: string, rows: readonly number[], keys: readonly Key[], places: Places | undefined): { text: string; mappings: Mapping[] } {
   const bytes = (s: string) => Buffer.byteLength(s);
-  const statement = Buffer.from(sql);
-  const written = ([start, end]: [number, number]) => statement.subarray(start, end).toString();
   const mappings: Mapping[] = [];
   let lowered = text;
   for (const key of keys) {
     const place = places?.columns[key.column];
     if (!place) continue;
-    const typed = text.slice(key.start, key.start + key.length);
-    const uses = place.uses ?? [];
-    const renames = place.alias === true && typed === key.name && [place.at, ...uses].every((span) => written(span) === typed);
-    const [kind, rename] = renames ? [VERBATIM, FEATURE.rename] : [ALIAS, 0];
-    mappings.push([bytes(text.slice(0, key.start)), bytes(typed), place.at[0], place.at[1] - place.at[0], kind, KEY | rename]);
-    // The rest of its field, for a references code lens, whose range is the whole field.
-    mappings.push([bytes(text.slice(0, key.start + key.length)), bytes(text.slice(key.start + key.length, key.start + key.field)), place.at[0], place.at[1] - place.at[0], ALIAS, FEATURE.codeLens]);
-    // The key's name inside its quotes, onto the name as the statement writes it.
+    const name = [place.at[0], place.at[1] - place.at[0]] as const;
+    rows.forEach((row, i) => {
+      const start = row + key.start;
+      // One code lens a name, the query's row's, which `.run()` gives: two on one name would each count half.
+      const lens = i === rows.length - 1;
+      mappings.push([bytes(text.slice(0, start)), bytes(text.slice(start, start + key.length)), ...name, ALIAS, lens ? KEY : USE]);
+      // The rest of its field, for the code lens, whose range is the whole field.
+      if (lens) mappings.push([bytes(text.slice(0, start + key.length)), bytes(text.slice(start + key.length, start + key.field)), ...name, ALIAS, FEATURE.codeLens]);
+    });
+    // A read of the key in each row type, its name inside its quotes onto the name as the statement
+    // writes it.
     const quoted = JSON.stringify(key.name);
-    for (const use of uses) {
-      const before = `declare const $${mappings.length}: (typeof ${query})["~reylo"]["element"][`;
-      mappings.push([bytes(lowered + before) + 1, bytes(quoted) - 2, use[0], use[1] - use[0], kind, USE | rename]);
-      lowered += `${before}${quoted}];\n`;
+    for (const use of place.uses ?? []) {
+      lowered += `declare const $${mappings.length}: [`;
+      [`Row`, `(typeof ${query})["~reylo"]["element"]`].forEach((type, i) => {
+        lowered += `${i ? ", " : ""}${type}[`;
+        mappings.push([bytes(lowered) + 1, bytes(quoted) - 2, use[0], use[1] - use[0], ALIAS, USE]);
+        lowered += `${quoted}]`;
+      });
+      lowered += "];\n";
     }
   }
   return { text: lowered, mappings };

@@ -104,8 +104,8 @@ export function queryModule(m: QueryModule): string {
   return queryModuleAt(m).text;
 }
 
-/** `queryModule`, with the name it declares the query under and where the query's row type (`m.row`) starts in it: the type a read of a column resolves to. */
-export function queryModuleAt(m: QueryModule): { text: string; name: string; rowAt: number } {
+/** `queryModule`, with the name it declares the query under and where each copy of its row type (`m.row`) starts in it: the exported `Row`'s, then the query's, which `.run()` gives. */
+export function queryModuleAt(m: QueryModule): { text: string; name: string; rows: [number, number] } {
   const name = queryName(m.fileName);
   const standard = standardQuery(m.columns, m.ordered);
   // The literal types go in the Query type directly rather than through the aliases, so a hover
@@ -147,5 +147,6 @@ export function queryModuleAt(m: QueryModule): { text: string; name: string; row
     ``,
   ];
   const start = head.join("\n") + "\n";
-  return { text: start + tail.join("\n"), name, rowAt: start.length + before.length };
+  const exported = head.slice(0, 2).join("\n").length + "\nexport type Row = ".length;
+  return { text: start + tail.join("\n"), name, rows: [exported, start.length + before.length] };
 }

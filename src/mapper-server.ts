@@ -148,10 +148,10 @@ export function mapperHandlers(): MapperHandlers {
       const emit = (compiled: string | undefined, paramsType: string, rowType: string, cardinality: string, names: string[], queryError = queryErrorType(dialect, undefined), columns?: string, ordered = false, keys: Key[] = []) => {
         const written = statementAfter(sql, leading);
         const notes = outcome.ok ? [...(outcome.analysis.notes ?? []), ...(outcome.unverified ? [`reylo: ${outcome.unverified}`] : [])].join("\n\n") : undefined;
-        const { text, name, rowAt } = queryModuleAt({ fileName: p.fileName, params: paramsType, row: rowType, cardinality, dialect, queryError, doc: docComment(leading.prose, written, notes), texts: { sql: compiled, raw: sql, names }, columns, ordered });
-        // The row's keys where the query's type holds them, the one `.run()` gives, so the one a
-        // read of a column resolves to (src/intellisense.ts).
-        const lowered = lower(text, name, sql, keys.map((k) => ({ ...k, start: rowAt + k.start })), outcome.ok ? outcome.analysis.places : undefined);
+        const { text, name, rows } = queryModuleAt({ fileName: p.fileName, params: paramsType, row: rowType, cardinality, dialect, queryError, doc: docComment(leading.prose, written, notes), texts: { sql: compiled, raw: sql, names }, columns, ordered });
+        // The row's keys in both its types, the exported `Row` and the query's, which `.run()` gives
+        // (src/intellisense.ts).
+        const lowered = lower(text, name, rows, keys, outcome.ok ? outcome.analysis.places : undefined);
         return { extension: ".ts" as const, ...reportDiagnostics(diagnostics), text: lowered.text, mappings: around(mapToStatement(text, sql), lowered.mappings) };
       };
 
