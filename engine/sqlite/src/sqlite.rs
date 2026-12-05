@@ -5649,6 +5649,9 @@ mod tests {
         assert_eq!(placed("select id as 'k' from users order by k"), "'k'@13 as k@37");
         // A compound's ORDER BY term SQLite tried against an arm and matched to another arm is no use.
         assert_eq!(placed("select email as name from users union all select lower(name) from users order by lower(name)"), "name@16 as");
+        // One SQLite tried against the first arm and kept is.
+        assert_eq!(placed("select name as x, lower(name) as lx from users union all select email, lower(email) from users order by lower(x)"), "x@15 as x@110, lx@33 as");
+        assert_eq!(placed("update users set name = :n where id = :id returning id, email"), "id@52, email@56");
         // Past the uses the engine keeps, an editor lists fewer.
         let many = format!("select name as n, email from users order by {}", vec!["n"; 300].join(", "));
         assert_eq!(placed(&many).matches(" n@").count(), 256);

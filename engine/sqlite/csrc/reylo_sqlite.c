@@ -41,8 +41,9 @@ static reylo_insert_select_fn reylo_insert_select_hook;
 static reylo_trigger_fn reylo_trigger_hook;
 static reylo_name_fn reylo_name_hook;
 static reylo_alias_fn reylo_alias_hook;
-/* How deep SQLite is in trying a compound's ORDER BY term against an arm, a match it may discard. */
-static int reylo_trying;
+/* How many names SQLite resolved to a result column's `AS` name (aliasHook, below), which SQLite's
+** own code sets back where it tries a compound's ORDER BY term against an arm that doesn't match. */
+static int gnUses;
 
 #include "sqlite3-patched.c"
 
@@ -84,7 +85,6 @@ static int gnNames;
 ** slot, none: an editor then lists fewer. */
 static const char *gUses[256];
 static int gUseAt[256];
-static int gnUses;
 static int gInView;             /* how many views' subqueries the walker is inside */
 static int gHeightDepth;        /* how many SELECTs selectHeight is inside */
 /* SQLite codes each arm of a compound inside the arm after it, so coding the first of 500 arms
@@ -300,7 +300,7 @@ static void nameHook(Parse *pParse, const char *zName, const Token *pName){
   gNameAt[gnNames++] = (int)(pName->z - pParse->zTail);
 }
 static void aliasHook(Parse *pParse, const char *zName, const Expr *pExpr){
-  if( pParse->nested || reylo_trying || pExpr->op!=TK_ID || !ExprUseWOfst(pExpr) || gnUses>=(int)(sizeof(gUses)/sizeof(gUses[0])) ) return;
+  if( pParse->nested || pExpr->op!=TK_ID || !ExprUseWOfst(pExpr) || gnUses>=(int)(sizeof(gUses)/sizeof(gUses[0])) ) return;
   gUses[gnUses] = zName;
   gUseAt[gnUses++] = pExpr->w.iOfst;
 }
@@ -1716,7 +1716,7 @@ static char *missingSchema(const char *zSql, const char *zMsg, int *piOfst, int 
 /* The version of the tree's format, reylo_sqlite_analyze's first member: TREE_VERSION in
 ** src/sqlite_tree.rs, which refuses a tree of another. A change to what either side reads or writes
 ** moves both. */
-#define REYLO_TREE_VERSION 8
+#define REYLO_TREE_VERSION 9
 
 /*
 ** Analyzes one statement against the schema DDL, with the host's scalar functions (azFn[i] taking

@@ -12,9 +12,9 @@
 # the offset of its `c` once SQLite resolves it (its parse leaves the `t.c` node at none); a result
 # column's `AS` name is handed over with its offset, which SQLite keeps nowhere; and so is each name
 # SQLite resolves to an `AS` name (`order by total`, and in WHERE, GROUP BY and HAVING), before it
-# replaces the name with a copy of the column's expression, except while SQLite tries a compound's
-# ORDER BY term against each arm in turn, whose matches it may throw away. All only while the hooks
-# are installed.
+# replaces the name with a copy of the column's expression; where SQLite tries a compound's ORDER BY
+# term against an arm and the arm doesn't match, the names it resolved trying are dropped again. All
+# only while the hooks are installed.
 # Every anchor must occur exactly once, so a SQLite upgrade that moves one fails loudly here.
 import sys
 src_path, out_path = sys.argv[1], sys.argv[2]
@@ -47,7 +47,7 @@ hooks = [
     ("       && sqlite3_stricmp(pEList->a[i].zEName, zCol)==0\n      ){\n        return i+1;\n",
      "       && sqlite3_stricmp(pEList->a[i].zEName, zCol)==0\n      ){\n        if( reylo_alias_hook ) reylo_alias_hook(pParse, pEList->a[i].zEName, pE);\n        return i+1;\n"),
     ("            iCol = resolveOrderByTermToExprList(pParse, pSelect, pDup);\n",
-     "            reylo_trying++;\n            iCol = resolveOrderByTermToExprList(pParse, pSelect, pDup);\n            reylo_trying--;\n"),
+     "            int nUses = gnUses;\n            iCol = resolveOrderByTermToExprList(pParse, pSelect, pDup);\n            if( iCol==0 ) gnUses = nUses;\n"),
 ]
 for old, new in hooks:
     n = src.count(old)
