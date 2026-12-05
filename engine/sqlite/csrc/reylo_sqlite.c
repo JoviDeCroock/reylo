@@ -774,8 +774,19 @@ static int refusesNull(Expr *p, Table *pTab, int iCol){
   if( x->op==TK_ID ) return sqlite3StrICmp(x->u.zToken, pTab->aCol[iCol].zCnName)==0;
   return 0;
 }
-/* The marks generatedRefusals keeps per column: a write of NULL to it fails a NOT NULL generated
-** column (REFUSED), and it is a generated column whose expression has been read (READ). */
+/* Whether a CHECK of the table refuses NULL in column iCol, by refusesNull. */
+static int checksRefuse(Table *pTab, int iCol){
+#ifndef SQLITE_OMIT_CHECK
+  int k;
+  for(k=0; pTab->pCheck && k<pTab->pCheck->nExpr; k++){
+    if( refusesNull(pTab->pCheck->a[k].pExpr, pTab, iCol) ) return 1;
+  }
+#endif
+  return 0;
+}
+
+/* The marks generatedRefusals keeps per column: a write of NULL to it fails a generated column
+** that refuses NULL (REFUSED), and it is a generated column whose expression has been read (READ). */
 #define GEN_REFUSED 1
 #define GEN_READ 2
 
@@ -856,9 +867,10 @@ static void strictInputs(Expr *p, Table *pTab, u8 *aMark, int *aStack, int *pnSt
   }
 }
 
-/* Per column of pTab, whether a write of NULL to it fails a NOT NULL generated column: one is NULL
-** wherever it is, directly or through the generated columns it reads in turn. Read once per table,
-** from each NOT NULL generated column, each generated column's expression at most once, so the
+/* Per column of pTab, whether a write of NULL to it fails a generated column that refuses NULL, by
+** its NOT NULL or by a CHECK that tests it IS NOT NULL: one is NULL wherever it is, directly or
+** through the generated columns it reads in turn. Read once per table, from each generated column
+** that refuses NULL, each generated column's expression at most once, so the
 ** time is linear in the table's expressions however wide or deep its chains. The caller frees
 ** the marks; 0 where the table has no generated column, or no memory, which marks nothing. */
 static u8 *generatedRefusals(Table *pTab){
@@ -872,7 +884,7 @@ static u8 *generatedRefusals(Table *pTab){
   memset(aMark, 0, pTab->nCol);
   for(g=0; g<pTab->nCol; g++){
     Column *pGen = &pTab->aCol[g];
-    if( (pGen->colFlags & COLFLAG_GENERATED)==0 || pGen->notNull==0 ) continue;
+    if( (pGen->colFlags & COLFLAG_GENERATED)==0 || (pGen->notNull==0 && !checksRefuse(pTab, g)) ) continue;
     aMark[g] |= GEN_READ;
     aStack[nStack++] = g;
   }
@@ -885,16 +897,10 @@ static u8 *generatedRefusals(Table *pTab){
 }
 
 /* Whether a write of NULL to column iCol fails a constraint other than its own NOT NULL: a CHECK
-** that tests it IS NOT NULL, or a NOT NULL generated column that is NULL wherever it is, which
-** aRefused, the table's generatedRefusals, marks. */
+** that tests it IS NOT NULL, or a generated column that refuses NULL and is NULL wherever it is,
+** which aRefused, the table's generatedRefusals, marks. */
 static int checkedNotNull(Table *pTab, int iCol, const u8 *aRefused){
-#ifndef SQLITE_OMIT_CHECK
-  int k;
-  for(k=0; pTab->pCheck && k<pTab->pCheck->nExpr; k++){
-    if( refusesNull(pTab->pCheck->a[k].pExpr, pTab, iCol) ) return 1;
-  }
-#endif
-  return aRefused!=0 && (aRefused[iCol] & GEN_REFUSED)!=0;
+  return checksRefuse(pTab, iCol) || (aRefused!=0 && (aRefused[iCol] & GEN_REFUSED)!=0);
 }
 
 /* Whether the table declares a constraint ON CONFLICT IGNORE (a NOT NULL, a UNIQUE or the PRIMARY

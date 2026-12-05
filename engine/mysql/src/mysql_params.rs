@@ -480,7 +480,7 @@ pub(crate) fn nullable(statement: &Statement, names: &Names, host: &Host, marked
         }
     }
     let rows = rows.unwrap_or_default();
-    let generated = refused_by(&rows);
+    let generated = refused_by(&rows, &checked);
     // Per table as the server names it: each column in lower case, whether it may hold NULL, and
     // whether it is INVISIBLE.
     let mut columns: HashMap<String, Vec<(String, bool, bool)>> = HashMap::new();
@@ -528,15 +528,16 @@ pub(crate) fn nullable(statement: &Statement, names: &Names, host: &Host, marked
     Some(out)
 }
 
-/// Per table, the columns (in lower case) a NULL in which a NOT NULL generated column refuses
-/// (error 1048, naming the generated column), from [`COLUMNS_QUERY`]'s rows: those its expression
-/// is NULL for wherever they are NULL ([`crate::mysql_nulls::nulls_with`]), through the generated
-/// columns it reads in turn. A column an expression reads otherwise, as through `coalesce`, may be
-/// NULL, and so may any column of an expression the parser does not read.
-fn refused_by(rows: &[Vec<serde_json::Value>]) -> HashMap<String, HashSet<String>> {
-    // Per table, each generated column's strict columns, and the NOT NULL generated columns.
+/// Per table, the columns (in lower case) a NULL in which a generated column refuses, by its NOT
+/// NULL (error 1048, naming the generated column) or by a CHECK of the table that tests it IS NOT
+/// NULL (`checked`, per table, [`refuses_null`]), from [`COLUMNS_QUERY`]'s rows: those its
+/// expression is NULL for wherever they are NULL ([`crate::mysql_nulls::nulls_with`]), through the
+/// generated columns it reads in turn. A column an expression reads otherwise, as through
+/// `coalesce`, may be NULL, and so may any column of an expression the parser does not read.
+fn refused_by(rows: &[Vec<serde_json::Value>], checked: &HashMap<String, Vec<String>>) -> HashMap<String, HashSet<String>> {
+    // Per table, each generated column's strict columns, and the generated columns that refuse NULL.
     let mut strict: HashMap<&str, HashMap<String, Vec<String>>> = HashMap::new();
-    let mut not_null: HashMap<&str, Vec<String>> = HashMap::new();
+    let mut refusing: HashMap<&str, Vec<String>> = HashMap::new();
     for row in rows {
         let (Some(table), Some(column), Some(nullable), Some(extra), Some(expression)) = (row.first().and_then(as_str), row.get(1).and_then(as_str), row.get(2).and_then(as_str), row.get(3).and_then(as_str), row.get(4).and_then(as_str)) else { continue };
         let extra = extra.to_ascii_uppercase();
@@ -546,13 +547,13 @@ fn refused_by(rows: &[Vec<serde_json::Value>]) -> HashMap<String, HashSet<String
         let read = crate::mysql::check_clause(expression).and_then(|text| crate::mysql::parse_expr(&text));
         let reads = read.map(|e| crate::mysql_nulls::nulls_with(&e).into_iter().filter_map(|parts| parts.last().cloned()).collect()).unwrap_or_default();
         let column = column.to_ascii_lowercase();
-        if nullable.eq_ignore_ascii_case("NO") {
-            not_null.entry(table).or_default().push(column.clone());
+        if nullable.eq_ignore_ascii_case("NO") || checked.get(table).is_some_and(|clauses| clauses.iter().any(|clause| refuses_null(clause, &column))) {
+            refusing.entry(table).or_default().push(column.clone());
         }
         strict.entry(table).or_default().insert(column, reads);
     }
     let mut out: HashMap<String, HashSet<String>> = HashMap::new();
-    for (table, generated) in not_null {
+    for (table, generated) in refusing {
         let reads = &strict[table];
         let mut refused: HashSet<String> = HashSet::new();
         let mut next: Vec<String> = generated.iter().flat_map(|g| reads[g].iter().cloned()).collect();

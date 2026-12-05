@@ -22,3 +22,6 @@ create table nullable_base (id int primary key, n int);
 create view nullable_view as select * from nullable_base;
 -- A CASE is NULL wherever a column is where each result it can give is: `ga`, `gb` and `gd` refuse a NULL `a`, `b` and `d` whichever WHEN holds, a NULL cast or not, and `gc`'s ELSE gives 0 for a NULL `c`.
 create table cased (id int primary key, a int, b int, c int, d int, ga int generated always as (case when a is null then null else a end) stored not null, gb int generated always as (case when b > 0 then b * 2 else b - 1 end) virtual not null, gc int generated always as (case when c is null then 0 else c end) virtual not null, gd int generated always as (case when d is null then cast(null as signed) else d end) virtual not null);
+-- A generated column a CHECK tests IS NOT NULL refuses NULL as a NOT NULL one does, so `a` and `b`
+-- refuse NULL; `c` reaches its column through `coalesce`, and the CHECK on `gd` tests no NULL.
+create table checked (id int primary key, a varchar(10), b int, c int, d varchar(10), ga varchar(12) generated always as (concat(a, 'x')) virtual, gb int generated always as (b * 2) stored, gc int generated always as (coalesce(c, 0)) virtual, gd varchar(12) generated always as (concat('y', d)) virtual, check (ga is not null), check (gb is not null and gb > -100), check (gc is not null), check (gd <> ''));
