@@ -1,3 +1,6 @@
+checked_child_insert.sql: none (x: text(¬NUL)?) -> {  }
+checked_child_update.sql: none (x: text(¬NUL)) -> {  }
+child_column_insert.sql: none (x: int4?) -> {  }
 child_column_update.sql: none (x: int4) -> {  }
 inherited_update.sql: none (x: int4) -> {  }
 loose_partition_insert.sql: none (k: int4?, x: int4?) -> {  }

@@ -6,7 +6,9 @@
 -- `gen_base`'s `g` is NOT NULL NO INHERIT, so its child `gen_child` takes NULL in `g` while
 -- `gen_base`'s own rows refuse it, and an UPDATE of `gen_base` reaches both: its `x` refuses NULL.
 -- `gen_kid` adds a NOT NULL generated column of its own over `gen_par`'s `x`, which an UPDATE of
--- `gen_par` reaches, so `x` refuses NULL there too.
+-- `gen_par` reaches, so `x` refuses NULL there too, but an INSERT into `gen_par` puts its row in
+-- `gen_par` alone, where `x` may be NULL. `gen_ckid`'s generated column refuses NULL by a CHECK,
+-- which counts as its NOT NULL would.
 create table gen_strict (k int, x int, g int generated always as (coalesce(x, 0)) stored not null) partition by list (k);
 create table gen_strict_one partition of gen_strict (g generated always as (x + 1) stored) for values in (1);
 create table gen_strict_rest partition of gen_strict default;
@@ -16,3 +18,5 @@ create table gen_base (x int, g int generated always as (x + 1) stored not null 
 create table gen_child () inherits (gen_base);
 create table gen_par (x int);
 create table gen_kid (g int generated always as (x + 1) stored not null) inherits (gen_par);
+create table gen_cpar (x text);
+create table gen_ckid (g text generated always as (upper(x)) stored check (g is not null)) inherits (gen_cpar);

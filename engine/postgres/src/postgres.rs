@@ -164,8 +164,10 @@ macro_rules! refuses_null_query { ($enforced:literal) => { concat!(
       WHERE c.oid OPERATOR(pg_catalog.=) ANY (SELECT r.oid FROM rels r) \
       UNION SELECT d.attrelid, d.attnum, t.oid FROM domains d JOIN pg_catalog.pg_type b ON b.oid OPERATOR(pg_catalog.=) d.oid \
         JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) b.typbasetype AND t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\"), \
-    tree(root, rel) AS (SELECT r.oid, r.oid FROM rels r UNION SELECT t.root, i.inhrelid FROM tree t JOIN pg_catalog.pg_inherits i ON i.inhparent OPERATOR(pg_catalog.=) t.rel), \
-    generated(root, name, not_null, checks, domains, expression) AS MATERIALIZED (SELECT DISTINCT t.root, d.attname::pg_catalog.text, \
+    tree(root, rel, routed) AS (SELECT r.oid, r.oid, true FROM rels r \
+      UNION SELECT t.root, i.inhrelid, t.routed AND p.relkind OPERATOR(pg_catalog.=) 'p'::pg_catalog.\"char\" FROM tree t \
+        JOIN pg_catalog.pg_inherits i ON i.inhparent OPERATOR(pg_catalog.=) t.rel JOIN pg_catalog.pg_class p ON p.oid OPERATOR(pg_catalog.=) t.rel), \
+    generated(root, name, not_null, checks, domains, expression, routed) AS MATERIALIZED (SELECT DISTINCT t.root, d.attname::pg_catalog.text, \
         d.attnotnull OR EXISTS (WITH RECURSIVE types(oid) AS (SELECT d.atttypid \
           UNION SELECT b.typbasetype FROM types y JOIN pg_catalog.pg_type b ON b.oid OPERATOR(pg_catalog.=) y.oid AND b.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\") \
           SELECT 1 FROM types y JOIN pg_catalog.pg_type o ON o.oid OPERATOR(pg_catalog.=) y.oid WHERE o.typnotnull), \
@@ -177,7 +179,7 @@ macro_rules! refuses_null_query { ($enforced:literal) => { concat!(
           UNION SELECT b.typbasetype FROM types y JOIN pg_catalog.pg_type b ON b.oid OPERATOR(pg_catalog.=) y.oid AND b.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\") \
           SELECT pg_catalog.pg_get_expr(k.conbin, '0'::pg_catalog.oid, true) FROM types y \
           JOIN pg_catalog.pg_constraint k ON k.contypid OPERATOR(pg_catalog.=) y.oid AND k.contype OPERATOR(pg_catalog.=) 'c'::pg_catalog.\"char\"), \
-        pg_catalog.pg_get_expr(e.adbin, e.adrelid, true) FROM tree t \
+        pg_catalog.pg_get_expr(e.adbin, e.adrelid, true), t.routed FROM tree t \
         JOIN pg_catalog.pg_class f ON f.oid OPERATOR(pg_catalog.=) t.rel AND f.relkind OPERATOR(pg_catalog.<>) ALL ('{f,p}'::pg_catalog.\"char\"[]) \
         JOIN pg_catalog.pg_attribute d ON d.attrelid OPERATOR(pg_catalog.=) t.rel AND d.attnum OPERATOR(pg_catalog.>) 0 AND NOT d.attisdropped \
           AND d.attgenerated OPERATOR(pg_catalog.<>) ''::pg_catalog.\"char\" \
@@ -193,10 +195,10 @@ macro_rules! refuses_null_query { ($enforced:literal) => { concat!(
       ARRAY(SELECT pg_catalog.pg_get_expr(k.conbin, '0'::pg_catalog.oid, true) FROM domains d \
         JOIN pg_catalog.pg_constraint k ON k.contypid OPERATOR(pg_catalog.=) d.oid AND k.contype OPERATOR(pg_catalog.=) 'c'::pg_catalog.\"char\" \
         WHERE d.attrelid OPERATOR(pg_catalog.=) a.attrelid AND d.attnum OPERATOR(pg_catalog.=) a.attnum), \
-      c.relkind OPERATOR(pg_catalog.=) ANY ('{v,m}'::pg_catalog.\"char\"[]), NULL::pg_catalog.text \
+      c.relkind OPERATOR(pg_catalog.=) ANY ('{v,m}'::pg_catalog.\"char\"[]), NULL::pg_catalog.text, NULL::pg_catalog.bool \
     FROM rels r JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) r.oid \
       JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) c.oid AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped \
-    UNION ALL SELECT r.name, NULL::pg_catalog.int4, g.name, g.not_null, g.checks, g.domains, false, g.expression \
+    UNION ALL SELECT r.name, NULL::pg_catalog.int4, g.name, g.not_null, g.checks, g.domains, false, g.expression, g.routed \
     FROM rels r JOIN generated g ON g.root OPERATOR(pg_catalog.=) r.oid"
 ) } }
 /// Whether each column of the named relations refuses null, for a parameter written to it
@@ -204,8 +206,10 @@ macro_rules! refuses_null_query { ($enforced:literal) => { concat!(
 /// its type's declared NOT NULL refuses it, or the relation is a view, whose columns say nothing
 /// of what the table or the rule or trigger behind it takes, the enforced CHECKs of the table that
 /// read the column, the CHECKs of every domain of its type, whether the relation is a view, and
-/// none)`; and beside them a row of the same for each generated column of every relation a write to
-/// it may put a row in, with no attnum, never a view, and last its expression, each CHECK and
+/// none, twice)`; and beside them a row of the same for each generated column of every relation a
+/// write to it may put a row in, with no attnum, never a view, then its expression and whether an
+/// INSERT can put a row there: the relation itself, and a partition, which an INSERT's rows are
+/// routed to, but not a child of plain inheritance, which only an UPDATE reaches; each CHECK and
 /// expression as the server prints it. A CHECK
 /// refuses null where it tests the column `IS NOT NULL` among its conjuncts ([`refuses_null`]); a
 /// NOT VALID one still checks every row written. A generated column that refuses null, by any of
@@ -1550,9 +1554,11 @@ impl<'a> Engine<'a> {
         let mut generated: HashMap<String, HashSet<String>> = HashMap::new();
         for row in refusing.unwrap_or_default() {
             // A generated column of the relation or of a partition or child of it, whose expression
-            // counts where the column refuses null as any column does.
+            // counts where the column refuses null as any column does, and where the statement can
+            // write a row there: an INSERT reaches no child of plain inheritance.
             if let (Some(relation), Some(Value::Null), Some(column), Some(not_null), Some(expression)) = (row.first().and_then(as_str), row.get(1), row.get(2).and_then(as_str), row.get(3).and_then(as_bool), row.get(7).and_then(as_str)) {
-                if refused(column, not_null, row.get(4), row.get(5)) {
+                let reached = row.get(8).and_then(as_bool) != Some(false) || parsed.statement != "insert";
+                if reached && refused(column, not_null, row.get(4), row.get(5)) {
                     generated.entry(relation.to_string()).or_default().insert(expression.to_string());
                 }
                 continue;
