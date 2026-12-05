@@ -1,46 +1,62 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import type { Catalog } from '../../../src/play-catalog.ts';
-import type { PlayResult } from '../../../src/play-result.ts';
 import { Wordmark } from '../../components/wordmark.tsx';
 import { AboutDialog, type About } from './about-dialog.tsx';
 import { ApiDialog, type ApiDocs } from './api-dialog.tsx';
+import { descriptorJson } from './descriptor-view.ts';
+import { changes, type Marks } from './diff.ts';
 import { ADVANCED, HARD_EXAMPLES } from './hard-examples.ts';
 import type { Editor, SchemaEditor } from './editor.ts';
 import type { Token } from './highlight.ts';
 import { decodeSchema, encodeSchema } from './schema-link.ts';
+import { isOn, toggle, type Edit } from './showcase.ts';
 
 /*
  * The playground, on the docs' /play (components/play.tsx) and in `reylo play` (lib/live/standalone.tsx):
- * a bar with the database's state, the query on the left with the examples at the top right of its
- * pane, and on the right the types Reylo infers for it, Params and Returns, over which "View schema"
- * slides the schema it runs against, as a card closed by its × or Escape. The page opens drawn with
- * what it was given, an example's types included; then it connects to what analyzes each statement
- * (the docs' worker, lib/live/worker.ts, or `reylo play`'s server) and loads the editor
- * (lib/live/editor.ts), and every edit is analyzed as it is typed. The address names the example,
- * `?example=`, or holds an edited query, `?q=`, to share. On the docs (`schemaEditable`), the schema
- * card's Edit turns it into an editor whose Apply replaces the worker's schema with the reader's own
- * DDL, and the address carries that schema too, `?schema=` (lib/live/schema-link.ts).
+ * a bar with the database's state; on the docs, a strip of examples under it (lib/live/showcase.ts);
+ * then three panes, as inference reads them: the schema, the query, and the types Reylo infers from
+ * the two, as TypeScript (Params and Returns) or as JSON, the statement's descriptor in Reylo Type
+ * Defs. Under the query, its example's edits, each a click that changes the query or the schema; and
+ * whatever an edit changes in the types flashes, as does the schema's changed line. The schema's
+ * tables the query reads are drawn full, the rest dimmed. Narrower, the schema and the query share
+ * the left pane as two tabs; on a phone the panes stack. The page opens drawn with what it was
+ * given, an example's types included; then it connects to what analyzes each statement (the docs'
+ * worker, lib/live/worker.ts, or `reylo play`'s server) and loads the editor (lib/live/editor.ts),
+ * and every edit is analyzed as it is typed. The address names the example, `?example=`, or holds an
+ * edited query, `?q=`, to share. On the docs (`schemaEditable`), the schema's Edit turns it into an
+ * editor whose Apply replaces the worker's schema with the reader's own DDL, and the address carries
+ * that schema too, `?schema=` (lib/live/schema-link.ts).
  */
 
-export type LiveResult = PlayResult;
+export type LiveResult = import('./analyze.ts').LiveResult;
+
+/** A statement with its types as the build drew them: an example, or an example with one of its edits made. */
+export type Built = {
+  sql: string;
+  result: LiveResult;
+  params?: Token[][];
+  returns: Token[][];
+};
 
 /** One of the docs' Inference examples, or one of the playground's own, with its types as the build drew them. */
-export type Example = {
+export type Example = Built & {
   /** The subsection's heading, or the playground example's title. */
   title: string;
   /** Its anchor on the main page, or the playground example's slug, which the address names: `?example=nested-fetching`. */
   slug: string;
-  sql: string;
   sqlTokens: Token[][];
-  result: LiveResult;
-  params?: Token[][];
-  returns: Token[][];
 };
 
 export type PlayData = {
   /** The schema, highlighted, or its text, highlighted once the highlighter loads. */
   schema: Token[][] | string;
   examples: Example[];
+  /** Each query edit of `edits` made on its example, typed, so a click shows its types at once. */
+  variants?: Built[];
+  /** The edits under the query, for the examples that have them (lib/live/showcase.ts). */
+  edits?: Edit[];
+  /** The slugs of the examples in the strip; every example is in its menu. */
+  featured?: string[];
   /** The slug of the example the page opens with; with no examples, the query it opens with is `query`. */
   start?: string;
   query?: string;
@@ -88,21 +104,47 @@ function styleObject(style: string): CSSProperties | undefined {
   return Object.fromEntries(style.split(';').filter(Boolean).map((d) => d.split(':') as [string, string])) as CSSProperties;
 }
 
-/** Highlighted lines as the docs draw a code block, each line's own indent as `--indent` for its hanging wrap. */
-function Lines({ lines }: { lines: Token[][] }) {
+/** A line's tokens, cut where a flash starts and ends, each new piece in a <mark> (lib/live/diff.ts). */
+function marked(line: Token[], ranges: [number, number][]): ReactNode[] {
+  const out: ReactNode[] = [];
+  let at = 0;
+  line.forEach((t, k) => {
+    const end = at + t.content.length;
+    const cuts = [at, end, ...ranges.flat().filter((c) => c > at && c < end)].sort((x, y) => x - y);
+    for (let c = 0; c < cuts.length - 1; c++) {
+      const [from, to] = [cuts[c]!, cuts[c + 1]!];
+      if (from === to) continue;
+      const text = t.content.slice(from - at, to - at);
+      const piece = (
+        <span key={`${k}-${from}`} style={styleObject(t.style)}>
+          {text}
+        </span>
+      );
+      out.push(ranges.some(([a, b]) => from >= a && to <= b) ? <mark key={`m${k}-${from}`} className="play-flash">{piece}</mark> : piece);
+    }
+    at = end;
+  });
+  return out;
+}
+
+/** Highlighted lines as the docs draw a code block, each line's own indent as `--indent` for its hanging wrap; with `marks`, what changed flashes, and with `dim`, the lines it names are drawn faint. */
+function Lines({ lines, marks, dim }: { lines: Token[][]; marks?: Marks; dim?: (n: number) => boolean }) {
   return (
     <pre>
       <code>
         {lines.map((line, n) => {
           const indent = /^ */.exec(line.map((t) => t.content).join(''))![0].length;
+          const mark = marks?.get(n);
           return (
             <Fragment key={n}>
-              <span className="line" style={indent ? ({ '--indent': `${indent}ch` } as CSSProperties) : undefined}>
-                {line.map((t, k) => (
-                  <span key={k} style={styleObject(t.style)}>
-                    {t.content}
-                  </span>
-                ))}
+              <span className="line" data-dim={dim?.(n) || undefined} style={indent ? ({ '--indent': `${indent}ch` } as CSSProperties) : undefined}>
+                {mark
+                  ? marked(line, mark)
+                  : line.map((t, k) => (
+                      <span key={k} style={styleObject(t.style)}>
+                        {t.content}
+                      </span>
+                    ))}
               </span>
               {n < lines.length - 1 ? '\n' : null}
             </Fragment>
@@ -113,19 +155,48 @@ function Lines({ lines }: { lines: Token[][] }) {
   );
 }
 
-function Code({ lines, className, children }: { lines?: Token[][]; className?: string; children?: ReactNode }) {
+function Code({ lines, marks, dim, className, children }: { lines?: Token[][]; marks?: Marks; dim?: (n: number) => boolean; className?: string; children?: ReactNode }) {
   return (
     <figure dir="ltr" className={`shiki shiki-themes github-light github-dark not-prose ${className ?? ''}`} style={SHIKI_VARS}>
-      {lines ? <Lines lines={lines} /> : children}
+      {lines ? <Lines lines={lines} marks={marks} dim={dim} /> : children}
     </figure>
   );
+}
+
+/** Plain lines, before the highlighter has loaded. */
+const plain = (text: string): Token[][] => text.split('\n').map((l) => [{ content: l, style: '' }]);
+
+/**
+ * The schema's lines, each by the table or type its `create` statement makes (a line before the
+ * first `create` by none), and the names the query reads: each table whose name it writes, and each
+ * type one of those tables' lines or the query names. The rest is drawn faint, so the schema shows
+ * what the types come from. A query that names no table dims nothing.
+ */
+function readLines(schema: string, sql: string): ((n: number) => boolean) | undefined {
+  const lines = schema.split('\n');
+  const owner: (string | undefined)[] = [];
+  const kinds = new Map<string, 'table' | 'type'>();
+  let current: string | undefined;
+  for (const line of lines) {
+    const m = /^\s*create\s+(?:or\s+replace\s+)?(?:unlogged\s+)?(table|type|view|materialized\s+view)\s+(?:if\s+not\s+exists\s+)?"?([\w.]+)"?/i.exec(line);
+    if (m) {
+      current = m[2]!.toLowerCase().replace(/^public\./, '');
+      kinds.set(current, /type/i.test(m[1]!) ? 'type' : 'table');
+    } else if (/^\s*create\s/i.test(line)) current = undefined;
+    owner.push(current);
+  }
+  const named = (text: string, name: string) => new RegExp(`(^|[^\\w.])"?${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"?(?![\\w])`, 'i').test(text);
+  const read = new Set([...kinds].filter(([name, kind]) => kind === 'table' && named(sql, name)).map(([name]) => name));
+  if (!read.size) return undefined;
+  const body = lines.filter((_, n) => owner[n] && read.has(owner[n])).join('\n');
+  for (const [name, kind] of kinds) if (kind === 'type' && (named(body, name) || named(sql, name))) read.add(name);
+  return (n) => !(owner[n] && read.has(owner[n]));
 }
 
 const Icon = ({ d, size = 16, stroke = 1.75 }: { d: string; size?: number; stroke?: number }) => (
   <svg viewBox="0 0 24 24" width={size} height={size} fill="none" stroke="currentColor" strokeWidth={stroke} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" dangerouslySetInnerHTML={{ __html: d }} />
 );
 const DOWN = '<path d="m6 9 6 6 6-6"/>';
-const CLOSE = '<path d="M18 6 6 18M6 6l12 12"/>';
 const EDIT = '<path d="M12 20h9"/><path d="M16.38 3.62a1 1 0 0 1 3 3L7.37 18.64a2 2 0 0 1-.86.5l-2.87.84a.5.5 0 0 1-.62-.62l.84-2.87a2 2 0 0 1 .5-.86z"/>';
 const TABLE = '<ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/>';
 const OUT = '<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>';
@@ -181,7 +252,8 @@ function grouped(examples: Example[]): [string, Example[]][] {
   return [...groups, ...(rest.length ? [['More', rest] as [string, Example[]]] : [])].filter(([, items]) => items.length);
 }
 
-function ExamplePicker({ examples, current, onPick }: { examples: Example[]; current?: string; onPick(example: Example): void }) {
+/** Every example, grouped, in a menu; its button names the example shown where the strip does not, else `label`. */
+function ExamplePicker({ examples, current, label, onPick }: { examples: Example[]; current?: string; label: string; onPick(example: Example): void }) {
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(0);
   const root = useRef<HTMLDivElement>(null);
@@ -207,13 +279,10 @@ function ExamplePicker({ examples, current, onPick }: { examples: Example[]; cur
     setOpen(false);
     onPick(e);
   };
-  const title = examples.find((e) => e.slug === current)?.title;
   return (
     <div className="play-picker" ref={root}>
-      <button type="button" className="play-button" aria-haspopup="listbox" aria-expanded={open} data-open={open || undefined} onClick={() => setOpen(!open)}>
-        <span className="play-picker-label" data-custom={title ? undefined : true}>
-          {title ?? 'Pick an example query'}
-        </span>
+      <button type="button" className="play-pill play-picker-button" aria-haspopup="listbox" aria-expanded={open} data-open={open || undefined} onClick={() => setOpen(!open)}>
+        <span className="play-picker-label play-ink">{label}</span>
         <Icon d={DOWN} />
       </button>
       {open && (
@@ -313,21 +382,61 @@ function schemaDiagnostics(failure: SchemaFailure | undefined) {
   return [{ message, code: 0, source: code ? `postgres(${code})` : 'postgres', line, column, endLine: line, endColumn: column }];
 }
 
-export function PlayApp({ data, connect, theme, labels, home, github, api, about, pitch, schemaEditable = false }: { data: PlayData; connect(): Channel; theme: Theme; labels: Labels; home: string; github: string; api: ApiDocs; about: About; /** One line on what Reylo is, centred in the bar: the docs' playground, which a reader may reach knowing nothing of it. */ pitch?: ReactNode; /** The schema card can be edited: the docs' playground, never `reylo play`, which reads the project's own database. */ schemaEditable?: boolean }) {
+/** The schema's line height in its pane, in pixels (play.css), for scrolling a table into view. */
+const SCHEMA_LINE = 20;
+
+/** What the types pane shows of a result, as text: what an edit's flash compares. */
+type Shown = { params: string; returns: string; json?: string };
+
+/** The two panes the left column holds where it is too narrow for three (play.css): the query, or the schema. */
+type Tab = 'query' | 'schema';
+
+function Tabs({ tab, onTab }: { tab: Tab; onTab(tab: Tab): void }) {
+  return (
+    <div className="play-tabs" role="group" aria-label="Left pane">
+      {(['query', 'schema'] as const).map((t) => (
+        <button
+          key={t}
+          type="button"
+          className="play-tab"
+          aria-pressed={tab === t}
+          onClick={(e) => {
+            // Each pane draws these buttons in its head and the other pane is hidden: the focus moves to the same button in the pane now shown.
+            const focused = document.activeElement === e.currentTarget;
+            onTab(t);
+            if (focused) requestAnimationFrame(() => document.querySelector<HTMLElement>(`.${t === 'query' ? 'play-query' : 'play-schema-pane'} .play-tab[aria-pressed='true']`)?.focus());
+          }}
+        >
+          {t === 'query' ? 'Query' : 'Schema'}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/** An analysis's time, as the types pane's head shows it. */
+const timing = (ms: number) => `${ms < 10 ? ms.toFixed(1) : Math.round(ms)} ms`;
+
+export function PlayApp({ data, connect, theme, labels, home, github, api, about, pitch, schemaEditable = false }: { data: PlayData; connect(): Channel; theme: Theme; labels: Labels; home: string; github: string; api: ApiDocs; about: About; /** One line on what Reylo is, centred in the bar: the docs' playground, which a reader may reach knowing nothing of it. */ pitch?: ReactNode; /** The schema can be edited: the docs' playground, never `reylo play`, which reads the project's own database. */ schemaEditable?: boolean }) {
   const [apiOpen, setApiOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
   // One object per page's data: the effects below depend on it.
   const first = useMemo(() => data.examples.find((e) => e.slug === data.start) ?? { sql: data.query ?? '', result: nothing(data.query ?? ''), slug: undefined }, [data]);
+  // Every statement the build typed: the examples, and each with one of its edits made.
+  const builds = useMemo<Built[]>(() => [...data.examples, ...(data.variants ?? [])], [data]);
   const [sql, setSql] = useState(first.sql);
   // The example the reader picked, or the address names: none at first, though the editor opens on one.
   const [example, setExample] = useState<string | undefined>(undefined);
+  // The example whose edits are offered under the query: the last one shown, though the reader has typed since.
+  const [base, setBase] = useState<string | undefined>(first.slug);
   const [result, setResult] = useState<LiveResult>(first.result);
   // The last answer without errors, whose types stay up, dimmed, while the query has an error.
   const [good, setGood] = useState<LiveResult>(first.result);
   const [status, setStatus] = useState<Status>({ kind: 'loading' });
-  const [schemaOpen, setSchemaOpen] = useState(false);
-  const viewSchema = useRef<HTMLButtonElement>(null);
-  const closeSchema = useRef<HTMLButtonElement>(null);
+  const [tab, setTab] = useState<Tab>('query');
+  const [view, setView] = useState<'ts' | 'json'>('ts');
+  // Whether the reader has done anything yet: until then, once the engine is ready, the first edit is pointed out.
+  const [touched, setTouched] = useState(false);
   const [highlight, setHighlight] = useState<{ fn: (text: string, lang: 'sql' | 'ts') => Token[][] }>();
   const [editing, setEditing] = useState(false);
   const editorElement = useRef<HTMLDivElement>(null);
@@ -337,12 +446,21 @@ export function PlayApp({ data, connect, theme, labels, home, github, api, about
   // When the reader last typed, and an answer with errors waiting for them to pause.
   const lastEdit = useRef(0);
   const pending = useRef<ReturnType<typeof setTimeout>>(undefined);
+  // The flash: what the reader saw before their edit, whether the change came from one (a picked example flashes nothing), and what changed, by pane.
+  const seen = useRef<Shown>(undefined);
+  const armed = useRef(false);
+  const [marks, setMarks] = useState<{ params?: Marks; returns?: Marks; json?: Marks; n: number }>({ n: 0 });
+  // The schema's own, which only a change to the schema replaces: the types' answer to it comes after, and must not cut its flash short.
+  const [schemaMarks, setSchemaMarks] = useState<{ marks?: Marks; n: number }>({ n: 0 });
+  const schemaScroll = useRef<HTMLDivElement>(null);
 
   // The schema: the sample's text; the reader's own once the tab's database holds it; a link's while
-  // it loads; and the card's editor, with the DDL last sent, the failure it met and its address.
+  // it loads; and the editor, with the DDL last sent, the failure it met and its address.
   const sampleSchema = useMemo(() => (typeof data.schema === 'string' ? data.schema : data.schema.map((line) => line.map((t) => t.content).join('')).join('\n')), [data]);
   const [ownSchema, setOwnSchema] = useState<string>();
   const [linkLoading, setLinkLoading] = useState(false);
+  // A link's schema, read from the address, drawn while the tab's database loads it.
+  const [linkDdl, setLinkDdl] = useState<string>();
   const custom = ownSchema !== undefined || linkLoading;
   // The same, for the editor's callbacks: an example's types from the build hold for the sample only.
   const customRef = useRef(false);
@@ -354,8 +472,11 @@ export function PlayApp({ data, connect, theme, labels, home, github, api, about
   const schemaEditor = useRef<SchemaEditor>(undefined);
   // What the editor opens with: the schema shown, or the DDL of a link that failed.
   const schemaDraft = useRef<string>(undefined);
-  const schemaSent = useRef<{ id: number; ddl: string }>({ id: 0, ddl: '' });
+  // `edit`: a chip or Reset to sample sent it, so its changed lines flash; `chip`: a chip made it from the sample, so picking another example may put the sample back.
+  const schemaSent = useRef<{ id: number; ddl: string; edit?: boolean; chip?: boolean }>({ id: 0, ddl: '' });
   const schemaParam = useRef<string>(undefined);
+  // The schema an edit's chip made, which picking another example puts back to the sample.
+  const chipSchema = useRef<string>(undefined);
   const catalog = useRef(data.catalog);
   const loaded = useRef<{ editor: typeof import('./editor.ts'); core: Parameters<typeof import('./editor.ts').createEditor>[2] }>(undefined);
 
@@ -372,6 +493,7 @@ export function PlayApp({ data, connect, theme, labels, home, github, api, about
       if (schemaParam.current) url.searchParams.set('schema', schemaParam.current);
       history.replaceState(history.state, '', url);
       setExample(named?.slug);
+      if (named) setBase(named.slug);
     },
     [data],
   );
@@ -392,8 +514,12 @@ export function PlayApp({ data, connect, theme, labels, home, github, api, about
     }
     if (start !== first.sql) {
       setSql(start);
-      setExample(data.examples.find((e) => e.sql === start)?.slug);
-      const built = data.examples.find((e) => e.sql === start);
+      const shown = data.examples.find((e) => e.sql === start);
+      setExample(shown?.slug);
+      // A link to an example with one of its edits made offers that example's edits, so a click undoes it.
+      const edited = shown ? undefined : (data.edits ?? []).find((edit) => edit.target === 'query' && data.examples.some((e) => e.slug === edit.example && isOn(edit, e.sql, start)));
+      setBase(shown?.slug ?? edited?.example);
+      const built = builds.find((e) => e.sql === start);
       if (built && !linked) {
         setResult(built.result);
         setGood(built.result);
@@ -436,6 +562,7 @@ export function PlayApp({ data, connect, theme, labels, home, github, api, about
       decodeSchema(linked).then(
         (ddl) => {
           if (cancelled) return;
+          setLinkDdl(ddl);
           sendSchema(w, ddl);
           w.postMessage({ sql: latest.current });
         },
@@ -446,7 +573,7 @@ export function PlayApp({ data, connect, theme, labels, home, github, api, about
           customRef.current = false;
           setLinkLoading(false);
           setSchemaFailure({ message: "The address's schema could not be read." });
-          setSchemaOpen(true);
+          setTab('schema');
           remember(latest.current);
           w.postMessage({ sql: latest.current });
         },
@@ -461,9 +588,11 @@ export function PlayApp({ data, connect, theme, labels, home, github, api, about
       editor.current = e.createEditor(editorElement.current, latest.current, core, catalog.current, (text) => {
         latest.current = text;
         lastEdit.current = performance.now();
+        armed.current = true;
+        setTouched(true);
         setSql(text);
-        // An example's types are known from the build until the tab's own answer comes.
-        const built = customRef.current ? undefined : data.examples.find((x) => x.sql === text);
+        // A statement the build typed shows its types at once, until the tab's own answer comes.
+        const built = customRef.current ? undefined : builds.find((x) => x.sql === text);
         if (built) {
           setResult(built.result);
           setGood(built.result);
@@ -475,7 +604,8 @@ export function PlayApp({ data, connect, theme, labels, home, github, api, about
       const view = editor.current.view;
       requestAnimationFrame(() => {
         view.requestMeasure();
-        view.focus();
+        // A phone's keyboard would cover the page the moment it opens: the editor waits for a tap there.
+        if (!matchMedia('(pointer: coarse)').matches) view.focus();
         view.dispatch({ selection: { anchor: view.state.doc.length } });
       });
     });
@@ -488,10 +618,10 @@ export function PlayApp({ data, connect, theme, labels, home, github, api, about
     };
   }, [data, first, remember, connect]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // DDL for the worker, whose answer, by its id, onSchema takes.
-  function sendSchema(channel: Channel | undefined, ddl: string) {
+  // DDL for the worker, whose answer, by its id, onSchema takes; `edit` where an edit's chip sent it, so its changed lines flash.
+  function sendSchema(channel: Channel | undefined, ddl: string, edit = false, chip = false) {
     const id = schemaSent.current.id + 1;
-    schemaSent.current = { id, ddl };
+    schemaSent.current = { id, ddl, edit, chip };
     setApplying(true);
     channel?.postMessage({ schema: ddl, id });
   }
@@ -500,7 +630,7 @@ export function PlayApp({ data, connect, theme, labels, home, github, api, about
   const onSchema = useRef<(m: Extract<FromChannel, { kind: 'schema' }>) => void>(() => {});
   onSchema.current = (m) => {
     if (m.id !== schemaSent.current.id) return;
-    const { ddl } = schemaSent.current;
+    const { ddl, edit, chip } = schemaSent.current;
     document.documentElement.removeAttribute(SCHEMA_LINK);
     setApplying(false);
     const fromLink = linkLoading;
@@ -516,21 +646,24 @@ export function PlayApp({ data, connect, theme, labels, home, github, api, about
         schemaParam.current = undefined;
         schemaDraft.current = ddl;
         setSchemaEditing(true);
-        setSchemaOpen(true);
+        setTab('schema');
         remember(latest.current);
       }
       return;
     }
+    const before = ownSchema ?? sampleSchema;
     const sample = ddl.trim() === sampleSchema.trim();
     setOwnSchema(sample ? undefined : ddl);
+    chipSchema.current = chip && !sample ? ddl : undefined;
     customRef.current = !sample;
     setSchemaFailure(undefined);
     setSchemaEditing(false);
+    if (edit) setSchemaMarks((x) => ({ marks: changes(before, ddl), n: x.n + 1 }));
     catalog.current = m.catalog;
     editor.current?.setCatalog(m.catalog);
     // The types of the schema before are gone: an example's from the build on the sample, else `…`
     // until the worker's answer, which it is already working on.
-    const built = sample ? data.examples.find((e) => e.sql === latest.current) : undefined;
+    const built = sample ? builds.find((e) => e.sql === latest.current) : undefined;
     setResult(built?.result ?? nothing(latest.current));
     setGood(built?.result ?? nothing(latest.current));
     if (sample) {
@@ -545,7 +678,7 @@ export function PlayApp({ data, connect, theme, labels, home, github, api, about
     }
   };
 
-  // The card's editor, while the reader edits the schema: it opens on the schema shown, or the DDL a link failed with.
+  // The schema's editor, while the reader edits the schema: it opens on the schema shown, or the DDL a link failed with.
   useEffect(() => {
     const parent = schemaEditorElement.current;
     if (!schemaEditing || !parent || !loaded.current) return;
@@ -556,7 +689,7 @@ export function PlayApp({ data, connect, theme, labels, home, github, api, about
     ed.setDiagnostics(schemaDiagnostics(schemaFailure));
     requestAnimationFrame(() => {
       ed.view.requestMeasure();
-      if (parent.closest('[data-open]')) ed.view.focus();
+      ed.view.focus();
     });
     return () => {
       ed.view.destroy();
@@ -564,21 +697,19 @@ export function PlayApp({ data, connect, theme, labels, home, github, api, about
     };
   }, [schemaEditing, highlight]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  useEffect(() => {
-    if (!schemaOpen) return;
-    const escape = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
-      setSchemaOpen(false);
-      viewSchema.current?.focus({ focusVisible: false } as FocusOptions);
-    };
-    document.addEventListener('keydown', escape);
-    return () => document.removeEventListener('keydown', escape);
-  }, [schemaOpen]);
-
   const pick = (e: Example) => {
+    armed.current = false;
+    seen.current = undefined;
+    setMarks((x) => ({ n: x.n }));
+    setTouched(true);
+    setBase(e.slug);
+    setTab('query');
+    // A schema an edit's chip made belongs to the example it was offered for.
+    if ((chipSchema.current !== undefined && ownSchema === chipSchema.current) || (applying && schemaSent.current.chip)) sendSchema(worker.current, sampleSchema);
     if (editor.current) {
       editor.current.setText(e.sql);
-      editor.current.view.focus();
+      armed.current = false;
+      if (!matchMedia('(pointer: coarse)').matches) editor.current.view.focus();
     } else {
       latest.current = e.sql;
       setSql(e.sql);
@@ -590,27 +721,96 @@ export function PlayApp({ data, connect, theme, labels, home, github, api, about
     }
   };
 
+  // An edit's chip: the query's or the schema's text with the edit made, or undone where it is made.
+  const schemaText = ownSchema ?? (linkLoading ? linkDdl : undefined) ?? (typeof data.schema === 'string' ? data.schema : undefined);
+  const schemaNow = schemaText ?? sampleSchema;
+  const edits = (data.edits ?? []).filter((e) => e.example === base);
+  // What an edit acts on: its example's query as written, or the sample schema; and the text it reads now.
+  const original = (edit: Edit) => (edit.target === 'query' ? data.examples.find((e) => e.slug === edit.example)?.sql ?? '' : sampleSchema);
+  const reading = (edit: Edit) => (edit.target === 'query' ? sql : schemaNow);
+  const chip = (edit: Edit) => {
+    setTouched(true);
+    const next = toggle(edit, original(edit), reading(edit));
+    if (next === undefined) return;
+    armed.current = true;
+    // A chip's schema is the sample with its edit made, which picking another example puts back.
+    if (edit.target === 'schema') return sendSchema(worker.current, next, true, true);
+    if (editor.current) editor.current.setText(next);
+    else {
+      latest.current = next;
+      setSql(next);
+      const built = custom ? undefined : builds.find((x) => x.sql === next);
+      setResult(built?.result ?? nothing(next));
+      setGood(built?.result ?? nothing(next));
+      worker.current?.postMessage({ sql: next });
+      remember(next);
+    }
+  };
+
   // An empty editor has no types to show, only a dash in their place.
   const blank = sql.trim() === '';
-  // The types shown: the statement's own, or while it has an error the last good ones, dimmed. An
-  // example's come from the build until the tab's own answer replaces them, and any other's are
-  // highlighted once the highlighter has loaded.
+  // The types shown: the statement's own, or while it has an error the last good ones, dimmed. A
+  // statement the build typed shows those until the tab's own answer replaces them, and any other's
+  // are highlighted once the highlighter has loaded.
   const failing = result.diagnostics.length > 0;
   const shown = failing ? good : result;
-  const built = custom ? undefined : data.examples.find((e) => e.result === shown);
+  const built = custom ? undefined : builds.find((e) => e.result === shown);
   const typeLines = (text: string | undefined, fromBuild: Token[][] | undefined) => (built ? fromBuild : text && highlight ? highlight.fn(text, 'ts') : undefined);
   const params = typeLines(shown.params, built?.params);
   const returns = typeLines(shown.returns, built?.returns);
-  const initialLines = data.examples.find((e) => e.sql === sql)?.sqlTokens ?? sql.split('\n').map((l) => [{ content: l, style: '' }]);
-  const schemaText = ownSchema ?? (typeof data.schema === 'string' ? data.schema : undefined);
-  const schemaLines = schemaText === undefined ? (data.schema as Token[][]) : highlight ? highlight.fn(schemaText, 'sql') : schemaText.split('\n').map((l) => [{ content: l, style: '' }]);
+  const json = useMemo(() => (shown.descriptor ? descriptorJson(shown.descriptor) : undefined), [shown]);
+  const jsonLines = json === undefined ? undefined : highlight ? highlight.fn(json, 'ts') : plain(json);
+  const initialLines = data.examples.find((e) => e.sql === sql)?.sqlTokens ?? plain(sql);
+  const schemaLines = schemaText === undefined ? (data.schema as Token[][]) : highlight ? highlight.fn(schemaText, 'sql') : plain(schemaText);
+  const dim = useMemo(() => readLines(schemaNow, sql), [schemaNow, sql]);
+
+  // What changed in the types since the reader's last look, flashed: on an edit or a chip, never on a picked example.
+  useEffect(() => {
+    if (failing || blank || !shown.returns) return;
+    const now: Shown = { params: shown.params ?? 'void', returns: shown.returns, json };
+    const before = seen.current;
+    seen.current = now;
+    if (!armed.current || !before) return;
+    const next = {
+      params: changes(before.params, now.params),
+      returns: changes(before.returns, now.returns),
+      json: before.json !== undefined && now.json !== undefined ? changes(before.json, now.json) : undefined,
+    };
+    if (next.params.size || next.returns.size || next.json?.size) setMarks((x) => ({ ...next, n: x.n + 1 }));
+  }, [shown, json]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // A picked example's tables in view in the schema: the first line the query reads, near the pane's top.
+  useEffect(() => {
+    const pane = schemaScroll.current;
+    if (!pane || !dim) return;
+    const lines = schemaNow.split('\n');
+    const at = lines.findIndex((_, n) => !dim(n));
+    const top = at * SCHEMA_LINE;
+    // Only where it is out of view: a table already on screen stays where the reader saw it.
+    if (at >= 0 && (top < pane.scrollTop || top > pane.scrollTop + pane.clientHeight - 4 * SCHEMA_LINE)) pane.scrollTo({ top: Math.max(0, top - SCHEMA_LINE), behavior: 'smooth' });
+  }, [base, tab]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // The docs' playground links its page, which opens this query and schema, and names its sample schema without
   // spelling it out; `reylo play`'s page is on this machine alone, so the issue carries the project's schema instead.
   const report = () => reportUrl(github, sql, schemaEditable && !custom ? undefined : schemaText, shown, schemaEditable ? pageLink(sql) : undefined);
 
+  // The other view of the types, with nothing flashing: what an edit changed was shown in the view it was made in.
+  const showAs = (next: 'ts' | 'json') => {
+    setView(next);
+    setMarks((x) => ({ n: x.n + 1 }));
+  };
+
+  const featured = (data.featured ?? []).map((slug) => data.examples.find((e) => e.slug === slug)).filter((e): e is Example => !!e);
+  // The example the query is, as written: the one the page opens on counts, though the address doesn't name it.
+  const current = example ?? data.examples.find((e) => e.sql === sql)?.slug;
+  const inStrip = featured.some((e) => e.slug === current);
+  const ready = status.kind === 'ready';
+  const live = !built && shown.ms > 0 && !failing && !blank;
+  // The JSON view where the answers carry a descriptor: the docs' worker and build, never `reylo play`'s server.
+  const hasJson = data.examples.some((e) => e.result.descriptor !== undefined) || shown.descriptor !== undefined;
+
   return (
-    <div id="nd-page" className="play">
+    <div id="nd-page" className="play" data-tab={tab}>
       {schemaEditable && <script dangerouslySetInnerHTML={{ __html: schemaLinkScript }} />}
       <header className="play-bar">
         <a href={home} className="play-brand" aria-label="Reylo">
@@ -637,12 +837,93 @@ export function PlayApp({ data, connect, theme, labels, home, github, api, about
       </header>
       <ApiDialog api={api} open={apiOpen} onClose={() => setApiOpen(false)} />
       <AboutDialog about={about} open={aboutOpen} onClose={() => setAboutOpen(false)} />
+      {data.examples.length > 0 && (
+        <nav className="play-strip" aria-label="Examples">
+          <span className="play-label play-strip-label">Examples</span>
+          <div className="play-pills">
+            {featured.map((e) => (
+              <button key={e.slug} type="button" className="play-pill" aria-pressed={e.slug === current} onClick={() => pick(e)}>
+                <span className="play-ink">{e.title}</span>
+              </button>
+            ))}
+          </div>
+          <ExamplePicker examples={data.examples} current={current} label={!inStrip && current ? data.examples.find((e) => e.slug === current)!.title : 'All examples'} onPick={pick} />
+        </nav>
+      )}
       <main className="play-main">
+        <section className="play-pane play-schema-pane" aria-label="Schema">
+          <div className="play-pane-head">
+            <Tabs tab={tab} onTab={setTab} />
+            <span className="play-label play-pane-label">Schema</span>
+            {custom && !schemaEditing && <span className="play-schema-tag">Yours</span>}
+            <span className="play-grow" />
+            {schemaEditable && !schemaEditing && (
+              <>
+                {ownSchema !== undefined && (
+                  <button type="button" className="play-button play-button-plain" disabled={applying} onClick={() => sendSchema(worker.current, sampleSchema, true)}>
+                    Reset to sample
+                  </button>
+                )}
+                <button type="button" className="play-button" disabled={!editing || linkLoading} onClick={() => setSchemaEditing(true)}>
+                  <Icon d={EDIT} size={14} />
+                  Edit
+                </button>
+              </>
+            )}
+            {schemaEditing && (
+              <>
+                <button
+                  type="button"
+                  className="play-button play-button-plain"
+                  onClick={() => {
+                    setSchemaEditing(false);
+                    setSchemaFailure(undefined);
+                  }}
+                >
+                  Cancel
+                </button>
+                <button type="button" className="play-button play-button-primary" disabled={applying} title={/Mac|iP/.test(navigator.platform) ? 'Apply (⌘↵)' : 'Apply (Ctrl+Enter)'} onClick={() => schemaEditor.current && sendSchema(worker.current, schemaEditor.current.text())}>
+                  {applying ? 'Applying…' : 'Apply'}
+                </button>
+              </>
+            )}
+          </div>
+          {schemaFailure && (
+            <p className="play-schema-error" role="alert">
+              <span className="play-dot" aria-hidden="true" />
+              <span>
+                {schemaFailure.line ? `Line ${schemaFailure.line}: ` : ''}
+                {schemaFailure.message}
+                <span className="play-schema-kept">{ownSchema !== undefined ? 'Your previous schema is still loaded.' : 'The sample schema is still loaded.'}</span>
+              </span>
+            </p>
+          )}
+          {schemaEditing ? (
+            <div
+              className="play-scroll play-editor play-schema-editor"
+              onPointerDown={(e) => {
+                const view = schemaEditor.current?.view;
+                if (!view || view.contentDOM.contains(e.target as Node)) return;
+                e.preventDefault();
+                view.focus();
+                const at = view.posAtCoords({ x: e.clientX, y: e.clientY });
+                view.dispatch({ selection: { anchor: at ?? view.state.doc.length } });
+              }}
+            >
+              <Code className="play-code">
+                <div ref={schemaEditorElement} className="play-editor-host" />
+              </Code>
+            </div>
+          ) : (
+            <div className="play-scroll play-schema-scroll" ref={schemaScroll} data-applying={applying || undefined} data-linked={(linkLoading && linkDdl !== undefined) || undefined}>
+              <Code key={schemaMarks.n} lines={schemaLines} marks={schemaMarks.marks} dim={dim} />
+            </div>
+          )}
+        </section>
         <section className="play-pane play-query" aria-label="Query">
           <div className="play-pane-head">
-            <span className="play-label">Query</span>
-            <span className="play-grow" />
-            {data.examples.length > 0 && <ExamplePicker examples={data.examples} current={example} onPick={pick} />}
+            <Tabs tab={tab} onTab={setTab} />
+            <span className="play-label play-pane-label">Query</span>
           </div>
           <div
             className="play-scroll play-editor"
@@ -662,35 +943,60 @@ export function PlayApp({ data, connect, theme, labels, home, github, api, about
               <div ref={editorElement} className="play-editor-host" hidden={!editing} />
             </Code>
           </div>
+          {edits.length > 0 && (
+            <div className="play-edits" role="group" aria-label="Try an edit">
+              <span className="play-label">Try an edit</span>
+              {edits.map((edit, n) => {
+                const on = isOn(edit, original(edit), reading(edit));
+                const unusable = toggle(edit, original(edit), reading(edit)) === undefined || (edit.target === 'schema' && (!schemaEditable || !ready || applying || schemaEditing || linkLoading));
+                return (
+                  <button key={edit.label} type="button" className="play-chip" aria-pressed={on} disabled={unusable} data-nudge={(n === 0 && ready && !touched) || undefined} onClick={() => chip(edit)}>
+                    {edit.target === 'schema' && <Icon d={TABLE} size={13} />}
+                    <span className="play-ink">{edit.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </section>
-        <aside className="play-pane play-side" aria-label="Inferred types and schema">
-          {/* At the pane's top right, on the line of the Params label, taking no row of its own. */}
-          <div className="play-side-actions">
-            <button
-              type="button"
-              ref={viewSchema}
-              className="play-button"
-              aria-expanded={schemaOpen}
-              aria-controls="play-schema"
-              onClick={() => {
-                setSchemaOpen(true);
-                // Keys go to the card (Escape, Tab to its ×), with no focus ring drawn for a click.
-                requestAnimationFrame(() => closeSchema.current?.focus({ preventScroll: true, focusVisible: false } as FocusOptions));
-              }}
-            >
-              <Icon d={TABLE} />
-              View schema
-            </button>
+        <aside className="play-pane play-side" aria-label="Inferred types">
+          <div className="play-pane-head play-types-head">
+            {hasJson && <div className="play-tabs" role="group" aria-label="Types as">
+              <button type="button" className="play-tab" aria-pressed={view === 'ts'} onClick={() => showAs('ts')}>
+                TypeScript
+              </button>
+              <button type="button" className="play-tab" aria-pressed={view === 'json'} onClick={() => showAs('json')}>
+                JSON
+              </button>
+            </div>}
+            {!hasJson && <span className="play-label">Types</span>}
+            <span className="play-grow" />
+            {live && (
+              <span className="play-ms" key={shown.sql} title="How long Reylo took to infer these types, in this tab">
+                {timing(shown.ms)}
+              </span>
+            )}
           </div>
           <div className="play-scroll play-types" data-stale={failing || undefined} data-built={built ? '' : undefined}>
-            <div className="play-row">
-              <span className="play-label">Params</span>
-              {blank ? <p className="play-none">—</p> : shown.params === undefined ? <Code lines={voidLines} /> : params ? <Code lines={params} /> : <p className="play-none">…</p>}
-            </div>
-            <div className="play-row">
-              <span className="play-label">Returns</span>
-              {blank ? <p className="play-none">—</p> : returns ? <Code lines={returns} /> : <p className="play-none">…</p>}
-            </div>
+            {view === 'ts' ? (
+              <>
+                <div className="play-row">
+                  <span className="play-label">Params</span>
+                  {blank ? <p className="play-none">—</p> : shown.params === undefined ? <Code key={`p${marks.n}`} lines={voidLines} marks={marks.params} /> : params ? <Code key={`p${marks.n}`} lines={params} marks={marks.params} /> : <p className="play-none">…</p>}
+                </div>
+                <div className="play-row">
+                  <span className="play-label">Returns</span>
+                  {blank ? <p className="play-none">—</p> : returns ? <Code key={`r${marks.n}`} lines={returns} marks={marks.returns} /> : <p className="play-none">…</p>}
+                </div>
+              </>
+            ) : (
+              <div className="play-row">
+                {blank ? <p className="play-none">—</p> : jsonLines ? <Code key={`j${marks.n}`} lines={jsonLines} marks={marks.json} /> : <p className="play-none">…</p>}
+                <p className="play-json-note">
+                  The same inferred types as JSON in <a href="https://reylo.dev/docs/typedefs">Reylo Type Defs</a>.
+                </p>
+              </div>
+            )}
             {failing && (
               <p className="play-types-error">
                 <span className="play-dot" aria-hidden="true" />
@@ -714,87 +1020,6 @@ export function PlayApp({ data, connect, theme, labels, home, github, api, about
               </a>
             </p>
           )}
-          {/* The schema: a card that slides in over the whole pane, closed by its × or Escape. */}
-          <section id="play-schema" className="play-schema" data-open={schemaOpen || undefined} aria-label="Schema" inert={!schemaOpen}>
-            <div className="play-schema-head">
-              <button
-                type="button"
-                ref={closeSchema}
-                className="play-x"
-                aria-label="Close the schema"
-                onClick={() => {
-                  setSchemaOpen(false);
-                  viewSchema.current?.focus({ focusVisible: false } as FocusOptions);
-                }}
-              >
-                <Icon d={CLOSE} size={18} stroke={1.5} />
-              </button>
-              <span className="play-label">Schema</span>
-              {custom && !schemaEditing && <span className="play-schema-tag">Yours</span>}
-              <span className="play-grow" />
-              {schemaEditable && !schemaEditing && (
-                <>
-                  {ownSchema !== undefined && (
-                    <button type="button" className="play-button play-button-plain" disabled={applying} onClick={() => sendSchema(worker.current, sampleSchema)}>
-                      Reset to sample
-                    </button>
-                  )}
-                  <button type="button" className="play-button" disabled={!editing || linkLoading} onClick={() => setSchemaEditing(true)}>
-                    <Icon d={EDIT} size={14} />
-                    Edit
-                  </button>
-                </>
-              )}
-              {schemaEditing && (
-                <>
-                  <button
-                    type="button"
-                    className="play-button play-button-plain"
-                    onClick={() => {
-                      setSchemaEditing(false);
-                      setSchemaFailure(undefined);
-                    }}
-                  >
-                    Cancel
-                  </button>
-                  <button type="button" className="play-button play-button-primary" disabled={applying} title={/Mac|iP/.test(navigator.platform) ? 'Apply (⌘↵)' : 'Apply (Ctrl+Enter)'} onClick={() => schemaEditor.current && sendSchema(worker.current, schemaEditor.current.text())}>
-                    {applying ? 'Applying…' : 'Apply'}
-                  </button>
-                </>
-              )}
-            </div>
-            {schemaFailure && (
-              <p className="play-schema-error" role="alert">
-                <span className="play-dot" aria-hidden="true" />
-                <span>
-                  {schemaFailure.line ? `Line ${schemaFailure.line}: ` : ''}
-                  {schemaFailure.message}
-                  <span className="play-schema-kept">{ownSchema !== undefined ? 'Your previous schema is still loaded.' : 'The sample schema is still loaded.'}</span>
-                </span>
-              </p>
-            )}
-            {schemaEditing ? (
-              <div
-                className="play-scroll play-editor play-schema-editor"
-                onPointerDown={(e) => {
-                  const view = schemaEditor.current?.view;
-                  if (!view || view.contentDOM.contains(e.target as Node)) return;
-                  e.preventDefault();
-                  view.focus();
-                  const at = view.posAtCoords({ x: e.clientX, y: e.clientY });
-                  view.dispatch({ selection: { anchor: at ?? view.state.doc.length } });
-                }}
-              >
-                <Code className="play-code">
-                  <div ref={schemaEditorElement} className="play-editor-host" />
-                </Code>
-              </div>
-            ) : (
-              <div className="play-scroll">
-                <Code lines={schemaLines} />
-              </div>
-            )}
-          </section>
         </aside>
       </main>
     </div>
