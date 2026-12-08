@@ -373,6 +373,8 @@ echo "postgres://localhost:5432/$db"
 
 Hover over a query to see its types and the associated SQL statement. If a filter or join has no [serving index](/docs/cli#reylo-lint), the hover notes it without failing the type check.
 
+On SQLite, go-to-definition on a row property jumps to that column in the `.sql` file. Find references and code lenses on a SQL column show its TypeScript reads and reused aliases, marking unread columns `0 references`.
+
 ```sql tab="get_user.sql" dialect="postgres,mysql,sqlite,sqlserver" errors
 select id, nmae, email
 from users
