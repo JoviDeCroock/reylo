@@ -26,13 +26,13 @@ const TYPE = FEATURE.definition | FEATURE.typeDefinition | FEATURE.implementatio
 /** A key of the row type: its column's name and output column, and where it starts in the module, how long it is and how long its field is (`total: number;`). */
 export type Key = { name: string; column: number; start: number; length: number; field: number };
 
-/** The mappings of each key of the row type, which the module `text` writes at each of `rows`, onto its column's place. */
-export function rowKeys(text: string, rows: readonly number[], keys: readonly Key[], places: Places | undefined): Mapping[] {
+/** The mappings of each key of the row type, which the module `text` writes at each of `rows`, onto its column's place. A place outside the statement's `size` bytes is left out: TypeScript drops a file's whole map for one segment outside it. */
+export function rowKeys(text: string, rows: readonly number[], keys: readonly Key[], places: Places | undefined, size: number): Mapping[] {
   const bytes = (s: string) => Buffer.byteLength(s);
   const mappings: Mapping[] = [];
   for (const key of keys) {
     const place = places?.[key.column];
-    if (!place) continue;
+    if (!place || !(0 <= place.at[0] && place.at[0] < place.at[1] && place.at[1] <= size)) continue;
     const name = [place.at[0], place.at[1] - place.at[0]] as const;
     rows.forEach((row, i) => {
       const start = row + key.start;

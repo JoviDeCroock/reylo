@@ -158,7 +158,7 @@ export function mapperHandlers(): MapperHandlers {
         const { text, rows } = queryModuleAt({ fileName: p.fileName, params: paramsType, row: rowType, cardinality, dialect, queryError, doc: docComment(leading.prose, written, notes), texts: { sql: compiled, raw: sql, names }, columns, ordered });
         // The row's keys in both its types, the exported `Row` and the query's, which `.run()` gives
         // (src/intellisense.ts).
-        const keyed = rowKeys(text, rows, keys, outcome.ok ? outcome.analysis.places : undefined);
+        const keyed = rowKeys(text, rows, keys, outcome.ok ? outcome.analysis.places : undefined, size);
         return { extension: ".ts" as const, ...reportDiagnostics(diagnostics), text, mappings: around(mapToStatement(text, sql), keyed) };
       };
 
