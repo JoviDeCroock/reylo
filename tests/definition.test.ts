@@ -118,10 +118,12 @@ for (const [dialect, setup] of Object.entries(tables)) {
     const root = project();
     const database = dialect === "postgres" ? await postgresDatabase("reylo_definition", setup) : dialect === "mysql" ? await mysqlDatabase("reylo_definition", setup) : undefined;
     if (database) writeFileSync(join(root, ".env"), `DATABASE_URL=${database.url}\n`);
-    // `heading` and `total` are the statement's own names, and `body` the table's column, read through its source's alias.
-    const statement = "select p.title as heading, count(*) as total, p.body\nfrom posts p\ngroup by p.title, p.body\norder by total desc\n";
+    // `heading` and `total` are the statement's own names, `body` the table's column, read through its
+    // source's alias, and `first` a JSON object, whose keys are typed too.
+    const object = dialect === "postgres" ? "json_build_object" : "json_object";
+    const statement = `select p.title as heading, count(*) as total, p.body, ${object}('id', min(p.id)) as first\nfrom posts p\ngroup by p.title, p.body\norder by total desc\n`;
     writeFileSync(join(root, "queries", "headings.sql"), statement);
-    const reads = `import headings from "@/queries/headings.sql";\nexport const lines = async (db: any) => (await headings.run(db)).map((r) => \`\${r.heading}: \${r.total} \${r.body}\`);\nimport type { Row as Heading } from "@/queries/headings.sql";\nexport const format = (r: Heading) => r.heading;\n`;
+    const reads = `import headings from "@/queries/headings.sql";\nexport const lines = async (db: any) => (await headings.run(db)).map((r) => \`\${r.heading}: \${r.total} \${r.body} \${r.first?.id}\`);\nimport type { Row as Heading } from "@/queries/headings.sql";\nexport const format = (r: Heading) => r.heading;\n`;
     writeFileSync(join(root, "reads.ts"), reads);
     const tsconfig = JSON.parse(readFileSync(join(root, "tsconfig.json"), "utf8"));
     writeFileSync(join(root, "tsconfig.json"), JSON.stringify({ ...tsconfig, include: ["reads.ts"] }));
@@ -163,8 +165,11 @@ for (const [dialect, setup] of Object.entries(tables)) {
       const heading = spot(sql, "as heading", 3, "heading");
       const total = spot(sql, "as total", 3, "total");
       const body = spot(sql, "p.body", 2, "body");
+      const first = spot(sql, "as first", 3, "first");
       assert.deepEqual(named(await lsp.request("textDocument/definition", at("reads.ts", "r.total", 2))), [total]);
       assert.deepEqual(named(await lsp.request("textDocument/definition", at("reads.ts", "r.body", 2))), [body]);
+      // A key inside a column's type opens the column's name.
+      assert.deepEqual(named(await lsp.request("textDocument/definition", at("reads.ts", "first?.id", 7))), [first]);
       // The exported `Row` is the same row: its keys open the same names.
       assert.deepEqual(named(await lsp.request("textDocument/definition", at("reads.ts", "r.heading;", 2))), [heading]);
       // From the statement, a name lists where TypeScript reads its key, through `.run()` or a value
@@ -174,12 +179,14 @@ for (const [dialect, setup] of Object.entries(tables)) {
       assert.deepEqual(await lsp.request("textDocument/definition", at(sql, "from posts", 1)), []);
       // A new name may mean another column to the database (on SQLite, a table's, which WHERE reads
       // before an `AS` name), so a rename edits no statement, from either side.
-      assert.ok(edits(await lsp.request("textDocument/rename", { ...at("reads.ts", "r.heading", 2), newName: "title" })).every((edit) => edit.startsWith("reads.ts:")));
+      const renamed = edits(await lsp.request("textDocument/rename", { ...at("reads.ts", "r.heading", 2), newName: "title" }));
+      assert.ok(renamed.length > 0 && renamed.every((edit) => edit.startsWith("reads.ts:")), renamed.join("\n"));
       assert.equal(await lsp.request("textDocument/prepareRename", at(sql, "as total", 4)), undefined);
 
       const lenses: { range: Range; data: unknown }[] = await lsp.request("textDocument/codeLens", { textDocument: { uri: uri(sql) } });
       const counted = await Promise.all(lenses.map(async (lens) => `${named([{ uri: uri(sql), range: lens.range }])[0]}: ${(await lsp.request("codeLens/resolve", lens)).command.title}`));
-      // The reads through `.run()`: a lens counts one declaration's.
+      // The reads through `.run()`: a lens counts one declaration's. A JSON object's column has none,
+      // which its own keys' lenses would crowd.
       assert.deepEqual(counted, [`${heading}: 1 reference`, `${total}: 1 reference`, `${body}: 1 reference`]);
     } finally {
       await lsp.close();

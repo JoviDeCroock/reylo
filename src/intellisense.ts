@@ -4,9 +4,10 @@
 // writes its column's name, as the engine reads it off the statement's syntax tree in every dialect
 // (engine/core/src/reading.rs, `places`). Nothing here reads the statement's text.
 //
-// Go-to-definition on `user.email` opens `email` in the select list, and find-references on `email`
-// lists each TypeScript read of the key by name. Its code lens counts the reads of the query's row,
-// which `.run()` gives.
+// Go-to-definition on `user.email` opens `email` in the select list, and so does one on a key inside
+// the column's type (`user.author.name`, a JSON object's). Find-references on `email` lists each
+// TypeScript read of the key by name, and its code lens counts the reads of the query's row, which
+// `.run()` gives.
 //
 // Every segment is an Alias, which a rename does not cross: whether a new name means the same in the
 // statement is the database's to say (on SQLite, `where total > 1` reads a table's `total` before an
@@ -17,8 +18,10 @@ import type { Places } from "./engine.ts";
 export type Mapping = [number, number, number, number, number, number];
 
 const ALIAS = 2;
-const FEATURE = { hover: 1, definition: 8, references: 64, highlights: 128, codeLens: 524288 } as const;
+const FEATURE = { hover: 1, definition: 8, typeDefinition: 16, implementation: 32, references: 64, highlights: 128, codeLens: 524288 } as const;
 const KEY = FEATURE.hover | FEATURE.definition | FEATURE.references | FEATURE.highlights;
+// What the statement's atom gave the rest of a field (src/mapper-server.ts, `mapToStatement`).
+const TYPE = FEATURE.definition | FEATURE.typeDefinition | FEATURE.implementation;
 
 /** A key of the row type: its column's name and output column, and where it starts in the module, how long it is and how long its field is (`total: number;`). */
 export type Key = { name: string; column: number; start: number; length: number; field: number };
@@ -33,12 +36,16 @@ export function rowKeys(text: string, rows: readonly number[], keys: readonly Ke
     const name = [place.at[0], place.at[1] - place.at[0]] as const;
     rows.forEach((row, i) => {
       const start = row + key.start;
-      // One code lens a name, the query's row's, which `.run()` gives: two on one name would each count half.
-      const lens = i === rows.length - 1 ? FEATURE.codeLens : 0;
+      const rest = text.slice(start + key.length, start + key.field);
+      // One code lens a name, the query's row's, which `.run()` gives: two on one name would each
+      // count half. A field whose type declares keys of its own (a JSON object's) has none, since each
+      // of those would put a lens of its own reads on the name too.
+      const lens = i === rows.length - 1 && !rest.includes("{") ? FEATURE.codeLens : 0;
       mappings.push([bytes(text.slice(0, start)), bytes(text.slice(start, start + key.length)), ...name, ALIAS, KEY | lens]);
-      // The rest of its field, for the code lens, whose range is the whole field; and so that the
-      // statement's atom resumes past the field (src/mapper-server.ts, `around`).
-      mappings.push([bytes(text.slice(0, start + key.length)), bytes(text.slice(start + key.length, start + key.field)), ...name, ALIAS, lens]);
+      // The rest of its field, its type: for the code lens, whose range is the whole field, and for
+      // a definition inside the type, which opens the name; and so that the statement's atom resumes
+      // past the field (src/mapper-server.ts, `around`).
+      mappings.push([bytes(text.slice(0, start + key.length)), bytes(rest), ...name, ALIAS, TYPE | lens]);
     });
   }
   return mappings;

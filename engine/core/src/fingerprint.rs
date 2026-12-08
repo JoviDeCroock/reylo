@@ -8,6 +8,12 @@
 /// The hash of core's sources (`build.rs`).
 pub const SOURCE_HASH: u64 = parse_hex(env!("REYLO_ENGINE_CORE_HASH"));
 
+/// The hash of the syntax trees' sources, which an analysis reads for where each column's name is
+/// written ([`crate::reading::places`]): part of what a cache of analyses is keyed by, beside the
+/// database's fingerprint.
+#[cfg(feature = "reading")]
+pub const READING_HASH: u64 = parse_hex(syntax::SOURCE_HASH);
+
 /// A hash a build script wrote as 16 hex digits.
 pub const fn parse_hex(text: &str) -> u64 {
     let bytes = text.as_bytes();

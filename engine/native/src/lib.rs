@@ -144,11 +144,11 @@ pub const SOURCE_HASH: &str = env!("REYLO_ENGINE_HASH");
 const OWN_HASH: u64 = reylo_engine_core::fingerprint::parse_hex(env!("REYLO_ENGINE_NATIVE_HASH"));
 
 /// What names a database's analyses in `reylo/.cache/`, beside the statement and the schema: its
-/// engine's fingerprint, this crate's sources, and `more` (on SQLite, the functions of the SQLite
-/// the host reads the file with), as 16 hex digits.
+/// engine's fingerprint, this crate's sources, the syntax trees' that place each column's name, and
+/// `more` (on SQLite, the functions of the SQLite the host reads the file with), as 16 hex digits.
 #[cfg_attr(not(any(feature = "postgres", feature = "sqlite", feature = "mysql", feature = "clickhouse", feature = "sqlserver")), allow(dead_code))]
 fn cache_fingerprint(engine: &str, more: &[u64]) -> String {
-    let mut parts = vec![reylo_engine_core::fingerprint::parse_hex(engine), OWN_HASH];
+    let mut parts = vec![reylo_engine_core::fingerprint::parse_hex(engine), OWN_HASH, reylo_engine_core::fingerprint::READING_HASH];
     parts.extend_from_slice(more);
     String::from_utf8_lossy(&reylo_engine_core::fingerprint::combine(&parts)).into_owned()
 }

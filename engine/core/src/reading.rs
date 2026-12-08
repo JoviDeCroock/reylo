@@ -183,7 +183,7 @@ fn item_name<'t, 's>(item: &'t [Tok<'s>]) -> Option<&'t Tok<'s>> {
     if after_cast.iter().all(|t| t.is_name() || t.class == Class::Number || ["::", ".", "(", ")", "[", "]", ","].iter().any(|p| t.is_punct(p))) {
         // `id::text label`: a name after the type is its alias, unless it's the last word of a type of several.
         if let [.., before, alias] = after_cast {
-            if alias.is_name() && (before.is_name() || before.is_punct(")") || before.is_punct("]")) && !alias.is_any(TYPE_ENDINGS) {
+            if alias.is_name() && (before.is_name() || before.is_punct(")") || before.is_punct("]")) && !alias.is_any(TYPE_ENDINGS) && !before.is("COLLATE") {
                 return Some(alias).filter(usable);
             }
         }
@@ -193,8 +193,12 @@ fn item_name<'t, 's>(item: &'t [Tok<'s>]) -> Option<&'t Tok<'s>> {
             _ => {}
         }
     }
-    // `count(*) total`: a name right after a value is its alias.
+    // `count(*) total`: a name right after a value is its alias, but not a collation's name, nor the
+    // unit of a literal such as `interval '1' day`.
     let [.., before, alias] = item else { return None };
+    if before.is("COLLATE") || (before.class == Class::String && alias.is_any(TYPE_ENDINGS)) {
+        return None;
+    }
     let after_value = before.is_punct(")") || matches!(before.class, Class::Number | Class::String | Class::Quoted) || before.is("END") || (before.class == Class::Word && !before.is_any(RESERVED));
     Some(alias).filter(usable).filter(|_| after_value)
 }
@@ -222,6 +226,13 @@ pub fn select_list(toks: &[Tok<'_>]) -> Option<(usize, usize)> {
     let mut depth = 0;
     let mut start = None;
     for (i, t) in toks.iter().enumerate() {
+        // A query that opens in parentheses, or with TABLE or VALUES, past any WITH queries, is the
+        // first arm of a set operation: the SELECT after it is a later arm's, whose names are not the
+        // result's.
+        let opens = i == 0 || toks[i - 1].is_punct(")");
+        if depth == 0 && start.is_none() && opens && (t.is_punct("(") || t.is("TABLE") || t.is("VALUES")) {
+            return None;
+        }
         if t.is_punct("(") {
             depth += 1;
         } else if t.is_punct(")") {
@@ -258,13 +269,13 @@ pub fn select_list(toks: &[Tok<'_>]) -> Option<(usize, usize)> {
     start.map(|s| (s, toks.len()))
 }
 
-/// The comma-separated items of `toks[from..to]`, at its own level.
+/// The comma-separated items of `toks[from..to]`, at its own level: outside parentheses, an array's brackets and a map's braces.
 pub fn items(toks: &[Tok<'_>], from: usize, to: usize) -> Vec<(usize, usize)> {
     let (mut out, mut depth, mut start) = (Vec::new(), 0, from);
     for (i, t) in toks.iter().enumerate().take(to).skip(from) {
-        if t.is_punct("(") {
+        if t.is_punct("(") || t.is_punct("[") || t.is_punct("{") {
             depth += 1;
-        } else if t.is_punct(")") {
+        } else if t.is_punct(")") || t.is_punct("]") || t.is_punct("}") {
             depth -= 1;
         } else if depth == 0 && t.is_punct(",") {
             out.push((start, i));
@@ -277,7 +288,7 @@ pub fn items(toks: &[Tok<'_>], from: usize, to: usize) -> Vec<(usize, usize)> {
     out
 }
 
-/// Which column of the statement's result the token at `at` writes: the name of its select list item ([`item_name`]), where no `*` before it moves the count.
+/// Which column of the statement's result the token at `at` writes, where no `*` before it moves the count: the name of its select list item ([`item_name`]), or the column an item reads as it is under an alias (`u.name` in `u.name as id`).
 pub fn output_column(toks: &[Tok<'_>], at: usize) -> Option<usize> {
     let (from, to) = select_list(toks)?;
     let list = items(toks, from, to);
@@ -285,8 +296,18 @@ pub fn output_column(toks: &[Tok<'_>], at: usize) -> Option<usize> {
     if list[..k].iter().any(|(a, b)| is_star(&toks[*a..*b])) {
         return None;
     }
-    let (a, b) = list[k];
-    item_name(&toks[a..b]).filter(|t| t.start == toks[at].start).map(|_| k)
+    let item = &toks[list[k].0..list[k].1];
+    let reference = match item {
+        [.., as_word, _] if as_word.is("AS") => &item[..item.len() - 2],
+        _ => item,
+    };
+    let plain = match reference {
+        [one] => one.is_name(),
+        [q, dot, one] => q.is_name() && dot.is_punct(".") && one.is_name(),
+        _ => false,
+    };
+    let here = |t: &Tok<'_>| t.start == toks[at].start;
+    (item_name(item).is_some_and(here) || (plain && reference.last().is_some_and(here))).then_some(k)
 }
 
 /// Whether a select list item is a `*`, or a source's `t.*`.
@@ -311,15 +332,18 @@ pub fn grammar(dialect: crate::dialect::Dialect) -> Dialect {
 
 /// Where the statement `sql` writes the name of each of its result's columns, `names`, as the language
 /// server reads its select list or RETURNING ([`item_name`]), so that an editor can take a row's key
-/// to it. A statement that writes takes its result from its RETURNING alone. Each column of an item
+/// to it. A MySQL statement is read in its session's `mode` where the analysis names one. A statement that writes takes its result from its RETURNING alone. Each column of an item
 /// before the first `*` is placed from the left, and each after the last from the right; a column
 /// whose item has no name of its own has none, and neither has one whose name there is not the
 /// column's as the database compares names, so no place is ever another column's.
-pub fn places(sql: &str, dialect: crate::dialect::Dialect, names: &[&str]) -> Vec<Option<crate::api::Place>> {
+pub fn places(sql: &str, dialect: crate::dialect::Dialect, names: &[&str], mode: Option<&crate::lex::MysqlText>) -> Vec<Option<crate::api::Place>> {
     let dialect = grammar(dialect);
     let mut out = vec![None; names.len()];
     let written = for_grammar(dialect, sql);
-    let tree = syntax::parse(dialect, &written);
+    let tree = match mode {
+        Some(m) if dialect == Dialect::Mysql => syntax::mysql::parse_tree_with(&written, syntax::mysql::Options { backslash_escapes: m.backslash_escapes, ansi_quotes: m.ansi_quotes, ..Default::default() }),
+        _ => syntax::parse(dialect, &written),
+    };
     let toks = tokens(dialect, &tree, sql);
     let toks = &toks[..toks.iter().position(|t| t.is_punct(";")).unwrap_or(toks.len())];
     let Some((from, to)) = returning_list(toks).or_else(|| select_list(toks).filter(|_| !writes(toks))) else { return out };
@@ -363,7 +387,7 @@ mod tests {
 
     /// The text at each place `places` finds, by column.
     fn placed(dialect: Db, sql: &str, names: &[&str]) -> Vec<Option<String>> {
-        places(sql, dialect, names).into_iter().map(|p| p.map(|p| sql[p.at.0..p.at.1].to_string())).collect()
+        places(sql, dialect, names, None).into_iter().map(|p| p.map(|p| sql[p.at.0..p.at.1].to_string())).collect()
     }
 
     fn some(texts: &[Option<&str>]) -> Vec<Option<String>> {
@@ -400,6 +424,8 @@ mod tests {
         let toks = tokens(Dialect::Postgres, &tree, sql);
         let at = |w: &str| toks.iter().position(|t| t.text == w).unwrap();
         assert_eq!(output_column(&toks, at("other")), Some(1));
+        // The column an aliased item reads writes that column too.
+        assert_eq!(output_column(&toks, at("name")), Some(0));
         assert_eq!(output_column(&toks, at("body")), Some(2));
         assert_eq!(output_column(&toks, at("x")), None);
         assert_eq!(output_column(&toks, at("users")), None);
@@ -440,5 +466,25 @@ mod tests {
         // A statement that writes gives its RETURNING, never the list of the rows it writes.
         assert_eq!(placed(Db::Postgres, "insert into t (a) select a from s returning id as k", &["k"]), some(&[Some("k")]));
         assert_eq!(placed(Db::Sqlserver, "insert into t (a) output inserted.a select a from s", &["a"]), some(&[None]));
+        // A first arm in parentheses names the result, so a later arm's list has no place.
+        assert_eq!(placed(Db::Postgres, "(select id from users limit 1) union all select id from admins", &["id"]), some(&[None]));
+        assert_eq!(placed(Db::Postgres, "with c as (select 1 as id) (select id from c) union select id from c", &["id"]), some(&[None]));
+        assert_eq!(placed(Db::Postgres, "values (1) union select id from t", &["column1"]), some(&[None]));
+        // An array's or a map's commas are inside one item.
+        assert_eq!(placed(Db::Postgres, "select array[a, b] as tags, c from t", &["tags", "c"]), some(&[Some("tags"), Some("c")]));
+        assert_eq!(placed(Db::Clickhouse, "SELECT [1, 2] AS arr, map('k', 1) AS m, {'a': 1, 'b': 2} AS n", &["arr", "m", "n"]), some(&[Some("arr"), Some("m"), Some("n")]));
+        // A collation's name and a literal's unit are no alias.
+        assert_eq!(placed(Db::Postgres, "select a collate \"C\", interval '1' day from t", &["a", "interval"]), some(&[None, None]));
+    }
+
+    #[test]
+    fn reads_a_mysql_statement_in_its_sessions_mode() {
+        use crate::lex::MysqlText;
+        // Without backslash escapes, the first string ends at its backslash, and `as path` inside the
+        // second string is no alias.
+        let sql = "select 'C:\\' as path, ' as path, x' as z from t";
+        let mode = MysqlText { backslash_escapes: false, ansi_quotes: false };
+        let at: Vec<_> = places(sql, Db::Mysql, &["path", "z"], Some(&mode)).into_iter().map(|p| p.map(|p| p.at.0)).collect();
+        assert_eq!(at, [Some(sql.find("as path").unwrap() + 3), Some(sql.find("as z").unwrap() + 3)]);
     }
 }

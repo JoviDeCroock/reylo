@@ -311,7 +311,7 @@ pub(crate) fn finish(analysis: &mut Analysis, sql: &str, dialect: Dialect) {
     #[cfg(feature = "reading")]
     {
         let names: Vec<&str> = analysis.columns.iter().map(|c| c.name.as_str()).collect();
-        analysis.places = crate::reading::places(sql, dialect, &names);
+        analysis.places = crate::reading::places(sql, dialect, &names, analysis.sql_mode.as_ref());
     }
 }
 
