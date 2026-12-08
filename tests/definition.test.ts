@@ -111,11 +111,14 @@ test("a row's key opens and lists its column's name in the .sql file, which a re
   // `title` is the table's column.
   const statement = "select title as heading, count(*) as total, min(title)\nfrom posts\ngroup by heading\norder by total desc, heading\n";
   writeFileSync(join(root, "queries", "headings.sql"), statement);
-  const reads = `import headings from "@/queries/headings.sql";\nimport posts from "@/queries/posts.sql";\nexport const lines = async (db: any) => (await headings.run(db)).map((r) => \`\${r.heading}: \${r.total}\`);\nexport const first = async (db: any) => (await posts.run(db, { after: 0 }))[0]?.title;\nimport type { Row as Heading } from "@/queries/headings.sql";\nexport const format = (r: Heading) => r.heading;\n`;
+  // Reylo's own `::int` is written into the statement SQLite reads as a CAST, longer than the text.
+  const cast = "select :n::int as num, title as heading\nfrom posts\norder by heading\n";
+  writeFileSync(join(root, "queries", "cast.sql"), cast);
+  const reads = `import headings from "@/queries/headings.sql";\nimport posts from "@/queries/posts.sql";\nexport const lines = async (db: any) => (await headings.run(db)).map((r) => \`\${r.heading}: \${r.total}\`);\nexport const first = async (db: any) => (await posts.run(db, { after: 0 }))[0]?.title;\nimport type { Row as Heading } from "@/queries/headings.sql";\nexport const format = (r: Heading) => r.heading;\nimport cast from "@/queries/cast.sql";\nexport const casted = async (db: any) => (await cast.run(db, { n: 1 }))[0]?.heading;\n`;
   writeFileSync(join(root, "reads.ts"), reads);
   const tsconfig = JSON.parse(readFileSync(join(root, "tsconfig.json"), "utf8"));
   writeFileSync(join(root, "tsconfig.json"), JSON.stringify({ ...tsconfig, include: ["reads.ts"] }));
-  const texts: Record<string, string> = { "reads.ts": reads, "queries/headings.sql": statement, "queries/posts.sql": readFileSync(join(root, "queries", "posts.sql"), "utf8") };
+  const texts: Record<string, string> = { "reads.ts": reads, "queries/headings.sql": statement, "queries/cast.sql": cast, "queries/posts.sql": readFileSync(join(root, "queries", "posts.sql"), "utf8") };
   const uri = (file: string) => pathToFileURL(join(root, file)).href;
   const at = (file: string, needle: string, offset: number) => {
     const before = texts[file]!.slice(0, texts[file]!.indexOf(needle) + offset).split("\n");
@@ -147,6 +150,9 @@ test("a row's key opens and lists its column's name in the .sql file, which a re
     // The exported `Row` is the same row: its keys open the same names.
     assert.deepEqual(named(await lsp.request("textDocument/definition", at("reads.ts", "r.heading;", 2))), ["queries/headings.sql:1:17 heading"]);
     assert.deepEqual(named(await lsp.request("textDocument/definition", at("reads.ts", "?.title", 2))), ["queries/posts.sql:3:12 title"]);
+    // A name after a `::type` is placed where the file writes it.
+    assert.deepEqual(named(await lsp.request("textDocument/definition", at("reads.ts", "?.heading", 2))), ["queries/cast.sql:1:33 heading"]);
+    assert.deepEqual(named(await lsp.request("textDocument/references", { ...at("queries/cast.sql", "order by heading", 9), context: { includeDeclaration: true } })), ["queries/cast.sql:1:33 heading", "queries/cast.sql:3:10 heading", "reads.ts:8:77 heading"]);
     // References from the name in the statement: where TypeScript reads the key, and where the
     // statement names it again.
     const references = await lsp.request("textDocument/references", { ...at("queries/headings.sql", "order by total", 9), context: { includeDeclaration: true } });

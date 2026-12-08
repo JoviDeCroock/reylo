@@ -30,15 +30,17 @@ export type Key = { name: string; column: number; start: number; length: number;
 /**
  * The module `text`, which declares the query as `query` and writes its row type at each of `rows`,
  * with each name in the statement that refers to an `AS` name lowered after it, and the mappings of
- * both.
+ * both. A place outside the statement's `size` bytes is left out: TypeScript drops a file's whole
+ * map for one segment outside it.
  */
-export function lower(text: string, query: string, rows: readonly number[], keys: readonly Key[], places: Places | undefined): { text: string; mappings: Mapping[] } {
+export function lower(text: string, query: string, rows: readonly number[], keys: readonly Key[], places: Places | undefined, size: number): { text: string; mappings: Mapping[] } {
   const bytes = (s: string) => Buffer.byteLength(s);
+  const inside = ([start, end]: [number, number]) => 0 <= start && start < end && end <= size;
   const mappings: Mapping[] = [];
   let lowered = text;
   for (const key of keys) {
     const place = places?.columns[key.column];
-    if (!place) continue;
+    if (!place || !inside(place.at)) continue;
     const name = [place.at[0], place.at[1] - place.at[0]] as const;
     rows.forEach((row, i) => {
       const start = row + key.start;
@@ -52,7 +54,7 @@ export function lower(text: string, query: string, rows: readonly number[], keys
     // A read of the key in each row type, its name inside its quotes onto the name as the statement
     // writes it.
     const quoted = JSON.stringify(key.name);
-    for (const use of place.uses ?? []) {
+    for (const use of (place.uses ?? []).filter(inside)) {
       lowered += `declare const $${mappings.length}: [`;
       [`Row`, `(typeof ${query})["~reylo"]["element"]`].forEach((type, i) => {
         lowered += `${i ? ", " : ""}${type}[`;

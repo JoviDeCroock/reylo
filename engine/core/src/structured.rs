@@ -1918,6 +1918,23 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
         d.start = start;
         d.length = end.saturating_sub(start).max(1);
     }
+    // Where the statement names its output columns, at the author's text: a name outside every
+    // expansion is the same text there, and one inside an expansion names nothing the author wrote.
+    let at_author = |(s, e): (usize, usize)| {
+        let (start, _) = expanded.to_author(s);
+        let (_, end) = expanded.to_author(e.max(s + 1) - 1);
+        (sql.get(start..end)? == expanded.sql.get(s..e)?).then_some((start, end))
+    };
+    for column in &mut analysis.places.columns {
+        let Some(place) = column else { continue };
+        match at_author(place.at) {
+            Some(at) => {
+                place.at = at;
+                place.uses = place.uses.iter().filter_map(|&u| at_author(u)).collect();
+            }
+            None => *column = None,
+        }
+    }
 
     for ((f, (lowered, probe)), table) in expanded.found.iter().zip(&probed).zip(&columns) {
         if f.nullable {
