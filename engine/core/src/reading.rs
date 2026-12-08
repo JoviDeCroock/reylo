@@ -37,13 +37,18 @@ impl Tok<'_> {
         matches!(self.class, Class::Word | Class::Quoted)
     }
 
+    /// Whether it is a plain string, `'…'` or `"…"`, which SQLite and MySQL take as a name after AS.
+    fn alias_string(&self) -> bool {
+        self.class == Class::String && matches!(self.text.as_bytes().first(), Some(b'\'' | b'"'))
+    }
+
     pub fn at(&self) -> (u32, u32) {
         (self.start, self.end)
     }
 
-    /// The name it spells, without its quotes. One still being typed has no closing quote.
+    /// The name it spells, without its quotes, as a quoted name or a plain string a name is written as (`as 'total'` on SQLite and MySQL). One still being typed has no closing quote.
     pub fn name(&self) -> String {
-        if self.class != Class::Quoted {
+        if self.class != Class::Quoted && !self.alias_string() {
             return self.text.to_string();
         }
         let open = self.text.as_bytes()[0];
@@ -174,7 +179,7 @@ fn item_name<'t, 's>(item: &'t [Tok<'s>]) -> Option<&'t Tok<'s>> {
     let usable = |t: &&Tok<'_>| t.is_name() && !t.is_any(RESERVED);
     if let [.., word, alias] = item {
         if word.is("AS") {
-            return Some(alias).filter(usable);
+            return Some(alias).filter(|t| usable(t) || t.alias_string());
         }
     }
     let cast = item.iter().position(|t| t.is_punct("::")).unwrap_or(item.len());
@@ -345,8 +350,10 @@ pub fn places(sql: &str, dialect: crate::dialect::Dialect, names: &[&str], mode:
         _ => syntax::parse(dialect, &written),
     };
     let toks = tokens(dialect, &tree, sql);
-    let toks = &toks[..toks.iter().position(|t| t.is_punct(";")).unwrap_or(toks.len())];
-    let Some((from, to)) = returning_list(toks).or_else(|| select_list(toks).filter(|_| !writes(toks))) else { return out };
+    // The one statement of a batch that gives rows (SQL Server's `declare …; select …`), where one
+    // alone does.
+    let mut results = toks.split(|t| t.is_punct(";")).filter_map(|statement| Some((statement, result_list(statement)?)));
+    let (Some((toks, (from, to))), None) = (results.next(), results.next()) else { return out };
     let list = items(toks, from, to);
     let stars = list.iter().filter(|(a, b)| is_star(&toks[*a..*b])).count();
     if (stars == 0 && list.len() != names.len()) || list.len() - stars > names.len() {
@@ -363,6 +370,12 @@ pub fn places(sql: &str, dialect: crate::dialect::Dialect, names: &[&str], mode:
         }
     }
     out
+}
+
+/// Where the list of the rows the statement in `toks` gives runs: its RETURNING, or the select list
+/// of a statement that doesn't write, unless it ends at INTO, which gives no rows.
+fn result_list(toks: &[Tok<'_>]) -> Option<(usize, usize)> {
+    returning_list(toks).or_else(|| select_list(toks).filter(|&(_, to)| !writes(toks) && !toks.get(to).is_some_and(|t| t.is("INTO"))))
 }
 
 /// Whether the statement in `toks` writes: its first verb, past its WITH queries, isn't SELECT.
@@ -477,6 +490,14 @@ mod tests {
         assert_eq!(placed(Db::Clickhouse, "SELECT [1, 2] AS arr, map('k', 1) AS m, {'a': 1, 'b': 2} AS n", &["arr", "m", "n"]), some(&[Some("arr"), Some("m"), Some("n")]));
         // A collation's name and a literal's unit are no alias.
         assert_eq!(placed(Db::Postgres, "select a collate \"C\", interval '1' day from t", &["a", "interval"]), some(&[None, None]));
+        // A batch's one statement that gives rows is the result, and a SELECT … INTO gives none.
+        assert_eq!(placed(Db::Sqlserver, "declare @since date = '2026-01-01'; set nocount on; select id, total from orders where placed_at > @since", &["id", "total"]), some(&[Some("id"), Some("total")]));
+        assert_eq!(places("select a into #t from x; select a from #t", Db::Sqlserver, &["a"], None)[0].as_ref().map(|p| p.at.0), Some("select a into #t from x; select a from #t".rfind("a from").unwrap()));
+        assert_eq!(placed(Db::Sqlserver, "select a into #t from x select a from #t", &["a"]), some(&[None]));
+        assert_eq!(placed(Db::Sqlserver, "select a from t; select a from u", &["a"]), some(&[None]));
+        // SQLite and MySQL take a string as a name after AS.
+        assert_eq!(placed(Db::Sqlite, "select 1 as 'total', 2 as \"Two\"", &["total", "Two"]), some(&[Some("'total'"), Some("\"Two\"")]));
+        assert_eq!(placed(Db::Mysql, "select 1 as 'total', 2 as \"two\"", &["total", "two"]), some(&[Some("'total'"), Some("\"two\"")]));
     }
 
     #[test]

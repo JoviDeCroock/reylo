@@ -114,13 +114,13 @@ const tables = {
 } as const;
 for (const [dialect, setup] of Object.entries(tables)) {
   const skip = dialect === "postgres" ? pgLive : dialect === "mysql" ? mysqlLive : false;
-  test(`on ${dialect}, a row's key opens and lists its column's name in the .sql file, which a rename leaves alone, and a code lens there counts its reads`, { skip }, async () => {
+  test(`on ${dialect}, a row's key opens and lists its column's name in the .sql file, which a rename leaves alone, and no code lens counts its reads`, { skip }, async () => {
     const root = project();
     const database = dialect === "postgres" ? await postgresDatabase("reylo_definition", setup) : dialect === "mysql" ? await mysqlDatabase("reylo_definition", setup) : undefined;
     if (database) writeFileSync(join(root, ".env"), `DATABASE_URL=${database.url}\n`);
     // `heading` and `total` are the statement's own names, `body` the table's column, read through its
     // source's alias, and `first` a JSON object, whose keys are typed too. Reylo's own `::int`, which
-    // MySQL and SQLite read as a longer CAST, moves no name after it, and `num` nothing reads.
+    // MySQL and SQLite read as a longer CAST, moves no name after it.
     const object = dialect === "postgres" ? "json_build_object" : "json_object";
     const statement = `select :n::int as num, p.title as heading, count(*) as total, p.body, ${object}('id', min(p.id)) as first\nfrom posts p\ngroup by p.title, p.body\norder by total desc\n`;
     writeFileSync(join(root, "queries", "headings.sql"), statement);
@@ -163,7 +163,6 @@ for (const [dialect, setup] of Object.entries(tables)) {
       }
       assert.match(hover, /total: /);
 
-      const num = spot(sql, "as num", 3, "num");
       const heading = spot(sql, "as heading", 3, "heading");
       const total = spot(sql, "as total", 3, "total");
       const body = spot(sql, "p.body", 2, "body");
@@ -184,12 +183,9 @@ for (const [dialect, setup] of Object.entries(tables)) {
       const renamed = edits(await lsp.request("textDocument/rename", { ...at("reads.ts", "r.heading", 2), newName: "title" }));
       assert.ok(renamed.length > 0 && renamed.every((edit) => edit.startsWith("reads.ts:")), renamed.join("\n"));
       assert.equal(await lsp.request("textDocument/prepareRename", at(sql, "as total", 4)), undefined);
-
-      const lenses: { range: Range; data: unknown }[] = await lsp.request("textDocument/codeLens", { textDocument: { uri: uri(sql) } });
-      const counted = await Promise.all(lenses.map(async (lens) => `${named([{ uri: uri(sql), range: lens.range }])[0]}: ${(await lsp.request("codeLens/resolve", lens)).command.title}`));
-      // The reads through `.run()`: a lens counts one declaration's. A JSON object's column has none,
-      // which its own keys' lenses would crowd.
-      assert.deepEqual(counted, [`${num}: 0 references`, `${heading}: 1 reference`, `${total}: 1 reference`, `${body}: 1 reference`]);
+      // A lens counts one declaration's references, so one on a column read only through `Row` would
+      // say it has none: the names carry no lens.
+      assert.deepEqual((await lsp.request("textDocument/codeLens", { textDocument: { uri: uri(sql) } })) ?? [], []);
     } finally {
       await lsp.close();
       await database?.drop();
