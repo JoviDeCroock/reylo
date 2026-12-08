@@ -53,7 +53,7 @@ required-features = ["clickhouse"]
 reylo-engine-build.workspace = true
 
 [dependencies]
-reylo-engine-core.workspace = true
+reylo-engine-core = { workspace = true, features = ["reading"] }
 reylo-engine-postgres = { workspace = true, optional = true }
 reylo-engine-sqlite = { workspace = true, optional = true }
 reylo-engine-mysql = { workspace = true, optional = true }

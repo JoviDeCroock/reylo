@@ -22,7 +22,7 @@
 #include <string.h>
 #include <stdlib.h>
 
-struct Parse; struct Token; struct Select; struct SelectDest; struct Table; struct IdList; struct ExprList; struct Expr; struct Upsert; struct SrcList;
+struct Parse; struct Select; struct SelectDest; struct Table; struct IdList; struct ExprList; struct Expr; struct Upsert; struct SrcList;
 typedef void (*reylo_select_fn)(struct Parse*, struct Select*, struct SelectDest*);
 typedef void (*reylo_insert_fn)(struct Parse*, struct Table*, struct IdList*, struct ExprList*, struct Select*, int, struct Upsert*);
 typedef void (*reylo_update_fn)(struct Parse*, struct Table*, struct ExprList*, struct Expr*, int*, struct SrcList*, int, struct Upsert*);
@@ -30,8 +30,6 @@ typedef void (*reylo_delete_fn)(struct Parse*, struct Table*, struct Expr*);
 typedef void (*reylo_returning_fn)(struct Parse*, struct Table*, struct ExprList*);
 typedef void (*reylo_insert_select_fn)(struct Parse*, struct Select*);
 typedef void (*reylo_trigger_fn)(struct Parse*, int, int, struct IdList*, struct SrcList*);
-typedef void (*reylo_name_fn)(struct Parse*, const char*, const struct Token*);
-typedef void (*reylo_alias_fn)(struct Parse*, const char*, const struct Expr*);
 static reylo_select_fn reylo_select_hook;
 static reylo_insert_fn reylo_insert_hook;
 static reylo_update_fn reylo_update_hook;
@@ -39,11 +37,6 @@ static reylo_delete_fn reylo_delete_hook;
 static reylo_returning_fn reylo_returning_hook;
 static reylo_insert_select_fn reylo_insert_select_hook;
 static reylo_trigger_fn reylo_trigger_hook;
-static reylo_name_fn reylo_name_hook;
-static reylo_alias_fn reylo_alias_hook;
-/* How many names SQLite resolved to a result column's `AS` name (aliasHook, below), which SQLite's
-** own code sets back where it tries a compound's ORDER BY term against an arm that doesn't match. */
-static int gnUses;
 
 #include "sqlite3-patched.c"
 
@@ -74,17 +67,6 @@ static int gDepth;              /* how many SELECTs the walker is inside */
 static int gFrames;             /* and how deep SQLite's code generator recurses to code the one it is in */
 static int gTooDeep;            /* it reached one nested past a bound selectJson holds them to */
 static int gTooTall;            /* an expression stands for one deeper than SQLite's bound (exprHeight) */
-/* Each result column's `AS` name the statement writes, by the name SQLite keeps for it, with its
-** offset (nameHook): SQLite moves the name from list to list as it expands a `*`, and copies it
-** into a view's or a RETURNING's list, whose names are then found nowhere here. */
-static const char *gNames[256];
-static int gNameAt[256];
-static int gnNames;
-/* Each name SQLite resolved to a result column's `AS` name (aliasHook), by that name, with its
-** offset: SQLite then replaces the name with a copy of the column's expression. Past the last
-** slot, none: an editor then lists fewer. */
-static const char *gUses[256];
-static int gUseAt[256];
 static int gInView;             /* how many views' subqueries the walker is inside */
 static int gHeightDepth;        /* how many SELECTs selectHeight is inside */
 /* SQLite codes each arm of a compound inside the arm after it, so coding the first of 500 arms
@@ -280,31 +262,6 @@ static int missingField(Expr *p){
   return p->op==TK_SELECT_COLUMN && p->pLeft && ExprUseXSelect(p->pLeft) && p->pLeft->x.pSelect
       && (p->pLeft->x.pSelect->pEList==0 || p->iColumn>=p->pLeft->x.pSelect->pEList->nExpr);
 }
-/* Where the statement writes a result column's `AS` name, where nameHook saw it, and each name
-** that refers to it, where aliasHook saw them. */
-static void nameAt(sqlite3_str *s, struct ExprList_item *pItem){
-  int i, n = 0;
-  if( gInView || pItem->fg.eEName!=ENAME_NAME ) return;
-  for(i=0; i<gnNames; i++) if( gNames[i]==pItem->zEName ){ kv_int(s, "nameAt", gNameAt[i]); break; }
-  if( i==gnNames ) return;
-  for(i=0; i<gnUses; i++){
-    if( gUses[i]!=pItem->zEName ) continue;
-    if( n++==0 ) key(s, "uses"), sqlite3_str_appendchar(s, 1, '['); else sqlite3_str_appendchar(s, 1, ',');
-    sqlite3_str_appendf(s, "%d", gUseAt[i]);
-  }
-  if( n ) sqlite3_str_appendall(s, "],");
-}
-static void nameHook(Parse *pParse, const char *zName, const Token *pName){
-  if( pParse->nested || gnNames>=(int)(sizeof(gNames)/sizeof(gNames[0])) ) return;
-  gNames[gnNames] = zName;
-  gNameAt[gnNames++] = (int)(pName->z - pParse->zTail);
-}
-static void aliasHook(Parse *pParse, const char *zName, const Expr *pExpr){
-  if( pParse->nested || pExpr->op!=TK_ID || !ExprUseWOfst(pExpr) || gnUses>=(int)(sizeof(gUses)/sizeof(gUses[0])) ) return;
-  gUses[gnUses] = zName;
-  gUseAt[gnUses++] = pExpr->w.iOfst;
-}
-
 static void expr(sqlite3_str *s, Expr *p, Select *pSel){
   int op;
   if( p==0 ){ sqlite3_str_appendall(s, "null"); return; }
@@ -323,9 +280,6 @@ static void expr(sqlite3_str *s, Expr *p, Select *pSel){
   switch( op ){
     case TK_COLUMN: case TK_AGG_COLUMN: case TK_TRIGGER:
       columnRef(s, p, pSel);
-      /* Where the statement writes the column's name; a view's columns are in the view's text, and
-      ** an ON term's node holds the join's cursor where the offset was. */
-      if( gInView==0 && !ExprHasProperty(p, EP_OuterON|EP_InnerON) && p->w.iOfst>0 ) kv_int(s, "at", p->w.iOfst);
       /* RETURNING reads the row the statement wrote from registers, not from a cursor. */
       kv_bool(s, "register", p->op==TK_REGISTER);
       break;
@@ -543,7 +497,6 @@ static Select *armJson(sqlite3_str *s, Select *pTop, int *pnFrames){
     sqlite3_str_appendchar(s, 1, '{');
     kv_str(s, "name", pItem->zEName);
     kv_bool(s, "named", pItem->fg.eEName==ENAME_NAME);
-    nameAt(s, pItem);
     key(s, "expr"); expr(s, pItem->pExpr, p); sqlite3_str_appendchar(s, 1, ',');
     closeObj(s); sqlite3_str_appendchar(s, 1, ',');
   }
@@ -797,7 +750,6 @@ static void returningHook(Parse *pParse, Table *pTab, ExprList *pNew){
     sqlite3_str_appendchar(gReturning, 1, '{');
     kv_str(gReturning, "name", pNew->a[i].zEName);
     kv_bool(gReturning, "named", pNew->a[i].fg.eEName==ENAME_NAME);
-    nameAt(gReturning, &pNew->a[i]);
     key(gReturning, "expr"); expr(gReturning, pNew->a[i].pExpr, 0); sqlite3_str_appendchar(gReturning, 1, ',');
     closeObj(gReturning); sqlite3_str_appendchar(gReturning, 1, ',');
   }
@@ -1068,8 +1020,6 @@ static void installHooks(int on){
   reylo_delete_hook = on ? deleteHook : 0;
   reylo_returning_hook = on ? returningHook : 0;
   reylo_insert_select_hook = on ? insertSelectHook : 0;
-  reylo_name_hook = on ? nameHook : 0;
-  reylo_alias_hook = on ? aliasHook : 0;
 }
 
 /* A host function's stand-in: the replay only prepares, so it is never called. */
@@ -1716,7 +1666,7 @@ static char *missingSchema(const char *zSql, const char *zMsg, int *piOfst, int 
 /* The version of the tree's format, reylo_sqlite_analyze's first member: TREE_VERSION in
 ** src/sqlite_tree.rs, which refuses a tree of another. A change to what either side reads or writes
 ** moves both. */
-#define REYLO_TREE_VERSION 9
+#define REYLO_TREE_VERSION 8
 
 /*
 ** Analyzes one statement against the schema DDL, with the host's scalar functions (azFn[i] taking
@@ -1748,7 +1698,7 @@ char *reylo_sqlite_analyze(
     return sqlite3_str_finish(out);
   }
   gStmt = sqlite3_str_new(0); gDml = sqlite3_str_new(0); gReturning = sqlite3_str_new(0); gUpdateFrom = sqlite3_str_new(0); gDdlSelect = sqlite3_str_new(0);
-  gCaptured = 0; gInsertSelect = 0; gUpdateFromNext = 0; gnTables = 0; gnVirtual = 0; gTooDeep = 0; gTooTall = 0; gDepth = 0; gFrames = 0; gInView = 0; gnNames = 0; gnUses = 0;
+  gCaptured = 0; gInsertSelect = 0; gUpdateFromNext = 0; gnTables = 0; gnVirtual = 0; gTooDeep = 0; gTooTall = 0; gDepth = 0; gFrames = 0; gInView = 0;
   gHost = azHost; gnHost = nHost; gExtra = azFn; gnExtra = nFn; gnDenied = 0; gDeniedView = 0; gDeniedFn = 0; gPragma = 0;
   sqlite3_set_authorizer(gDb, statementAuth, 0);
   installHooks(1);

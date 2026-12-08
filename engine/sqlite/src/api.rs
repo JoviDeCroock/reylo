@@ -6,7 +6,7 @@ use reylo_engine_core::database::Database;
 use reylo_engine_core::dialect::Dialect;
 use reylo_engine_core::host::Lazy;
 
-pub use reylo_engine_core::api::{Analysis, Column, DbError, Diagnostic, Need, Param, Place, Places, Response, Scope};
+pub use reylo_engine_core::api::{Analysis, Column, DbError, Diagnostic, Need, Param, Response, Scope};
 
 /// What the host learned for one need: never a describe.
 pub type Answer = reylo_engine_core::api::Answer<NoDescribe>;

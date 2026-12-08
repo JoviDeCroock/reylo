@@ -298,38 +298,32 @@ pub struct Analysis {
     /// Never on the wire, where the capabilities say it.
     #[serde(skip)]
     pub does: Option<crate::errors::Does>,
-    /// Where the statement as written names what its database resolved ([`Places`]), for an editor.
-    #[serde(skip_serializing_if = "Places::is_empty")]
-    pub places: Places,
+    /// By output column, where the statement writes its name ([`crate::reading::places`]), for an
+    /// editor; none where the reading finds no name that is the column's.
+    #[serde(skip_serializing_if = "no_places")]
+    pub places: Vec<Option<Place>>,
 }
 
-/// Where the statement as written names its output columns, as UTF-8 byte spans of it. Only where
-/// the database's own parse keeps the offset (SQLite's), and only where the text there spells the
-/// name it resolved; empty on every other database.
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct Places {
-    /// By output column: where the statement writes the name a row's key is.
-    pub columns: Vec<Option<Place>>,
-}
-
-impl Places {
-    pub fn is_empty(&self) -> bool {
-        self.columns.iter().all(Option::is_none)
+/// What every analysis of `sql` carries beside what its database's engine read: the prose of the
+/// comment above the statement, and where the statement writes each column's name.
+pub(crate) fn finish(analysis: &mut Analysis, sql: &str, dialect: Dialect) {
+    analysis.comment = crate::comment::prose(sql, dialect);
+    #[cfg(feature = "reading")]
+    {
+        let names: Vec<&str> = analysis.columns.iter().map(|c| c.name.as_str()).collect();
+        analysis.places = crate::reading::places(sql, dialect, &names);
     }
 }
 
-/// Where the statement writes an output column's name: its `AS` name, or the column it reads as it
-/// is (`u.email`).
+fn no_places(places: &[Option<Place>]) -> bool {
+    places.iter().all(Option::is_none)
+}
+
+/// Where the statement writes an output column's name, as UTF-8 byte offsets of it: its alias, or
+/// the column it reads as it is (`u.email`).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Place {
     pub at: (usize, usize),
-    /// The name is the column's `AS` name, which nothing outside the statement names.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub alias: bool,
-    /// Where the statement refers to the `AS` name (`order by total`), each where the database
-    /// resolved the name to the column.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub uses: Vec<(usize, usize)>,
 }
 
 fn reads_no_body(tables: &Option<crate::fresh::Tables>) -> bool {
@@ -427,7 +421,7 @@ fn call_here<D: Database>(request: &str) -> String {
                 D::unbundle(&mut answers);
                 match D::round(&sql, &answers) {
                     Response::Analysis { mut analysis } => {
-                        analysis.comment = crate::comment::prose(&sql, D::DIALECT);
+                        finish(&mut analysis, &sql, D::DIALECT);
                         Response::Analysis { analysis }
                     }
                     other => other,

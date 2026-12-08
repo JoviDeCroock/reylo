@@ -22,7 +22,7 @@ static LOCK: Mutex<()> = Mutex::new(());
 /// The version of the tree's format, which the walker writes as the tree's first member
 /// (`REYLO_TREE_VERSION` in `csrc/reylo_sqlite.c`): a tree of another is refused, by both numbers,
 /// before anything in it is read. A change to what either side reads or writes moves both.
-pub const TREE_VERSION: u32 = 9;
+pub const TREE_VERSION: u32 = 8;
 
 #[derive(Debug, Deserialize)]
 #[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
@@ -371,14 +371,6 @@ pub struct Col {
     #[serde(deserialize_with = "present")]
     pub name: Option<String>,
     pub named: bool,
-    /// Where the statement writes its `AS` name, in the statement SQLite prepared; absent for a
-    /// column with none, and for one SQLite copied (a view's, a RETURNING's).
-    #[serde(default)]
-    pub name_at: Option<usize>,
-    /// Where the statement refers to that `AS` name (`order by total`), each where SQLite resolved
-    /// the name to it, in the statement SQLite prepared.
-    #[serde(default)]
-    pub uses: Vec<usize>,
     pub expr: Node,
 }
 
@@ -526,9 +518,9 @@ pub struct Node {
     // A variable's and a function's.
     #[serde(default)]
     pub name: Option<String>,
-    /// A function's and a column's: the byte its name starts at in the statement SQLite prepared;
-    /// absent where it is a view's, whose text is the view's own, or SQLite keeps no offset for it
-    /// (a join's ON term, a column a `*` stands for).
+    /// A function's: the byte its name starts at in the statement SQLite prepared; absent where
+    /// the call is a view's, whose text is the view's own, or SQLite keeps no offset for it (a
+    /// join's ON term).
     #[serde(default)]
     pub at: Option<usize>,
     // A literal's.

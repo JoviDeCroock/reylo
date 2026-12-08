@@ -26,6 +26,9 @@ default = ["postgres"]
 # The lexer reads a Postgres statement's colons with Postgres's grammar. A build with no Postgres
 # engine, which lexes no Postgres statement, goes without it.
 postgres = ["dep:syntax"]
+# What a statement's tokens say in every dialect, off its grammar's lossless tree: the language
+# server's reading, and where an analysis writes each column's name.
+reading = ["dep:syntax"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -24,6 +24,8 @@ pub mod lex;
 pub mod lexical;
 pub mod literal;
 pub mod pattern;
+#[cfg(feature = "reading")]
+pub mod reading;
 pub mod replay;
 pub mod schema;
 pub mod schema_type;

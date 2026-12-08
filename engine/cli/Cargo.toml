@@ -15,7 +15,7 @@ name = "reylo"
 path = "src/main.rs"
 
 [dependencies]
-reylo-engine-core.workspace = true
+reylo-engine-core = { workspace = true, features = ["reading"] }
 syntax.workspace = true
 reylo-engine = { workspace = true, features = ["postgres", "mysql", "sqlite", "clickhouse", "sqlserver"] }
 reylo-migrate = { workspace = true, features = ["cli"] }

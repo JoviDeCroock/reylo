@@ -11,7 +11,7 @@
 //! [`FUNCTIONS_QUERY`] on it itself, with [`Extras`] naming the scalar functions it registers there.
 
 use crate::analysis::{bare, constant_key, diag, KeyClause, ResultTarget};
-use crate::api::{Analysis, Column, Param, Place, Places, Scope};
+use crate::api::{Analysis, Column, Param, Scope};
 use crate::dialect::Dialect;
 use crate::fresh::Tables;
 use crate::host::{as_str, Host, Lazy};
@@ -210,72 +210,6 @@ fn result_targets(t: &Tree) -> Option<Vec<ResultTarget>> {
         return Some(vec![ResultTarget::Unnamed(None); first.columns.len()]);
     }
     Some(first.columns.iter().map(target).collect())
-}
-
-/// Where the statement as written names each output column ([`Places`]), from the offsets its
-/// parse keeps (csrc/patch-sqlite.py): its `AS` name, with each name SQLite resolved to it, or the
-/// column it reads as it is. A place whose text does not spell the name SQLite resolved there
-/// (`rowid` for the column that is the rowid) is left out.
-fn places(sql: &str, numbered: &lex::Rewritten, t: &Tree, columns: &[Column]) -> Places {
-    let spelled = |at: usize, name: &str| {
-        let start = numbered.to_original(at);
-        let len = written_name_len(sql.get(start..)?)?;
-        dequoted(&sql[start..start + len]).eq_ignore_ascii_case(name).then_some((start, start + len))
-    };
-    // The output columns are the RETURNING list's, or the first arm's, as `result_targets` reads them.
-    let mut first = t.statement.as_ref().filter(|_| t.dml.is_none());
-    while let Some(prior) = first.and_then(|s| s.prior.as_deref()) {
-        first = Some(prior);
-    }
-    let listed = t.returning.as_deref().or(first.filter(|s| !s.values).map(|s| s.columns.as_slice())).unwrap_or(&[]);
-    if listed.len() != columns.len() {
-        return Places::default();
-    }
-    let place = |c: &tree::Col, out: &Column| {
-        let Some(at) = c.name_at else {
-            let at = c.expr.at.filter(|_| !c.named && c.expr.table.is_some())?;
-            return Some(Place { at: spelled(at, &out.name)?, alias: false, uses: Vec::new() });
-        };
-        // SQLite may resolve one name twice (an ORDER BY term of a compound): it is one use.
-        let mut uses: Vec<_> = c.uses.iter().filter_map(|&u| spelled(u, &out.name)).collect();
-        uses.sort_unstable();
-        uses.dedup();
-        Some(Place { at: spelled(at, &out.name)?, alias: true, uses })
-    };
-    Places { columns: listed.iter().zip(columns).map(|(c, out)| place(c, out)).collect() }
-}
-
-/// The length of the name written at the start of `rest`: a quoted one to its closing quote (a
-/// doubled quote inside it is one; SQLite takes a string as an `AS` name), or a bare one's letters,
-/// digits, `_` and `$` and any character past ASCII, as SQLite's tokenizer reads them.
-fn written_name_len(rest: &str) -> Option<usize> {
-    let close = match rest.chars().next()? {
-        '"' => '"',
-        '\'' => '\'',
-        '`' => '`',
-        '[' => ']',
-        _ => return Some(rest.char_indices().find(|&(_, c)| !(c.is_ascii_alphanumeric() || c == '_' || c == '$' || !c.is_ascii())).map_or(rest.len(), |(i, _)| i)).filter(|&n| n > 0),
-    };
-    let mut chars = rest.char_indices().skip(1).peekable();
-    while let Some((i, c)) = chars.next() {
-        if c == close {
-            if close != ']' && chars.peek().is_some_and(|&(_, next)| next == close) {
-                chars.next();
-                continue;
-            }
-            return Some(i + 1);
-        }
-    }
-    None
-}
-
-/// A name as SQLite reads it: without its quotes, a doubled quote inside it as one.
-fn dequoted(written: &str) -> String {
-    match written.chars().next() {
-        Some(q @ ('"' | '\'' | '`')) => written[1..written.len() - 1].replace(&format!("{q}{q}"), &q.to_string()),
-        Some('[') => written[1..written.len() - 1].to_string(),
-        _ => written.to_string(),
-    }
 }
 
 /// The statements the SQLite analysis reads; any other is a command ([`lex::Statement`]).
@@ -495,9 +429,6 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
         places: Default::default(),
     };
     crate::analysis::names(sql, Dialect::Sqlite, &mut analysis, result_targets(&t).as_deref(), &|_| None);
-    if alter.is_none() {
-        analysis.places = places(sql, &numbered, &t, &analysis.columns);
-    }
     let unique_keys = t.tables.iter().map(|(name, info)| (name.clone(), info.unique_keys.clone())).collect();
     SqliteAnalysis { analysis, declared: t.columns.iter().map(|c| c.declared.clone()).collect(), readonly: t.readonly, unique_keys, booleans }
 }
@@ -5620,41 +5551,6 @@ mod tests {
         let answers = HashMap::from([(format!("query:{DDL_QUERY}|[]"), crate::api::Answer::Rows { rows }), (format!("query:{FUNCTIONS_QUERY}|[]"), functions_answer(&[]))]);
         let host = Host::new(&answers);
         analyze(sql, &lex::lex(sql, Dialect::Sqlite).unwrap(), &host, &[]).expect("the schema and the functions were answered")
-    }
-
-    /// Each output column's name where the statement writes it, as SQLite's parse places it, with
-    /// where it refers to an `AS` name; a name SQLite reads another way (`rowid` for the rowid
-    /// column, a column of a `*`, a name SQLite copies) is placed nowhere.
-    #[test]
-    fn places() {
-        let placed = |sql: &str| {
-            let a = analyzed(sql);
-            let at = |(s, e): (usize, usize)| format!("{}@{s}", &sql[s..e]);
-            let columns: Vec<String> = a.places.columns.iter().map(|c| match c {
-                None => "-".into(),
-                Some(p) => format!("{}{}{}", at(p.at), if p.alias { " as" } else { "" }, p.uses.iter().map(|&u| format!(" {}", at(u))).collect::<String>()),
-            }).collect();
-            columns.join(", ")
-        };
-        assert_eq!(placed("select u.email, u.name as who from users u where u.score > 1 order by who"), "email@9, who@26 as who@70");
-        // The `id` ORDER BY names is the output column, not the table's.
-        assert_eq!(placed("select count(*) as id from users group by name order by id"), "id@19 as id@56");
-        assert_eq!(placed("select name as n from users where n > '' group by n having n is not null order by upper(n)"), "n@15 as n@34 n@50 n@59 n@88");
-        assert_eq!(placed(r#"select "email", [name], EMAIL as e2 from users order by "E2""#), r#""email"@7, [name]@16, e2@33 as "E2"@56"#);
-        assert_eq!(placed("select name as n from users union select email from users order by n"), "n@15 as n@67");
-        assert_eq!(placed("select u.rowid, u.id from users u"), "-, id@18");
-        assert_eq!(placed("select * from users a join users b on a.id = b.id"), "-, -, -, -, -, -, -, -, -, -, -, -");
-        assert_eq!(placed("select x.n from (select name as n from users order by n) x"), "n@9");
-        assert_eq!(placed("update users set name = :n where id = :id returning email as mail"), "-");
-        assert_eq!(placed("select id as 'k' from users order by k"), "'k'@13 as k@37");
-        // A compound's ORDER BY term SQLite tried against an arm and matched to another arm is no use.
-        assert_eq!(placed("select email as name from users union all select lower(name) from users order by lower(name)"), "name@16 as");
-        // One SQLite tried against the first arm and kept is.
-        assert_eq!(placed("select name as x, lower(name) as lx from users union all select email, lower(email) from users order by lower(x)"), "x@15 as x@110, lx@33 as");
-        assert_eq!(placed("update users set name = :n where id = :id returning id, email"), "id@52, email@56");
-        // Past the uses the engine keeps, an editor lists fewer.
-        let many = format!("select name as n, email from users order by {}", vec!["n"; 300].join(", "));
-        assert_eq!(placed(&many).matches(" n@").count(), 256);
     }
 
     /// What a SQLite with none of the optional families lists, as [`FUNCTIONS_QUERY`]'s rows: the
