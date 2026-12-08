@@ -374,8 +374,30 @@ pub fn places(sql: &str, dialect: crate::dialect::Dialect, names: &[&str], mode:
 
 /// Where the list of the rows the statement in `toks` gives runs: its RETURNING, or the select list
 /// of a statement that doesn't write, unless it ends at INTO, which gives no rows.
+/// None where a SELECT of its own level that no set operation joins follows (SQL Server's `if … select
+/// … else select …`), whose result is either.
 fn result_list(toks: &[Tok<'_>]) -> Option<(usize, usize)> {
+    if selects(toks) > 1 {
+        return None;
+    }
     returning_list(toks).or_else(|| select_list(toks).filter(|&(_, to)| !writes(toks) && !toks.get(to).is_some_and(|t| t.is("INTO"))))
+}
+
+/// How many SELECTs at the statement's own level start a query, rather than a set operation's arm.
+fn selects(toks: &[Tok<'_>]) -> usize {
+    let mut depth = 0;
+    let mut count = 0;
+    for (i, t) in toks.iter().enumerate() {
+        if t.is_punct("(") {
+            depth += 1;
+        } else if t.is_punct(")") {
+            depth -= 1;
+        } else if depth == 0 && t.is("SELECT") {
+            let joined = toks[..i].iter().rev().find(|p| !p.is_any(&["ALL", "DISTINCT"]) && !p.is_punct(")")).is_some_and(|p| p.is_any(&["UNION", "INTERSECT", "EXCEPT", "MINUS"]));
+            count += usize::from(!joined);
+        }
+    }
+    count
 }
 
 /// Whether the statement in `toks` writes: its first verb, past its WITH queries, isn't SELECT.
@@ -495,6 +517,8 @@ mod tests {
         assert_eq!(places("select a into #t from x; select a from #t", Db::Sqlserver, &["a"], None)[0].as_ref().map(|p| p.at.0), Some("select a into #t from x; select a from #t".rfind("a from").unwrap()));
         assert_eq!(placed(Db::Sqlserver, "select a into #t from x select a from #t", &["a"]), some(&[None]));
         assert_eq!(placed(Db::Sqlserver, "select a from t; select a from u", &["a"]), some(&[None]));
+        assert_eq!(placed(Db::Sqlserver, "declare @f bit = 1; if @f = 1 select id from posts else select id from archived_posts", &["id"]), some(&[None]));
+        assert_eq!(placed(Db::Postgres, "select id from a union all select id from b intersect select id from c", &["id"]), some(&[Some("id")]));
         // SQLite and MySQL take a string as a name after AS.
         assert_eq!(placed(Db::Sqlite, "select 1 as 'total', 2 as \"Two\"", &["total", "Two"]), some(&[Some("'total'"), Some("\"Two\"")]));
         assert_eq!(placed(Db::Mysql, "select 1 as 'total', 2 as \"two\"", &["total", "two"]), some(&[Some("'total'"), Some("\"two\"")]));
