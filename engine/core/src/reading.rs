@@ -447,6 +447,8 @@ mod tests {
         let sql = "-- every user\nselect u.email, u.name as \"Full\", count(*) total, id::text label, 1 + 2, Kind from users u where id = :id;\n";
         assert_eq!(placed(Db::Postgres, sql, &["email", "Full", "total", "label", "?column?", "kind"]), some(&[Some("email"), Some("\"Full\""), Some("total"), Some("label"), None, Some("Kind")]));
         assert_eq!(placed(Db::Mysql, "select u.email, count(*) as total, `full name` from users u where u.id = ?", &["email", "total", "full name"]), some(&[Some("email"), Some("total"), Some("`full name`")]));
+        // Reylo's own syntax is read as the file writes it, wherever it is expanded later.
+        assert_eq!(placed(Db::Sqlite, "select :n::int as num, title as heading from posts", &["num", "heading"]), some(&[Some("num"), Some("heading")]));
         assert_eq!(placed(Db::Sqlite, "select title as heading, count(*) as total, min(title)\nfrom posts\ngroup by heading\norder by total desc, heading\n", &["heading", "total", "min(title)"]), some(&[Some("heading"), Some("total"), None]));
         // ClickHouse compares names as they are written.
         assert_eq!(placed(Db::Clickhouse, "SELECT id, name AS Name, ID FROM t WHERE id = {id:UInt32}", &["id", "Name", "id"]), some(&[Some("id"), Some("Name"), None]));

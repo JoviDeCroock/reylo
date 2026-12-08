@@ -119,11 +119,12 @@ for (const [dialect, setup] of Object.entries(tables)) {
     const database = dialect === "postgres" ? await postgresDatabase("reylo_definition", setup) : dialect === "mysql" ? await mysqlDatabase("reylo_definition", setup) : undefined;
     if (database) writeFileSync(join(root, ".env"), `DATABASE_URL=${database.url}\n`);
     // `heading` and `total` are the statement's own names, `body` the table's column, read through its
-    // source's alias, and `first` a JSON object, whose keys are typed too.
+    // source's alias, and `first` a JSON object, whose keys are typed too. Reylo's own `::int`, which
+    // MySQL and SQLite read as a longer CAST, moves no name after it, and `num` nothing reads.
     const object = dialect === "postgres" ? "json_build_object" : "json_object";
-    const statement = `select p.title as heading, count(*) as total, p.body, ${object}('id', min(p.id)) as first\nfrom posts p\ngroup by p.title, p.body\norder by total desc\n`;
+    const statement = `select :n::int as num, p.title as heading, count(*) as total, p.body, ${object}('id', min(p.id)) as first\nfrom posts p\ngroup by p.title, p.body\norder by total desc\n`;
     writeFileSync(join(root, "queries", "headings.sql"), statement);
-    const reads = `import headings from "@/queries/headings.sql";\nexport const lines = async (db: any) => (await headings.run(db)).map((r) => \`\${r.heading}: \${r.total} \${r.body} \${r.first?.id}\`);\nimport type { Row as Heading } from "@/queries/headings.sql";\nexport const format = (r: Heading) => r.heading;\n`;
+    const reads = `import headings from "@/queries/headings.sql";\nexport const lines = async (db: any) => (await headings.run(db, { n: 1 })).map((r) => \`\${r.heading}: \${r.total} \${r.body} \${r.first?.id}\`);\nimport type { Row as Heading } from "@/queries/headings.sql";\nexport const format = (r: Heading) => r.heading;\n`;
     writeFileSync(join(root, "reads.ts"), reads);
     const tsconfig = JSON.parse(readFileSync(join(root, "tsconfig.json"), "utf8"));
     writeFileSync(join(root, "tsconfig.json"), JSON.stringify({ ...tsconfig, include: ["reads.ts"] }));
@@ -162,6 +163,7 @@ for (const [dialect, setup] of Object.entries(tables)) {
       }
       assert.match(hover, /total: /);
 
+      const num = spot(sql, "as num", 3, "num");
       const heading = spot(sql, "as heading", 3, "heading");
       const total = spot(sql, "as total", 3, "total");
       const body = spot(sql, "p.body", 2, "body");
@@ -187,7 +189,7 @@ for (const [dialect, setup] of Object.entries(tables)) {
       const counted = await Promise.all(lenses.map(async (lens) => `${named([{ uri: uri(sql), range: lens.range }])[0]}: ${(await lsp.request("codeLens/resolve", lens)).command.title}`));
       // The reads through `.run()`: a lens counts one declaration's. A JSON object's column has none,
       // which its own keys' lenses would crowd.
-      assert.deepEqual(counted, [`${heading}: 1 reference`, `${total}: 1 reference`, `${body}: 1 reference`]);
+      assert.deepEqual(counted, [`${num}: 0 references`, `${heading}: 1 reference`, `${total}: 1 reference`, `${body}: 1 reference`]);
     } finally {
       await lsp.close();
       await database?.drop();
