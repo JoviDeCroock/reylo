@@ -93,9 +93,10 @@ for (const database of ["postgres", "sqlite", "mysql"] as const) {
   test(`the ${database} engine is the build of the engine's sources`, async () => {
     const { binary, fingerprint: built, cache } = await engine(database);
     assert.equal(built, fingerprint(database), `${binary} was built from other sources than engine/core and engine/${database}: build it again with cargo build --release -p reylo-cli`);
-    // What names its analyses in reylo/.cache/: the engine's fingerprint and the program's sources
-    // (engine/native), which every host's analysis goes through, and on SQLite the functions of the
-    // SQLite the program reads a file with, which no source here says.
-    if (database !== "sqlite") assert.equal(cache, combine([BigInt(`0x${built}`), sourceHash(join(ENGINE, "native"), "REYLO_ENGINE_NATIVE_HASH")]), `${binary} was built from other sources than engine/native: build it again with cargo build --release -p reylo-cli`);
+    // What names its analyses in reylo/.cache/: the engine's fingerprint, the program's sources
+    // (engine/native), which every host's analysis goes through, the syntax trees' (engine/syntax),
+    // which place each column's name, and on SQLite the functions of the SQLite the program reads a
+    // file with, which no source here says.
+    if (database !== "sqlite") assert.equal(cache, combine([BigInt(`0x${built}`), sourceHash(join(ENGINE, "native"), "REYLO_ENGINE_NATIVE_HASH"), sourceHash(join(ENGINE, "syntax"))]), `${binary} was built from other sources than engine/native and engine/syntax: build it again with cargo build --release -p reylo-cli`);
   });
 }
