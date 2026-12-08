@@ -6,13 +6,13 @@ import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { ROOT, languageServer } from "./helpers.ts";
+import { ROOT, languageServer, mysqlDatabase, mysqlLive, pgLive, postgresDatabase } from "./helpers.ts";
 
 // Go-to-definition from what a `.sql` module declares opens the `.sql` file at its statement, through
 // the span map the content mapper returns (src/mapper.ts), and a hover shows the file's comment and
 // statement, from the doc comments the module carries (src/doc-comment.ts). The language server
-// runs as an editor runs it, `tsc --lsp --stdio` with runExternalCode on, over a SQLite project, so
-// no server is needed.
+// runs as an editor runs it, `tsc --lsp --stdio` with runExternalCode on, over a SQLite project, and
+// for a row's keys over the test Postgres and MySQL too.
 
 type Position = { line: number; character: number };
 type Range = { start: Position; end: Position };
@@ -105,70 +105,88 @@ test("go-to-definition on a query and its Row opens the .sql file at its stateme
   }
 });
 
-test("a row's key opens and lists its column's name in the .sql file, which a rename leaves alone, and a code lens there counts its reads", async () => {
-  const root = project();
-  // `heading` and `total` are the statement's own names, which GROUP BY and ORDER BY name again;
-  // `title` is the table's column.
-  const statement = "select title as heading, count(*) as total, min(title)\nfrom posts\ngroup by heading\norder by total desc, heading\n";
-  writeFileSync(join(root, "queries", "headings.sql"), statement);
-  const reads = `import headings from "@/queries/headings.sql";\nimport posts from "@/queries/posts.sql";\nexport const lines = async (db: any) => (await headings.run(db)).map((r) => \`\${r.heading}: \${r.total}\`);\nexport const first = async (db: any) => (await posts.run(db, { after: 0 }))[0]?.title;\nimport type { Row as Heading } from "@/queries/headings.sql";\nexport const format = (r: Heading) => r.heading;\n`;
-  writeFileSync(join(root, "reads.ts"), reads);
-  const tsconfig = JSON.parse(readFileSync(join(root, "tsconfig.json"), "utf8"));
-  writeFileSync(join(root, "tsconfig.json"), JSON.stringify({ ...tsconfig, include: ["reads.ts"] }));
-  const texts: Record<string, string> = { "reads.ts": reads, "queries/headings.sql": statement, "queries/posts.sql": readFileSync(join(root, "queries", "posts.sql"), "utf8") };
-  const uri = (file: string) => pathToFileURL(join(root, file)).href;
-  const at = (file: string, needle: string, offset: number) => {
-    const before = texts[file]!.slice(0, texts[file]!.indexOf(needle) + offset).split("\n");
-    return { textDocument: { uri: uri(file) }, position: { line: before.length - 1, character: before.at(-1)!.length } };
-  };
-  // Each place as `file:line:column name`, in order.
-  const named = (places: { uri?: string; targetUri?: string; range?: Range; targetSelectionRange?: Range; newText?: string }[]) =>
-    places
-      .map((p) => {
-        const file = fileURLToPath(p.uri ?? p.targetUri!).slice(root.length + 1).replaceAll("\\", "/");
-        const { start, end } = (p.range ?? p.targetSelectionRange)!;
-        return `${file}:${start.line + 1}:${start.character + 1} ${texts[file]!.split("\n")[start.line]!.slice(start.character, end.character)}`;
-      })
-      .sort();
-  const edits = (rename: { changes: Record<string, { range: Range }[]> }) => named(Object.entries(rename.changes).flatMap(([uri, edits]) => edits.map((e) => ({ uri, range: e.range }))));
-  const lsp = languageServer(root, { referencesCodeLens: { enabled: true } });
-  try {
-    await lsp.request("initialize", { processId: process.pid, rootUri: pathToFileURL(root).href, capabilities: { workspace: { configuration: true } }, initializationOptions: { runExternalCode: true } });
-    lsp.notify("initialized", {});
-    for (const [file, text] of Object.entries(texts)) lsp.notify("textDocument/didOpen", { textDocument: { uri: uri(file), languageId: file.endsWith(".sql") ? "sql" : "typescript", version: 1, text } });
-    let hover = "";
-    for (let i = 0; i < 100 && !hover.includes("total: number"); i++) {
-      if (i) await new Promise((resolve) => setTimeout(resolve, 200));
-      hover = (await lsp.request("textDocument/hover", at("reads.ts", "r.total", 2)))?.contents?.value ?? "";
+// Each dialect reads where its statement writes each column's name off the statement's syntax tree
+// (engine/core/src/reading.rs), so a row's keys reach their names on every database.
+const tables = {
+  sqlite: undefined,
+  postgres: "create table posts (id integer primary key, title text not null, body text)",
+  mysql: "create table posts (id integer primary key, title varchar(200) not null, body text)",
+} as const;
+for (const [dialect, setup] of Object.entries(tables)) {
+  const skip = dialect === "postgres" ? pgLive : dialect === "mysql" ? mysqlLive : false;
+  test(`on ${dialect}, a row's key opens and lists its column's name in the .sql file, which a rename leaves alone, and a code lens there counts its reads`, { skip }, async () => {
+    const root = project();
+    const database = dialect === "postgres" ? await postgresDatabase("reylo_definition", setup) : dialect === "mysql" ? await mysqlDatabase("reylo_definition", setup) : undefined;
+    if (database) writeFileSync(join(root, ".env"), `DATABASE_URL=${database.url}\n`);
+    // `heading` and `total` are the statement's own names, and `body` the table's column, read through its source's alias.
+    const statement = "select p.title as heading, count(*) as total, p.body\nfrom posts p\ngroup by p.title, p.body\norder by total desc\n";
+    writeFileSync(join(root, "queries", "headings.sql"), statement);
+    const reads = `import headings from "@/queries/headings.sql";\nexport const lines = async (db: any) => (await headings.run(db)).map((r) => \`\${r.heading}: \${r.total} \${r.body}\`);\nimport type { Row as Heading } from "@/queries/headings.sql";\nexport const format = (r: Heading) => r.heading;\n`;
+    writeFileSync(join(root, "reads.ts"), reads);
+    const tsconfig = JSON.parse(readFileSync(join(root, "tsconfig.json"), "utf8"));
+    writeFileSync(join(root, "tsconfig.json"), JSON.stringify({ ...tsconfig, include: ["reads.ts"] }));
+    const sql = "queries/headings.sql";
+    const texts: Record<string, string> = { "reads.ts": reads, [sql]: statement };
+    const uri = (file: string) => pathToFileURL(join(root, file)).href;
+    const position = (file: string, needle: string, offset: number) => {
+      const before = texts[file]!.slice(0, texts[file]!.indexOf(needle) + offset).split("\n");
+      return { line: before.length - 1, character: before.at(-1)!.length };
+    };
+    const at = (file: string, needle: string, offset: number) => ({ textDocument: { uri: uri(file) }, position: position(file, needle, offset) });
+    // A place as `file:line:column name`: the name `needle` writes at `offset`.
+    const spot = (file: string, needle: string, offset: number, name: string) => {
+      const { line, character } = position(file, needle, offset);
+      return `${file}:${line + 1}:${character + 1} ${name}`;
+    };
+    // Each place the server answers, so, in order.
+    const named = (places: { uri?: string; targetUri?: string; range?: Range; targetSelectionRange?: Range }[]) =>
+      places
+        .map((p) => {
+          const file = fileURLToPath(p.uri ?? p.targetUri!).slice(root.length + 1).replaceAll("\\", "/");
+          const { start, end } = (p.range ?? p.targetSelectionRange)!;
+          return `${file}:${start.line + 1}:${start.character + 1} ${texts[file]!.split("\n")[start.line]!.slice(start.character, end.character)}`;
+        })
+        .sort();
+    const edits = (rename: { changes: Record<string, { range: Range }[]> }) => named(Object.entries(rename.changes).flatMap(([uri, edits]) => edits.map((e) => ({ uri, range: e.range }))));
+    const lsp = languageServer(root, { referencesCodeLens: { enabled: true } });
+    try {
+      await lsp.request("initialize", { processId: process.pid, rootUri: pathToFileURL(root).href, capabilities: { workspace: { configuration: true } }, initializationOptions: { runExternalCode: true } });
+      lsp.notify("initialized", {});
+      for (const [file, text] of Object.entries(texts)) lsp.notify("textDocument/didOpen", { textDocument: { uri: uri(file), languageId: file.endsWith(".sql") ? "sql" : "typescript", version: 1, text } });
+      let hover = "";
+      for (let i = 0; i < 100 && !hover.includes("total: "); i++) {
+        if (i) await new Promise((resolve) => setTimeout(resolve, 200));
+        hover = (await lsp.request("textDocument/hover", at("reads.ts", "r.total", 2)))?.contents?.value ?? "";
+      }
+      assert.match(hover, /total: /);
+
+      const heading = spot(sql, "as heading", 3, "heading");
+      const total = spot(sql, "as total", 3, "total");
+      const body = spot(sql, "p.body", 2, "body");
+      assert.deepEqual(named(await lsp.request("textDocument/definition", at("reads.ts", "r.total", 2))), [total]);
+      assert.deepEqual(named(await lsp.request("textDocument/definition", at("reads.ts", "r.body", 2))), [body]);
+      // The exported `Row` is the same row: its keys open the same names.
+      assert.deepEqual(named(await lsp.request("textDocument/definition", at("reads.ts", "r.heading;", 2))), [heading]);
+      // From the statement, a name lists where TypeScript reads its key, through `.run()` or a value
+      // typed `Row`, and a keyword opens nothing.
+      assert.deepEqual(named(await lsp.request("textDocument/references", { ...at(sql, "as total", 4), context: { includeDeclaration: true } })), [total, spot("reads.ts", "r.total", 2, "total")]);
+      assert.deepEqual(named(await lsp.request("textDocument/references", { ...at(sql, "as heading", 4), context: { includeDeclaration: true } })), [heading, spot("reads.ts", "r.heading}", 2, "heading"), spot("reads.ts", "r.heading;", 2, "heading")]);
+      assert.deepEqual(await lsp.request("textDocument/definition", at(sql, "from posts", 1)), []);
+      // A new name may mean another column to the database (on SQLite, a table's, which WHERE reads
+      // before an `AS` name), so a rename edits no statement, from either side.
+      assert.ok(edits(await lsp.request("textDocument/rename", { ...at("reads.ts", "r.heading", 2), newName: "title" })).every((edit) => edit.startsWith("reads.ts:")));
+      assert.equal(await lsp.request("textDocument/prepareRename", at(sql, "as total", 4)), undefined);
+
+      const lenses: { range: Range; data: unknown }[] = await lsp.request("textDocument/codeLens", { textDocument: { uri: uri(sql) } });
+      const counted = await Promise.all(lenses.map(async (lens) => `${named([{ uri: uri(sql), range: lens.range }])[0]}: ${(await lsp.request("codeLens/resolve", lens)).command.title}`));
+      // The reads through `.run()`: a lens counts one declaration's.
+      assert.deepEqual(counted, [`${heading}: 1 reference`, `${total}: 1 reference`, `${body}: 1 reference`]);
+    } finally {
+      await lsp.close();
+      await database?.drop();
     }
-    assert.match(hover, /total: number/);
-
-    assert.deepEqual(named(await lsp.request("textDocument/definition", at("reads.ts", "r.total", 2))), ["queries/headings.sql:1:38 total"]);
-    // The exported `Row` is the same row: its keys open the same names.
-    assert.deepEqual(named(await lsp.request("textDocument/definition", at("reads.ts", "r.heading;", 2))), ["queries/headings.sql:1:17 heading"]);
-    assert.deepEqual(named(await lsp.request("textDocument/definition", at("reads.ts", "?.title", 2))), ["queries/posts.sql:3:12 title"]);
-    // References from the name in the statement: where TypeScript reads the key, and where the
-    // statement names it again.
-    const references = await lsp.request("textDocument/references", { ...at("queries/headings.sql", "order by total", 9), context: { includeDeclaration: true } });
-    assert.deepEqual(named(references), ["queries/headings.sql:1:38 total", "queries/headings.sql:4:10 total", "reads.ts:3:96 total"]);
-    // From the statement, a name SQLite resolved to an `AS` name opens that name alone, and a keyword
-    // nothing, beside a column with no place (`min(title)`).
-    assert.deepEqual(named(await lsp.request("textDocument/definition", at("queries/headings.sql", "order by total", 10))), ["queries/headings.sql:1:38 total"]);
-    assert.deepEqual(await lsp.request("textDocument/definition", at("queries/headings.sql", "from posts", 1)), []);
-    assert.deepEqual(named(await lsp.request("textDocument/references", { ...at("queries/headings.sql", "group by heading", 9), context: { includeDeclaration: true } })), ["queries/headings.sql:1:17 heading", "queries/headings.sql:3:10 heading", "queries/headings.sql:4:22 heading", "reads.ts:3:82 heading", "reads.ts:6:41 heading"]);
-    // A new name may mean another column to SQLite (a table's, which WHERE reads before an `AS`
-    // name), so a rename edits no statement, from either side.
-    assert.ok(edits(await lsp.request("textDocument/rename", { ...at("reads.ts", "r.heading", 2), newName: "title" })).every((edit) => edit.startsWith("reads.ts:")));
-    assert.equal(await lsp.request("textDocument/prepareRename", at("queries/headings.sql", "order by total", 9)), undefined);
-
-    const lenses: { range: Range; data: unknown }[] = await lsp.request("textDocument/codeLens", { textDocument: { uri: uri("queries/headings.sql") } });
-    const counted = await Promise.all(lenses.map(async (lens) => `${named([{ uri: uri("queries/headings.sql"), range: lens.range }])[0]}: ${(await lsp.request("codeLens/resolve", lens)).command.title}`));
-    // The reads through `.run()` and the statement's own: a lens counts one declaration's.
-    assert.deepEqual(counted, ["queries/headings.sql:1:17 heading: 3 references", "queries/headings.sql:1:38 total: 2 references"]);
-  } finally {
-    await lsp.close();
-  }
-});
+  });
+}
 
 test("a project that emits declarations writes the type of a value that holds a query", () => {
   const root = project();

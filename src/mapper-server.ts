@@ -14,7 +14,7 @@ import { Session } from "./analyze.ts";
 import { docComment, leadingComment, statementAfter } from "./doc-comment.ts";
 import { reportDiagnostics, type MapperDiagnostic } from "./mapper-diagnostics.ts";
 import { trimmedStatement } from "./loader.ts";
-import { lower, type Key } from "./intellisense.ts";
+import { rowKeys, type Key } from "./intellisense.ts";
 
 type Project = {
   strictParams: boolean;
@@ -54,9 +54,9 @@ function mapToStatement(text: string, sql: string): number[][] {
 }
 
 /**
- * The module's map with the lowering's (src/intellisense.ts) in it: the atom that takes the module
- * to its statement is cut around each column the lowering maps inside the module, since TypeScript
- * takes no overlapping segments, and every segment is in order of where it starts in the module.
+ * The module's map with the row's keys' (src/intellisense.ts) in it: the atom that takes the module
+ * to its statement is cut around each key, since TypeScript takes no overlapping segments, and every
+ * segment is in order of where it starts in the module.
  * An atom takes a position in the statement to one of its ends, and TypeScript reads a position at
  * either end of a name as the name; so each piece of the atom stops a byte short of a cut, at the
  * space before a key, and resumes where its field ends, at the space after it, and no position in
@@ -155,11 +155,11 @@ export function mapperHandlers(): MapperHandlers {
       const emit = (compiled: string | undefined, paramsType: string, rowType: string, cardinality: string, names: string[], queryError = queryErrorType(dialect, undefined), columns?: string, ordered = false, keys: Key[] = []) => {
         const written = statementAfter(sql, leading);
         const notes = outcome.ok ? [...(outcome.analysis.notes ?? []), ...(outcome.unverified ? [`reylo: ${outcome.unverified}`] : [])].join("\n\n") : undefined;
-        const { text, name, rows } = queryModuleAt({ fileName: p.fileName, params: paramsType, row: rowType, cardinality, dialect, queryError, doc: docComment(leading.prose, written, notes), texts: { sql: compiled, raw: sql, names }, columns, ordered });
+        const { text, rows } = queryModuleAt({ fileName: p.fileName, params: paramsType, row: rowType, cardinality, dialect, queryError, doc: docComment(leading.prose, written, notes), texts: { sql: compiled, raw: sql, names }, columns, ordered });
         // The row's keys in both its types, the exported `Row` and the query's, which `.run()` gives
         // (src/intellisense.ts).
-        const lowered = lower(text, name, rows, keys, outcome.ok ? outcome.analysis.places : undefined);
-        return { extension: ".ts" as const, ...reportDiagnostics(diagnostics), text: lowered.text, mappings: around(mapToStatement(text, sql), lowered.mappings) };
+        const keyed = rowKeys(text, rows, keys, outcome.ok ? outcome.analysis.places : undefined);
+        return { extension: ".ts" as const, ...reportDiagnostics(diagnostics), text, mappings: around(mapToStatement(text, sql), keyed) };
       };
 
       if (!outcome.ok) {
